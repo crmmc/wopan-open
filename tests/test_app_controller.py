@@ -8,7 +8,7 @@ from dataclasses import dataclass
 from typing import Any
 
 import pytest
-from PySide6.QtCore import QObject
+from PySide6.QtCore import QEvent, QObject
 from PySide6.QtCore import QThread as RealQThread
 from PySide6.QtWidgets import QApplication
 
@@ -303,6 +303,8 @@ def test_controller_quits_when_login_window_closes_before_login(qapp: object) ->
     harness.controller.prompt_login()
     harness.login_window.finished.emit(0)
 
+    assert harness.quit_calls == []
+    QApplication.processEvents()
     assert harness.quit_calls == ["quit"]
 
 
@@ -619,7 +621,27 @@ def test_controller_login_window_finished_twice_quits_once(qapp: object) -> None
     harness.login_window.finished.emit(0)
     # second finished event arrives when no login window is tracked anymore
     harness.login_window.finished.emit(0)
+    QApplication.processEvents()
 
+    assert harness.quit_calls == ["quit"]
+
+
+def test_controller_quit_is_deferred_until_after_deferred_deletes(qapp: object) -> None:
+    """The quit must not run inside ``finished``; it runs after posted deletions.
+
+    ``LoginWindow.closeEvent`` posts the WebEngine page's DeferredDelete and then
+    emits ``finished`` synchronously. Quitting inside that emit destroys the
+    profile before the page is gone, which segfaults on macOS.
+    """
+    harness = _build_harness()
+
+    harness.controller.prompt_login()
+    harness.login_window.finished.emit(0)
+
+    assert harness.quit_calls == []
+    QApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete)
+    assert harness.quit_calls == []
+    QApplication.processEvents()
     assert harness.quit_calls == ["quit"]
 
 

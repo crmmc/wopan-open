@@ -4,7 +4,7 @@ import logging
 from collections.abc import Callable
 from typing import Protocol, cast
 
-from PySide6.QtCore import QObject, QThread, Signal
+from PySide6.QtCore import QObject, QThread, QTimer, Signal
 
 from openwopan.app.bootstrap import AppDependencies
 from openwopan.app.file_browser import FileBrowserBackend
@@ -363,4 +363,10 @@ class ApplicationController(QObject):
         self._login_window = None
         if not self._main_window.isVisible():
             LOGGER.info("controller.login_window.closed_before_login")
-            self._quit_application()
+            # ``finished`` is emitted synchronously from ``LoginWindow.closeEvent``,
+            # which has just posted the WebEngine page's DeferredDelete. Calling
+            # ``app.quit()`` here tears the profile down while that page still
+            # exists (SIGSEGV on macOS), so the quit runs on the next event-loop
+            # turn, after the posted deletions. The ``_login_window is None``
+            # guard above keeps a second ``finished`` from scheduling another.
+            QTimer.singleShot(0, self._quit_application)
