@@ -100,18 +100,30 @@ class WebLoginCoordinator:
         self._credential_store = credential_store
         self._validator_factory = validator_factory
 
-    def complete(self, login_result: WebLoginResult) -> AuthSession:
-        """Validate a web login result, persist credentials, and return a safe session."""
-        LOGGER.info("web_login.complete.start")
+    def validate(self, login_result: WebLoginResult) -> AuthSession:
+        """Validate a login result and return a safe session without persisting.
+
+        Splitting validation from persistence lets the GUI thread decide whether
+        the attempt still owns the login window before credentials are written.
+        """
         validator = self._validator_factory(login_result.cookie_header)
         user = validator.validate_session(login_result.token)
-        session = AuthSession(
+        return AuthSession(
             account_id=user.account_id,
             display_name=user.display_name,
             token_preview=login_result.token_preview,
         )
+
+    def persist(self, session: AuthSession, login_result: WebLoginResult) -> None:
+        """Persist a validated login's cookie and last-account id."""
         self._credential_store.save_session_cookie(session.account_id, login_result.cookie_header)
         self._credential_store.save_last_account_id(session.account_id)
+
+    def complete(self, login_result: WebLoginResult) -> AuthSession:
+        """Validate a web login result, persist credentials, and return a safe session."""
+        LOGGER.info("web_login.complete.start")
+        session = self.validate(login_result)
+        self.persist(session, login_result)
         LOGGER.info("web_login.complete.success account_id=%s", session.account_id)
         return session
 

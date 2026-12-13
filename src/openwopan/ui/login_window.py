@@ -5,7 +5,9 @@ from dataclasses import dataclass
 from typing import Any
 
 from PySide6.QtCore import QUrl, Signal
+from PySide6.QtGui import QCloseEvent
 from PySide6.QtNetwork import QNetworkCookie
+from PySide6.QtWebEngineCore import QWebEngineCookieStore, QWebEnginePage, QWebEngineProfile
 from PySide6.QtWebEngineWidgets import QWebEngineView
 from PySide6.QtWidgets import QDialog, QHBoxLayout, QLabel, QPushButton, QVBoxLayout, QWidget
 
@@ -70,27 +72,62 @@ def _qt_byte_array_to_text(value: Any) -> str:
     return bytes(data).decode()
 
 
+def build_web_engine(view: QWebEngineView) -> tuple[QWebEnginePage, QWebEngineCookieStore]:
+    """Give a login window its own browser session.
+
+    The page is created against a dedicated off-the-record profile instead of the
+    view's implicit page, whose profile is the process-wide default. Sharing that
+    default is what let a reopened login window inherit the previous account's
+    cookies. The profile needs ``view`` as its Qt parent: an unparented profile
+    never delivers ``cookieAdded``, which would break login capture entirely.
+    """
+    profile = QWebEngineProfile(view)
+    profile.setHttpUserAgent(STANDARD_CHROME_USER_AGENT)
+    page = QWebEnginePage(profile, view)
+    view.setPage(page)
+    cookie_store = profile.cookieStore()
+    if cookie_store is None:
+        raise RuntimeError("QWebEngineCookieStore is unavailable")
+    return page, cookie_store
+
+
 class LoginCookieCapture:
-    """Collect login cookies until the WoCloud token cookie is available."""
+    """Collect login cookies and report each new login once.
+
+    A token is reported once per value. The same token arriving again (a page
+    refresh rewriting the cookie) stays silent, while a token that was removed or
+    replaced makes the next login reportable again. That is what lets the user log
+    out inside the official page and log back in without reopening the window.
+    """
 
     def __init__(self) -> None:
         self._cookies: dict[str, str] = {}
-        self._completed = False
+        self._reported_token: str | None = None
 
     def add_cookie(self, cookie: CapturedCookie) -> str | None:
-        """Add a browser cookie and return a Cookie header once the token arrives."""
-        if self._completed:
-            return None
-
+        """Add a browser cookie and return a Cookie header for an unreported login."""
         if not cookie.name or not cookie.value:
-            self._cookies.pop(cookie.name, None)
+            self.remove_cookie(cookie.name)
             return None
 
         self._cookies[cookie.name] = cookie.value
-        if cookie.name == TOKEN_COOKIE_NAME:
-            self._completed = True
-            return self.cookie_header()
-        return None
+        if cookie.name != TOKEN_COOKIE_NAME or cookie.value == self._reported_token:
+            return None
+
+        self._reported_token = cookie.value
+        return self.cookie_header()
+
+    def remove_cookie(self, name: str) -> None:
+        """Drop a cookie that the page cleared, re-arming capture for the token."""
+        if self._cookies.pop(name, None) is None:
+            return
+        if name == TOKEN_COOKIE_NAME:
+            self._reported_token = None
+
+    def reset(self) -> None:
+        """Forget every captured cookie so the next login starts clean."""
+        self._cookies.clear()
+        self._reported_token = None
 
     def cookie_header(self) -> str:
         """Return the currently captured cookies as a Cookie header."""
@@ -113,17 +150,9 @@ class LoginWindow(QDialog):
         self._error_state = LoginErrorState()
 
         self._web_view = QWebEngineView(self)
-        page = self._web_view.page()
-        if page is None:
-            raise RuntimeError("QWebEngineView page is unavailable")
-        profile = page.profile()
-        if profile is None:
-            raise RuntimeError("QWebEngineProfile is unavailable")
-        profile.setHttpUserAgent(STANDARD_CHROME_USER_AGENT)
-        cookie_store = profile.cookieStore()
-        if cookie_store is None:
-            raise RuntimeError("QWebEngineCookieStore is unavailable")
+        self._web_page, cookie_store = build_web_engine(self._web_view)
         cookie_store.cookieAdded.connect(self._on_cookie_added)
+        cookie_store.cookieRemoved.connect(self._on_cookie_removed)
 
         header = QWidget(self)
         header_layout = QHBoxLayout()
@@ -155,12 +184,17 @@ class LoginWindow(QDialog):
         self.load_url(login_url or DEFAULT_LOGIN_URL)
 
     def load_url(self, login_url: str) -> None:
-        """Load the official WoPan login page."""
+        """Load the official WoPan login page and start capture from scratch."""
+        self._cookie_capture.reset()
         self._web_view.setUrl(QUrl(login_url))
 
     def current_url(self) -> str:
         """Return the currently loaded URL for orchestration and manual diagnostics."""
         return self._web_view.url().toString()
+
+    def reset_capture(self) -> None:
+        """Allow the next login in this window to be reported again."""
+        self._cookie_capture.reset()
 
     def show_error(self, message: str) -> None:
         """Show a safe login error message."""
@@ -169,6 +203,19 @@ class LoginWindow(QDialog):
     def clear_error(self) -> None:
         """Hide the login error message."""
         self._apply_error_state(LoginErrorState())
+
+    def closeEvent(self, event: QCloseEvent) -> None:
+        """Release the dedicated page before the window tears down its profile.
+
+        Destroying the view while it still owns a page leaves Qt reporting
+        ``Release of profile requested but WebEnginePage still not deleted``.
+        Detaching the page first keeps the profile release clean.
+        """
+        # PySide6 types setPage as taking a page, but Qt documents None as the way
+        # to detach; the detach is what keeps the profile release warning quiet.
+        self._web_view.setPage(None)  # type: ignore[arg-type]
+        self._web_page.deleteLater()
+        super().closeEvent(event)
 
     def _apply_error_state(self, state: LoginErrorState) -> None:
         self._error_state = state
@@ -179,3 +226,6 @@ class LoginWindow(QDialog):
         cookie_header = self._cookie_capture.add_cookie(captured_cookie_from_qt(cookie))
         if cookie_header is not None:
             self.cookie_header_captured.emit(cookie_header)
+
+    def _on_cookie_removed(self, cookie: QNetworkCookie) -> None:
+        self._cookie_capture.remove_cookie(captured_cookie_from_qt(cookie).name)

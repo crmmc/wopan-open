@@ -87,18 +87,62 @@ def test_login_cookie_capture_ignores_empty_token_cookie() -> None:
     assert capture.cookie_header() == ""
 
 
-def test_login_cookie_capture_returns_token_header_only_once() -> None:
+def test_login_cookie_capture_returns_token_header_only_once_per_token() -> None:
     capture = LoginCookieCapture()
 
     first_header = capture.add_cookie(CapturedCookie(name=TOKEN_COOKIE_NAME, value="token-one"))
-    second_header = capture.add_cookie(CapturedCookie(name=TOKEN_COOKIE_NAME, value="token-two"))
+    repeat_header = capture.add_cookie(CapturedCookie(name=TOKEN_COOKIE_NAME, value="token-one"))
 
     assert first_header == f"{TOKEN_COOKIE_NAME}=token-one"
-    assert second_header is None
+    assert repeat_header is None
     assert capture.cookie_header() == f"{TOKEN_COOKIE_NAME}=token-one"
 
 
-def test_login_cookie_capture_ignores_empty_token_after_completion() -> None:
+def test_login_cookie_capture_reports_a_replaced_token() -> None:
+    capture = LoginCookieCapture()
+
+    capture.add_cookie(CapturedCookie(name="foo", value="bar"))
+    capture.add_cookie(CapturedCookie(name=TOKEN_COOKIE_NAME, value="token-one"))
+    replaced_header = capture.add_cookie(
+        CapturedCookie(name=TOKEN_COOKIE_NAME, value="token-two")
+    )
+
+    assert replaced_header == f"foo=bar; {TOKEN_COOKIE_NAME}=token-two"
+
+
+def test_login_cookie_capture_reports_a_token_after_removal() -> None:
+    capture = LoginCookieCapture()
+
+    capture.add_cookie(CapturedCookie(name=TOKEN_COOKIE_NAME, value="token-one"))
+    capture.remove_cookie(TOKEN_COOKIE_NAME)
+    second_header = capture.add_cookie(CapturedCookie(name=TOKEN_COOKIE_NAME, value="token-one"))
+
+    assert second_header == f"{TOKEN_COOKIE_NAME}=token-one"
+
+
+def test_login_cookie_capture_removing_other_cookie_keeps_token_reported() -> None:
+    capture = LoginCookieCapture()
+
+    capture.add_cookie(CapturedCookie(name="foo", value="bar"))
+    capture.add_cookie(CapturedCookie(name=TOKEN_COOKIE_NAME, value="token-one"))
+    capture.remove_cookie("foo")
+    repeat_header = capture.add_cookie(CapturedCookie(name=TOKEN_COOKIE_NAME, value="token-one"))
+
+    assert repeat_header is None
+
+
+def test_login_cookie_capture_reset_reports_the_same_token_again() -> None:
+    capture = LoginCookieCapture()
+
+    capture.add_cookie(CapturedCookie(name=TOKEN_COOKIE_NAME, value="token-one"))
+    capture.reset()
+    after_reset = capture.add_cookie(CapturedCookie(name=TOKEN_COOKIE_NAME, value="token-one"))
+
+    assert capture.cookie_header() == f"{TOKEN_COOKIE_NAME}=token-one"
+    assert after_reset == f"{TOKEN_COOKIE_NAME}=token-one"
+
+
+def test_login_cookie_capture_drops_token_on_empty_value() -> None:
     capture = LoginCookieCapture()
 
     first_header = capture.add_cookie(CapturedCookie(name=TOKEN_COOKIE_NAME, value="token-one"))
@@ -106,7 +150,7 @@ def test_login_cookie_capture_ignores_empty_token_after_completion() -> None:
 
     assert first_header == f"{TOKEN_COOKIE_NAME}=token-one"
     assert empty_header is None
-    assert capture.cookie_header() == f"{TOKEN_COOKIE_NAME}=token-one"
+    assert capture.cookie_header() == ""
 
 
 # ---------------------------------------------------------------------------
@@ -138,10 +182,12 @@ def test_captured_cookie_from_qt_converts_names_and_values(
 
 class FakeCookieStore(QObject):
     cookieAdded = Signal(object)
+    cookieRemoved = Signal(object)
 
 
-class FakeProfile:
+class FakeProfile(QObject):
     def __init__(self, cookie_store: FakeCookieStore) -> None:
+        super().__init__()
         self._cookie_store = cookie_store
         self.user_agent: str | None = None
 
@@ -152,12 +198,17 @@ class FakeProfile:
         return self._cookie_store
 
 
-class FakeWebPage:
+class FakeWebPage(QObject):
     def __init__(self, profile: FakeProfile) -> None:
+        super().__init__()
         self._profile = profile
+        self.deleted = False
 
     def profile(self) -> FakeProfile:
         return self._profile
+
+    def deleteLater(self) -> None:  # noqa: N802 - mirrors the Qt method name
+        self.deleted = True
 
 
 class FakeWebView(QWidget):
@@ -166,10 +217,20 @@ class FakeWebView(QWidget):
         self._url = QUrl()
         self.cookie_store = FakeCookieStore()
         self.profile = FakeProfile(self.cookie_store)
-        self._page = FakeWebPage(self.profile)
+        self._page: object = FakeWebPage(self.profile)
+        self.page_detached = False
 
-    def page(self) -> FakeWebPage:
+    def page(self) -> object:
         return self._page
+
+    def setPage(self, page: object) -> None:  # noqa: N802 - mirrors the Qt method name
+        if page is None:
+            self.page_detached = True
+            return
+        self._page = page
+        if isinstance(page, FakeWebPage):
+            self.profile = page.profile()
+            self.cookie_store = self.profile.cookieStore()
 
     def setUrl(self, url: QUrl) -> None:
         self._url = url
@@ -178,10 +239,66 @@ class FakeWebView(QWidget):
         return self._url
 
 
+class FakeProfiles:
+    """Track every dedicated profile the window asks for."""
+
+    def __init__(self) -> None:
+        self.created: list[FakeProfile] = []
+
+
 @pytest.fixture
 def fake_web_view(monkeypatch: pytest.MonkeyPatch) -> type[FakeWebView]:
+    profiles = FakeProfiles()
+    stores: dict[int, FakeCookieStore] = {}
+
+    def build_profile(parent: object) -> FakeProfile:
+        store = FakeCookieStore()
+        profile = FakeProfile(store)
+        stores[id(profile)] = store
+        profiles.created.append(profile)
+        return profile
+
+    class FakePage(FakeWebPage):
+        def __init__(self, profile: FakeProfile, parent: object) -> None:
+            super().__init__(profile)
+
     monkeypatch.setattr(login_window_module, "QWebEngineView", FakeWebView)
+    monkeypatch.setattr(login_window_module, "QWebEngineProfile", build_profile)
+    monkeypatch.setattr(login_window_module, "QWebEnginePage", FakePage)
+    FakeWebView.created_profiles = profiles.created  # type: ignore[attr-defined]
     return FakeWebView
+
+
+def _window(fake_web_view: type[FakeWebView], url: str = "https://example.test/") -> LoginWindow:
+    window = LoginWindow(login_url=url)
+    view = window._web_view
+    assert isinstance(view, FakeWebView)
+    return window
+
+
+def test_login_window_uses_its_own_profile_not_the_implicit_page(
+    qapp: QApplication, fake_web_view: type[FakeWebView]
+) -> None:
+    window = _window(fake_web_view)
+
+    assert len(fake_web_view.created_profiles) == 1  # type: ignore[attr-defined]
+    profile = fake_web_view.created_profiles[0]  # type: ignore[attr-defined]
+    assert window._web_page.profile() is profile
+    assert window._web_view.page() is window._web_page
+    assert profile.user_agent == login_window_module.STANDARD_CHROME_USER_AGENT
+
+
+def test_each_login_window_gets_a_separate_cookie_store(
+    qapp: QApplication, fake_web_view: type[FakeWebView]
+) -> None:
+    first = _window(fake_web_view)
+    second = _window(fake_web_view)
+
+    assert first._cookie_capture is not second._cookie_capture
+    first_store = first._web_view.cookie_store
+    second_store = second._web_view.cookie_store
+    assert first_store is not second_store
+    assert first._web_page.profile() is not second._web_page.profile()
 
 
 def test_login_window_loads_default_url_and_sets_chrome_user_agent(
@@ -190,16 +307,13 @@ def test_login_window_loads_default_url_and_sets_chrome_user_agent(
     window = LoginWindow()
 
     assert window.current_url() == DEFAULT_LOGIN_URL
-    view = window._web_view
-    assert isinstance(view, FakeWebView)
-    assert view.profile.user_agent == login_window_module.STANDARD_CHROME_USER_AGENT
     assert window.windowTitle() == login_window_module.LOGIN_WINDOW_TITLE
 
 
 def test_login_window_loads_custom_url(
     qapp: QApplication, fake_web_view: type[FakeWebView]
 ) -> None:
-    window = LoginWindow(login_url="https://example.test/login")
+    window = _window(fake_web_view, "https://example.test/login")
 
     assert window.current_url() == "https://example.test/login"
 
@@ -225,23 +339,93 @@ def test_login_window_emits_cookie_header_when_token_cookie_arrives(
     qapp: QApplication, fake_web_view
 ) -> None:
     captured: list[str] = []
-    window = LoginWindow(login_url="https://example.test/")
+    window = _window(fake_web_view)
     window.cookie_header_captured.connect(captured.append)
-    view = window._web_view
-    assert isinstance(view, FakeWebView)
+    store = window._web_view.cookie_store
 
-    view.cookie_store.cookieAdded.emit(QNetworkCookie(b"foo", b"bar"))
+    store.cookieAdded.emit(QNetworkCookie(b"foo", b"bar"))
     assert captured == []
 
-    view.cookie_store.cookieAdded.emit(
-        QNetworkCookie(TOKEN_COOKIE_NAME.encode(), b"token-value")
-    )
+    store.cookieAdded.emit(QNetworkCookie(TOKEN_COOKIE_NAME.encode(), b"token-value"))
     assert captured == [f"foo=bar; {TOKEN_COOKIE_NAME}=token-value"]
 
-    view.cookie_store.cookieAdded.emit(
-        QNetworkCookie(TOKEN_COOKIE_NAME.encode(), b"ignored")
-    )
+    store.cookieAdded.emit(QNetworkCookie(TOKEN_COOKIE_NAME.encode(), b"token-value"))
     assert captured == [f"foo=bar; {TOKEN_COOKIE_NAME}=token-value"]
+
+
+def test_login_window_realerts_after_token_removed(qapp: QApplication, fake_web_view) -> None:
+    captured: list[str] = []
+    window = _window(fake_web_view)
+    window.cookie_header_captured.connect(captured.append)
+    store = window._web_view.cookie_store
+    token_cookie = QNetworkCookie(TOKEN_COOKIE_NAME.encode(), b"token-value")
+
+    store.cookieAdded.emit(token_cookie)
+    store.cookieRemoved.emit(token_cookie)
+    store.cookieAdded.emit(token_cookie)
+
+    assert captured == [
+        f"{TOKEN_COOKIE_NAME}=token-value",
+        f"{TOKEN_COOKIE_NAME}=token-value",
+    ]
+
+
+def test_login_window_reset_capture_allows_retry(
+    qapp: QApplication, fake_web_view
+) -> None:
+    captured: list[str] = []
+    window = _window(fake_web_view)
+    window.cookie_header_captured.connect(captured.append)
+    store = window._web_view.cookie_store
+    token_cookie = QNetworkCookie(TOKEN_COOKIE_NAME.encode(), b"token-value")
+
+    store.cookieAdded.emit(token_cookie)
+    window.reset_capture()
+    store.cookieAdded.emit(token_cookie)
+
+    assert captured == [
+        f"{TOKEN_COOKIE_NAME}=token-value",
+        f"{TOKEN_COOKIE_NAME}=token-value",
+    ]
+
+
+def test_login_window_load_url_resets_capture(
+    qapp: QApplication, fake_web_view: type[FakeWebView]
+) -> None:
+    captured: list[str] = []
+    window = _window(fake_web_view)
+    window.cookie_header_captured.connect(captured.append)
+    store = window._web_view.cookie_store
+    token_cookie = QNetworkCookie(TOKEN_COOKIE_NAME.encode(), b"token-value")
+
+    store.cookieAdded.emit(token_cookie)
+    window.load_url("https://example.test/again")
+    store.cookieAdded.emit(token_cookie)
+
+    assert captured == [
+        f"{TOKEN_COOKIE_NAME}=token-value",
+        f"{TOKEN_COOKIE_NAME}=token-value",
+    ]
+
+
+def test_login_window_releases_page_on_close(
+    qapp: QApplication, fake_web_view: type[FakeWebView]
+) -> None:
+    """本用例只验证释放顺序（先 setPage(None) 再 page.deleteLater()）被调用。
+
+    FakeWebView 记录这两个调用，但无法复现真实 Qt 的 page/profile 销毁过程，
+    因此「Qt 不再打印 Release of profile requested but WebEnginePage still not
+    deleted 告警」这一结论不由本用例断言：它由规划阶段探针 .tmp/probe_teardown2.py
+    实测对比得出，这里不重复模拟。
+    """
+    window = _window(fake_web_view)
+    page = window._web_page
+    view = window._web_view
+
+    window.close()
+
+    assert view.page_detached is True
+    assert page.deleted is True
 
 
 def test_qt_byte_array_conversion_handles_memoryview() -> None:
@@ -254,56 +438,18 @@ def test_qt_byte_array_conversion_handles_memoryview() -> None:
     assert _qt_byte_array_to_text(MemoryViewWrapper()) == "token"
 
 
-@pytest.mark.parametrize(
-    ("page_result", "profile_result", "cookie_store_result", "expected_message"),
-    [
-        (None, "profile", "store", "QWebEngineView page is unavailable"),
-        ("page", None, "store", "QWebEngineProfile is unavailable"),
-        ("page", "profile", None, "QWebEngineCookieStore is unavailable"),
-    ],
-)
-def test_login_window_reports_unavailable_webengine_objects(
-    qapp: QApplication,
-    fake_web_view: type[FakeWebView],
-    monkeypatch: pytest.MonkeyPatch,
-    page_result: object,
-    profile_result: object,
-    cookie_store_result: object,
-    expected_message: str,
+def test_login_window_reports_unavailable_cookie_store(
+    qapp: QApplication, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    class BrokenPage(FakeWebPage):
-        def profile(self) -> object:
-            return profile_result
+    class NoStoreProfile(FakeProfile):
+        def cookieStore(self) -> None:
+            return None
 
-    class BrokenView(FakeWebView):
-        def page(self) -> object:
-            if page_result is None:
-                return None
-            return BrokenView._broken_page(self)
+    def build_profile(parent: object) -> NoStoreProfile:
+        return NoStoreProfile(FakeCookieStore())
 
-        @staticmethod
-        def _broken_page(self):
-            page = FakeWebPage(FakeProfile(FakeCookieStore()))
-            if profile_result is None:
+    monkeypatch.setattr(login_window_module, "QWebEngineView", FakeWebView)
+    monkeypatch.setattr(login_window_module, "QWebEngineProfile", build_profile)
 
-                class NoProfilePage(FakeWebPage):
-                    def __init__(self) -> None:
-                        pass
-
-                    def profile(self) -> None:
-                        return None
-
-                return NoProfilePage()
-            if cookie_store_result is None:
-
-                class NoStoreProfile(FakeProfile):
-                    def cookieStore(self) -> None:
-                        return None
-
-                return FakeWebPage(NoStoreProfile(FakeCookieStore()))
-            return page
-
-    monkeypatch.setattr(login_window_module, "QWebEngineView", BrokenView)
-
-    with pytest.raises(RuntimeError, match=expected_message):
+    with pytest.raises(RuntimeError, match="QWebEngineCookieStore is unavailable"):
         LoginWindow()
