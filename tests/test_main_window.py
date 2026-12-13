@@ -7,6 +7,7 @@ from typing import cast
 
 import pytest
 from PySide6.QtCore import Qt, QThread
+from PySide6.QtGui import QCloseEvent
 from PySide6.QtWidgets import QAbstractItemView, QApplication, QDialog, QFrame
 from qfluentwidgets import TableWidget
 
@@ -564,6 +565,124 @@ def test_clear_auth_session_resets_dirty_flag(qapp: QApplication) -> None:
     window.clear_auth_session()
 
     assert window._recycle_dirty is False
+
+
+class DetachableFileBrowser(FakeFileBrowser):
+    def __init__(self) -> None:
+        super().__init__()
+        self.close_calls: list[bool] = []
+
+    def close_downloads(self, *, wait: bool = True) -> None:
+        self.close_calls.append(wait)
+
+
+def test_detach_file_browser_without_backend_is_noop(qapp: QApplication) -> None:
+    window = MainWindow()
+
+    window.detach_file_browser()
+
+    assert window._file_browser is None
+    assert window.displayed_items() == ()
+
+
+def test_detach_file_browser_without_backend_logs_completion(
+    qapp: QApplication,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """无 backend 的早返回路径也必须成对记录 start/complete，否则日志会留下
+    只有开始没有结束的悬空事件，无法据此判断解绑是否跑完。"""
+    window = MainWindow()
+
+    with caplog.at_level("INFO", logger=main_window_module.LOGGER.name):
+        window.detach_file_browser()
+
+    assert "main_window.detach.start has_backend=False" in caplog.text
+    assert "main_window.detach.complete" in caplog.text
+
+
+def test_detach_file_browser_closes_downloads(
+    qapp: QApplication, sync_threads: None
+) -> None:
+    browser = DetachableFileBrowser()
+    window = MainWindow(browser)
+
+    window.detach_file_browser()
+
+    assert browser.close_calls == [False]
+
+
+def test_detach_file_browser_clears_ui_state(
+    qapp: QApplication, sync_threads: None
+) -> None:
+    browser = DetachableFileBrowser()
+    window = MainWindow(browser)
+    window.open_tree_path(
+        (ROOT_DIRECTORY_ID, "folder-1"),
+        (ROOT_DISPLAY_NAME, "Folder"),
+    )
+    assert window.displayed_items()
+
+    window.detach_file_browser()
+
+    assert window._file_browser is None
+    assert window.displayed_items() == ()
+    assert window.breadcrumb_names() == (ROOT_DISPLAY_NAME,)
+    assert window._directory_cache == {}
+    assert window._after_refresh is None
+
+
+def test_detach_file_browser_resets_download_recovery(
+    qapp: QApplication, sync_threads: None
+) -> None:
+    browser = DetachableFileBrowser()
+    window = MainWindow(browser)
+    window._download_recovery_done = True
+    window._download_recovery_failed = True
+
+    window.detach_file_browser()
+
+    assert window._download_recovery_done is False
+    assert window._download_recovery_failed is False
+
+
+def test_detach_file_browser_twice_keeps_single_close(
+    qapp: QApplication, sync_threads: None
+) -> None:
+    browser = DetachableFileBrowser()
+    window = MainWindow(browser)
+
+    window.detach_file_browser()
+    window.detach_file_browser()
+
+    assert browser.close_calls == [False]
+
+
+def test_detach_file_browser_keeps_upload_recovery_guard(
+    qapp: QApplication, sync_threads: None
+) -> None:
+    browser = DetachableFileBrowser()
+    window = MainWindow(browser)
+    window._upload_recovery_done = True
+
+    window.detach_file_browser()
+
+    assert window._upload_recovery_done is True
+
+
+def test_close_event_survives_detached_backend(
+    qapp: QApplication, sync_threads: None
+) -> None:
+    """关闭流程在登出解绑之后仍可执行：closeEvent 只能通过 getattr 触碰
+    已置空的 backend，否则用户在登出后关闭窗口会抛 AttributeError。"""
+    browser = DetachableFileBrowser()
+    window = MainWindow(browser)
+    window.detach_file_browser()
+    event = QCloseEvent()
+
+    window.closeEvent(event)
+
+    assert event.isAccepted()
+    assert window._file_browser is None
 
 
 def test_settings_interface_persists_non_transfer_settings(

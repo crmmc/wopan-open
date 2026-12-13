@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import logging
 import threading
 import time
 from collections.abc import Callable, Sequence
@@ -13,9 +14,14 @@ from PySide6.QtWidgets import QApplication
 
 from openwopan.app import controller as controller_module
 from openwopan.app.bootstrap import AppDependencies
-from openwopan.app.controller import ApplicationController
+from openwopan.app.controller import ApplicationController, ControllerOperationWorker
 from openwopan.auth.session import AuthSession
-from openwopan.auth.web_login import RestoredWebLogin
+from openwopan.auth.web_login import (
+    RestoredWebLogin,
+    ValidatedLoginUser,
+    WebLoginCoordinator,
+    WebLoginResult,
+)
 from openwopan.storage.credentials import CredentialStore
 from openwopan.storage.settings import AppSettings
 from openwopan.ui.main_window import MainWindow
@@ -67,12 +73,16 @@ class FakeLoginWindow:
         self.closed = False
         self.raised = False
         self.activated = False
+        self.capture_resets = 0
 
     def show_error(self, message: str) -> None:
         self.errors.append(message)
 
     def clear_error(self) -> None:
         self.errors.append("")
+
+    def reset_capture(self) -> None:
+        self.capture_resets += 1
 
     def show(self) -> None:
         self.shown = True
@@ -94,17 +104,25 @@ class FakeLoginCoordinator:
         self,
         fail: bool = False,
         restored_login: RestoredWebLogin | Exception | None = None,
+        fail_persist: bool = False,
     ) -> None:
         self.fail = fail
+        self.fail_persist = fail_persist
         self.restored_login = restored_login
         self.cookie_headers: list[str] = []
+        self.persisted_cookie_headers: list[str] = []
         self.restore_called = False
 
-    def complete(self, login_result: Any) -> AuthSession:
+    def validate(self, login_result: Any) -> AuthSession:
         self.cookie_headers.append(login_result.cookie_header)
         if self.fail:
             raise RuntimeError("invalid login")
         return AuthSession(account_id="user-1", display_name="User One")
+
+    def persist(self, session: AuthSession, login_result: Any) -> None:
+        self.persisted_cookie_headers.append(login_result.cookie_header)
+        if self.fail_persist:
+            raise RuntimeError("keyring unavailable")
 
     def restore_last_session(self) -> RestoredWebLogin | None:
         self.restore_called = True
@@ -146,9 +164,12 @@ def _build_harness(
     fail_login: bool = False,
     restored_login: RestoredWebLogin | Exception | None = None,
     settings: AppSettings | None = None,
+    fail_persist: bool = False,
 ) -> ControllerHarness:
     login_window = FakeLoginWindow()
-    coordinator = FakeLoginCoordinator(fail=fail_login, restored_login=restored_login)
+    coordinator = FakeLoginCoordinator(
+        fail=fail_login, restored_login=restored_login, fail_persist=fail_persist
+    )
     quit_calls: list[str] = []
     app_settings = settings or AppSettings()
     dependencies = AppDependencies(
@@ -200,6 +221,9 @@ def test_controller_completes_login_and_attaches_file_browser(qapp: object) -> N
     harness.login_window.cookie_header_captured.emit(f"WoCloud-Web-Token=%22{token}%22")
 
     assert harness.coordinator.cookie_headers == [f"WoCloud-Web-Token=%22{token}%22"]
+    assert harness.coordinator.persisted_cookie_headers == [
+        f"WoCloud-Web-Token=%22{token}%22"
+    ]
     assert harness.main_window.isVisible() is True
     assert harness.main_window.displayed_items()[0].name == "Folder"
     assert harness.login_window.closed is True
@@ -396,6 +420,188 @@ def test_controller_logout_without_session_skips_cleanup(qapp: object) -> None:
     assert harness.login_window.shown is True
 
 
+def test_controller_logout_does_not_quit(qapp: object) -> None:
+    restored_login = RestoredWebLogin(
+        session=AuthSession(account_id="user-1", display_name="User One"),
+        cookie_header="WoCloud-Web-Token=abc",
+    )
+    harness = _build_harness(restored_login=restored_login)
+    harness.controller.start()
+    harness.controller.prompt_login()
+
+    harness.controller.logout()
+
+    assert harness.quit_calls == []
+
+
+def test_controller_logout_while_login_pending_still_returns_to_login(
+    qapp: object,
+) -> None:
+    harness = _build_harness()
+    harness.controller.prompt_login()
+    # A worker from the window that logout is about to discard.
+    harness.controller._login_thread = RealQThread()
+
+    harness.controller.logout()
+
+    assert harness.login_window.shown is True
+    assert harness.quit_calls == []
+    harness.controller._login_thread = None
+
+
+def test_controller_logout_detaches_file_browser(qapp: object) -> None:
+    restored_login = RestoredWebLogin(
+        session=AuthSession(account_id="user-1", display_name="User One"),
+        cookie_header="WoCloud-Web-Token=abc",
+    )
+    harness = _build_harness(restored_login=restored_login)
+    harness.controller.start()
+    assert harness.main_window._file_browser is not None
+
+    harness.controller.logout()
+
+    assert harness.main_window._file_browser is None
+    assert harness.main_window.displayed_items() == ()
+
+
+def test_controller_logout_discards_browser_login_window(qapp: object) -> None:
+    created: list[FakeLoginWindow] = []
+    coordinator = FakeLoginCoordinator()
+    dependencies = AppDependencies(
+        credential_store=CredentialStore(),
+        web_login_coordinator=coordinator,  # type: ignore[arg-type]
+        file_browser_factory=lambda _cookie, _settings: FakeFileBrowser(),  # type: ignore[arg-type]
+        settings=AppSettings(),
+    )
+
+    def factory() -> FakeLoginWindow:
+        window = FakeLoginWindow()
+        created.append(window)
+        return window
+
+    main_window = MainWindow()
+    controller = ApplicationController(
+        dependencies,
+        main_window,
+        factory,  # type: ignore[arg-type]
+        lambda: None,
+    )
+
+    controller.prompt_login()
+    controller.logout()
+
+    assert len(created) == 2
+    assert created[0].closed is True
+    assert created[1].shown is True
+    assert controller._login_window is created[1]
+
+
+def test_controller_login_failure_allows_retry_in_same_window(
+    qapp: object, sync_threads: None
+) -> None:
+    harness = _build_harness(fail_login=True)
+    harness.controller.prompt_login()
+
+    harness.controller.complete_login("WoCloud-Web-Token=abc")
+
+    assert harness.login_window.errors[-1] == "登录失败，请重试"
+    assert harness.login_window.capture_resets == 1
+    assert harness.controller._login_thread is None
+
+
+def test_controller_login_failure_without_window_is_ignored(qapp: object) -> None:
+    harness = _build_harness()
+
+    harness.controller._on_login_failed()
+
+    assert harness.login_window.errors == []
+
+
+def test_controller_login_failure_from_discarded_window_is_ignored(
+    qapp: object,
+) -> None:
+    created: list[FakeLoginWindow] = []
+
+    def factory() -> FakeLoginWindow:
+        window = FakeLoginWindow()
+        created.append(window)
+        return window
+
+    dependencies = AppDependencies(
+        credential_store=CredentialStore(),
+        web_login_coordinator=FakeLoginCoordinator(),  # type: ignore[arg-type]
+        file_browser_factory=lambda _cookie, _settings: FakeFileBrowser(),  # type: ignore[arg-type]
+        settings=AppSettings(),
+    )
+    main_window = MainWindow()
+    controller = ApplicationController(
+        dependencies,
+        main_window,
+        factory,  # type: ignore[arg-type]
+        lambda: None,
+    )
+    controller.prompt_login()
+    discarded = created[0]
+    errors_before = list(discarded.errors)
+    controller.logout()
+
+    worker = ControllerOperationWorker(lambda: None)
+    worker.origin_window = discarded
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(controller, "sender", lambda: worker)
+        controller._on_login_failed()
+
+    assert discarded.errors == errors_before
+    assert discarded.capture_resets == 0
+
+
+def test_controller_logout_discards_stale_login_result(
+    qapp: object, sync_threads: None
+) -> None:
+    created: list[FakeLoginWindow] = []
+    coordinator = FakeLoginCoordinator()
+    dependencies = AppDependencies(
+        credential_store=CredentialStore(),
+        web_login_coordinator=coordinator,  # type: ignore[arg-type]
+        file_browser_factory=lambda _cookie, _settings: FakeFileBrowser(),  # type: ignore[arg-type]
+        settings=AppSettings(),
+    )
+
+    def factory() -> FakeLoginWindow:
+        window = FakeLoginWindow()
+        created.append(window)
+        return window
+
+    main_window = MainWindow()
+    controller = ApplicationController(
+        dependencies,
+        main_window,
+        factory,  # type: ignore[arg-type]
+        lambda: None,
+    )
+
+    controller.prompt_login()
+    original = created[0]
+    controller.logout()
+    # Simulate a late result from the run that belonged to the discarded window.
+    worker = ControllerOperationWorker(lambda: None)
+    worker.origin_window = original
+    main_window.hide()
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(controller, "sender", lambda: worker)
+        controller._on_login_succeeded(
+            (
+                AuthSession(account_id="user-1"),
+                FakeFileBrowser(),
+                WebLoginResult.from_cookie_header("WoCloud-Web-Token=abc"),
+            )
+        )
+
+    assert main_window.auth_session() is None
+    assert main_window.isVisible() is False
+    assert controller._login_window is created[1]
+
+
 def test_controller_complete_login_without_prompted_window(qapp: object) -> None:
     harness = _build_harness()
     token = "12345678-1234-1234-1234-123456789abc"
@@ -507,6 +713,72 @@ def test_controller_complete_login_ignores_duplicate_in_flight(qapp: object) -> 
     harness.controller._login_thread = None
 
 
+def test_controller_logout_pending_worker_does_not_block_new_login(
+    qapp: object, sync_threads: None
+) -> None:
+    created: list[FakeLoginWindow] = []
+
+    def factory() -> FakeLoginWindow:
+        window = FakeLoginWindow()
+        created.append(window)
+        return window
+
+    coordinator = FakeLoginCoordinator()
+    dependencies = AppDependencies(
+        credential_store=CredentialStore(),
+        web_login_coordinator=coordinator,  # type: ignore[arg-type]
+        file_browser_factory=lambda _cookie, _settings: FakeFileBrowser(),  # type: ignore[arg-type]
+        settings=AppSettings(),
+    )
+    main_window = MainWindow()
+    controller = ApplicationController(
+        dependencies,
+        main_window,
+        factory,  # type: ignore[arg-type]
+        lambda: None,
+    )
+    controller.prompt_login()
+    # The run logout discards is still winding down when the new window logs in.
+    stale_worker = ControllerOperationWorker(lambda: None)
+    stale_worker.origin_window = created[0]
+    stale_thread = RealQThread()
+    controller._login_worker = stale_worker
+    controller._login_thread = stale_thread
+
+    controller.logout()
+
+    token = "12345678-1234-1234-1234-123456789abc"
+    cookie_header = f"WoCloud-Web-Token=%22{token}%22"
+    controller.complete_login(cookie_header)
+
+    assert coordinator.cookie_headers == [cookie_header]
+    assert controller._login_thread is not stale_thread
+    assert main_window.displayed_items()[0].name == "Folder"
+
+
+def test_controller_finished_old_thread_keeps_new_login_references(
+    qapp: object, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    harness = _build_harness()
+    old_thread = RealQThread()
+    new_thread = RealQThread()
+    new_worker = ControllerOperationWorker(lambda: None)
+    harness.controller._login_thread = new_thread
+    harness.controller._login_worker = new_worker
+
+    monkeypatch.setattr(harness.controller, "sender", lambda: old_thread)
+    harness.controller._on_login_finished()
+
+    assert harness.controller._login_thread is new_thread
+    assert harness.controller._login_worker is new_worker
+
+    monkeypatch.setattr(harness.controller, "sender", lambda: new_thread)
+    harness.controller._on_login_finished()
+
+    assert harness.controller._login_thread is None
+    assert harness.controller._login_worker is None
+
+
 def test_controller_finished_thread_is_deleted_by_gui_cleanup(
     qapp: QApplication, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -592,18 +864,112 @@ def test_controller_restore_updates_main_window_on_gui_thread(
     assert handler_thread_ids == [gui_thread_id]
 
 
+def test_controller_stale_login_result_does_not_persist_credentials(
+    qapp: QApplication, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    caplog.set_level(logging.INFO, logger="openwopan.app.controller")
+    calls: list[tuple[str, str]] = []
+    validation_entered = threading.Event()
+    finish_validation = threading.Event()
+
+    class _RecordingCredentialStore(CredentialStore):
+        def __init__(self) -> None:  # noqa: D107 - test double, no keyring access
+            pass
+
+        def save_session_cookie(self, account_id: str, cookie_header: str) -> None:
+            calls.append(("save_session_cookie", account_id))
+
+        def save_last_account_id(self, account_id: str) -> None:
+            calls.append(("save_last_account_id", account_id))
+
+        def delete_session_cookie(self, account_id: str) -> None:
+            pass
+
+        def delete_last_account_id(self) -> None:
+            pass
+
+    class _BlockingValidator:
+        def validate_session(self, token: str) -> ValidatedLoginUser:
+            validation_entered.set()
+            assert finish_validation.wait(5.0)
+            return ValidatedLoginUser(account_id="old-account")
+
+    created: list[FakeLoginWindow] = []
+
+    def factory() -> FakeLoginWindow:
+        window = FakeLoginWindow()
+        created.append(window)
+        return window
+
+    store = _RecordingCredentialStore()
+    dependencies = AppDependencies(
+        credential_store=store,
+        web_login_coordinator=WebLoginCoordinator(store, lambda _cookie: _BlockingValidator()),
+        file_browser_factory=lambda _cookie, _settings: FakeFileBrowser(),  # type: ignore[arg-type]
+        settings=AppSettings(),
+    )
+    main_window = MainWindow()
+    controller = ApplicationController(
+        dependencies,
+        main_window,
+        factory,  # type: ignore[arg-type]
+        lambda: None,
+    )
+    monkeypatch.setattr(controller_module, "QThread", RealQThread)
+    monkeypatch.setattr(
+        controller_module.ControllerOperationWorker,
+        "moveToThread",
+        QObject.moveToThread,
+    )
+    controller.prompt_login()
+
+    controller.complete_login("WoCloud-Web-Token=abc")
+    assert validation_entered.wait(5.0)
+
+    # Logout discards the window while the old worker is still validating.
+    controller.logout()
+    finish_validation.set()
+
+    assert _wait_until(qapp, lambda: controller._login_thread is None)
+    assert "controller.complete_login.stale_result" in caplog.messages
+    assert calls == []
+    assert main_window.auth_session() is None
+    assert controller._login_window is created[1]
+
+
+def test_controller_login_persist_failure_allows_retry(
+    qapp: object, sync_threads: None
+) -> None:
+    harness = _build_harness(fail_persist=True)
+    harness.controller.prompt_login()
+
+    harness.controller.complete_login("WoCloud-Web-Token=abc")
+
+    assert harness.login_window.errors[-1] == "登录失败，请重试"
+    assert harness.login_window.capture_resets == 1
+    assert harness.login_window.closed is False
+    assert harness.main_window.auth_session() is None
+    assert harness.main_window.displayed_items() == ()
+    assert harness.controller._login_thread is None
+
+
 def test_controller_complete_login_updates_main_window_on_gui_thread(
     qapp: QApplication,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     gui_thread_id = threading.get_ident()
     worker_thread_ids: list[int] = []
+    persist_thread_ids: list[int] = []
     handler_thread_ids: list[int] = []
 
     class _ThreadCapturingCoordinator(FakeLoginCoordinator):
-        def complete(self, login_result: Any) -> AuthSession:
+        def validate(self, login_result: Any) -> AuthSession:
             worker_thread_ids.append(threading.get_ident())
-            return super().complete(login_result)
+            return super().validate(login_result)
+
+        def persist(self, session: AuthSession, login_result: Any) -> None:
+            persist_thread_ids.append(threading.get_ident())
+            super().persist(session, login_result)
 
     class _ThreadCapturingWindow(MainWindow):
         def set_auth_session(self, session: AuthSession) -> None:
@@ -641,4 +1007,5 @@ def test_controller_complete_login_updates_main_window_on_gui_thread(
     )
     assert worker_thread_ids
     assert worker_thread_ids[0] != gui_thread_id
+    assert persist_thread_ids == [gui_thread_id]
     assert handler_thread_ids == [gui_thread_id]

@@ -41,6 +41,9 @@ class LoginWindowBoundary(Protocol):
     def clear_error(self) -> None:
         """Clear the login error."""
 
+    def reset_capture(self) -> None:
+        """Allow the next login in this window to be reported again."""
+
     def show(self) -> None:
         """Show the login window."""
 
@@ -64,6 +67,10 @@ class ControllerOperationWorker(QObject):
     def __init__(self, operation: Callable[[], object]) -> None:
         super().__init__()
         self._operation = operation
+        # Set by the caller that owns this run; handlers read it off sender() so
+        # the terminal signals stay parameterless and the connections can remain
+        # bound GUI-thread methods (see qt-threading contract 1).
+        self.origin_window: object | None = None
 
     def run(self) -> None:
         """Run the operation and emit exactly one terminal signal."""
@@ -203,19 +210,35 @@ class ApplicationController(QObject):
         """Validate a captured Cookie header and attach file browsing on success."""
         LOGGER.info("controller.complete_login.start")
         if self._login_thread is not None:
-            LOGGER.debug("controller.complete_login.already_running")
-            return
+            # Duplicate suppression is per window: a run still winding down for a
+            # window that logout discarded must not block the new window's login.
+            # That run's late result is dropped by the origin check, and its
+            # finished handler leaves the newer run's references alone.
+            in_flight_origin = (
+                None if self._login_worker is None else self._login_worker.origin_window
+            )
+            if in_flight_origin is None or in_flight_origin is self._login_window:
+                LOGGER.debug("controller.complete_login.already_running")
+                return
 
+        # The result belongs to the window that produced it. Logging out discards
+        # that window while its worker may still be running, so a late result must
+        # not reopen the previous account or close the next window.
+        # Credentials are not persisted here: the worker only validates and builds
+        # the backend. A discarded attempt must never write its account back into
+        # the keyring after logout cleared it, so persistence happens in
+        # ``_on_login_succeeded`` once the origin check has passed.
         def complete() -> object:
             login_result = WebLoginResult.from_cookie_header(cookie_header)
-            session = self._dependencies.web_login_coordinator.complete(login_result)
+            session = self._dependencies.web_login_coordinator.validate(login_result)
             file_browser = self._dependencies.file_browser_factory(
                 cookie_header,
                 self._dependencies.settings,
             )
-            return session, file_browser
+            return session, file_browser, login_result
 
         worker = ControllerOperationWorker(complete)
+        worker.origin_window = self._login_window
         thread = QThread(self)
         worker.moveToThread(thread)
         thread.started.connect(worker.run)
@@ -230,38 +253,98 @@ class ApplicationController(QObject):
         self._login_thread = thread
         thread.start()
 
+    def _login_worker_origin(self) -> LoginWindowBoundary | None:
+        """Read the login window that started the reporting worker."""
+        worker = self.sender()
+        origin = getattr(worker, "origin_window", None)
+        return cast(LoginWindowBoundary | None, origin)
+
+    def _is_current_login_window(self, origin_window: LoginWindowBoundary | None) -> bool:
+        """Return whether a login result still belongs to the active login attempt.
+
+        A run started without a tracked window (only reachable from code, since the
+        signal is emitted by a window) carries no origin to compare against, so it
+        is never treated as stale. Once a window is recorded, logout discards it,
+        and any result still carrying the discarded instance is dropped.
+        """
+        return origin_window is None or origin_window is self._login_window
+
     def _on_login_succeeded(self, result: object) -> None:
-        session, file_browser = cast(tuple[AuthSession, FileBrowserBackend], result)
-        login_window = self._login_window
+        origin_window = self._login_worker_origin()
+        if not self._is_current_login_window(origin_window):
+            LOGGER.info("controller.complete_login.stale_result")
+            return
+        session, file_browser, login_result = cast(
+            tuple[AuthSession, FileBrowserBackend, WebLoginResult], result
+        )
+        try:
+            self._dependencies.web_login_coordinator.persist(session, login_result)
+        except Exception:
+            # Parity with validation failures: a credential that cannot be saved
+            # means no usable session, so the window stays open for a retry.
+            LOGGER.warning("controller.complete_login.persist_failed")
+            self._retry_login_after_failure(origin_window)
+            return
         self._main_window.set_auth_session(session)
         self._main_window.set_file_browser(file_browser)
         self._main_window.show()
-        if login_window is not None:
-            login_window.close()
+        if origin_window is not None:
+            origin_window.close()
         self._login_window = None
         LOGGER.info("controller.complete_login.success")
 
     def _on_login_web_login_error(self) -> None:
         LOGGER.info("controller.complete_login.web_login_error")
-        if self._login_window is not None:
-            self._login_window.show_error("登录失败，请重试")
+        self._retry_login_after_failure(self._login_worker_origin())
 
     def _on_login_failed(self) -> None:
         LOGGER.info("controller.complete_login.failed")
-        if self._login_window is not None:
-            self._login_window.show_error("登录失败，请重试")
+        self._retry_login_after_failure(self._login_worker_origin())
+
+    def _retry_login_after_failure(self, origin_window: LoginWindowBoundary | None) -> None:
+        """Show the failure and re-arm capture so the same window can retry."""
+        if not self._is_current_login_window(origin_window):
+            LOGGER.info("controller.complete_login.stale_result")
+            return
+        if origin_window is None:
+            return
+        origin_window.show_error("登录失败，请重试")
+        origin_window.reset_capture()
 
     def _on_login_finished(self) -> None:
         thread = self.sender()
         if isinstance(thread, QThread):
             thread.deleteLater()
+        if thread is not self._login_thread:
+            # A run discarded by logout is winding down next to the new run;
+            # clearing here would null the references of the current attempt.
+            return
         self._login_worker = None
         self._login_thread = None
 
     def logout(self) -> None:
-        """Clear the current persisted session and return to login."""
+        """Clear the current session and the browser login state, then return to login.
+
+        The previous backend carries the old account's cookie, and the embedded
+        browser keeps the official page logged in. Both have to go, or the next
+        login window opens already authenticated and never reports a new login.
+        """
         session = self._main_window.auth_session()
         LOGGER.info("controller.logout.start has_session=%s", session is not None)
+        if self._login_thread is not None:
+            # The discarded window's worker keeps running; its result is dropped by
+            # the origin check rather than waited on, which would block the GUI.
+            LOGGER.info("controller.logout.login_pending")
+
+        login_window = self._login_window
+        # Clear the reference before closing: the finished handler quits the app
+        # when the login window closes while the main window is hidden, and logout
+        # is expected to survive that close.
+        self._login_window = None
+        if login_window is not None:
+            login_window.close()
+
+        self._main_window.detach_file_browser()
         if session is not None:
             try:
                 self._dependencies.credential_store.delete_session_cookie(session.account_id)

@@ -206,6 +206,29 @@ def test_web_login_coordinator_restore_returns_none_without_cookie() -> None:
     assert coordinator.restore_last_session() is None
 
 
+def test_web_login_coordinator_validate_writes_nothing_and_persist_writes_both_keys() -> None:
+    store = FakeCredentialStore()
+    validator = FakeValidator(ValidatedLoginUser(account_id="user-1", display_name="User One"))
+    coordinator = WebLoginCoordinator(store, lambda _cookie: validator)
+    result = WebLoginResult.from_cookie_header(
+        'WoCloud-Web-Token=%2212345678-1234-1234-1234-123456789abc%22'
+    )
+
+    session = coordinator.validate(result)
+
+    assert session.account_id == "user-1"
+    assert session.token_preview == "123456...789abc"
+    assert store.saved_account_id is None
+    assert store.saved_cookie_header is None
+    assert store.last_account_id is None
+
+    coordinator.persist(session, result)
+
+    assert store.saved_account_id == "user-1"
+    assert store.saved_cookie_header == result.cookie_header
+    assert store.last_account_id == "user-1"
+
+
 def test_extract_wocloud_token_rejects_empty_value() -> None:
     with pytest.raises(WebLoginTokenError, match="WoCloud-Web-Token is empty"):
         extract_wocloud_token('WoCloud-Web-Token=""')

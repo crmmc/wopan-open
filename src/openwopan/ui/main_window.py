@@ -3654,6 +3654,60 @@ class MainWindow(_MainWindowBase):
         self.file_interface.set_storage_usage(None)
         self.setWindowTitle("OpenWoPan")
 
+    def detach_file_browser(self) -> None:
+        """Drop the authenticated backend and return the file page to its login state.
+
+        Logging out must leave no usable channel behind: the previous backend
+        carries the old account's cookie, and its download scheduler keeps writing
+        the shared on-disk shards. Closing it cooperatively preserves resume state,
+        so the next login's backend picks the unfinished work back up.
+
+        Unlike :meth:`closeEvent` this neither hides nor closes the window, and it
+        must not: logout returns to the login window while the app keeps running.
+        """
+        file_browser = self._file_browser
+        LOGGER.info("main_window.detach.start has_backend=%s", file_browser is not None)
+        if file_browser is not None:
+            close_downloads = getattr(file_browser, "close_downloads", None)
+            if callable(close_downloads):
+                close_thread = QThread(self)
+                close_worker = BrowserOperationWorker(lambda: close_downloads(wait=False))
+                close_worker.moveToThread(close_thread)
+                close_thread.started.connect(close_worker.run)
+                close_worker.succeeded.connect(close_thread.quit)
+                close_worker.failed.connect(close_thread.quit)
+                close_worker.login_required.connect(close_thread.quit)
+                close_thread.finished.connect(self._clear_download_close)
+                self._download_close_thread = close_thread
+                self._download_close_worker = close_worker
+                close_thread.start()
+
+            self._file_browser = None
+            self._items = []
+            self._after_refresh = None
+            self._breadcrumb = [
+                BreadcrumbEntry(item_id=ROOT_DIRECTORY_ID, name=ROOT_DISPLAY_NAME)
+            ]
+            self._invalidate_directory_cache()
+            self._paused_uploads.clear()
+            self._upload_pending.clear()
+            self._folder_prepare_pending.clear()
+            self._download_target_pending.clear()
+            self._download_operations.clear()
+            self._download_reserved_targets.clear()
+            self._upload_conflict_pending.clear()
+            self._upload_scan_pending.clear()
+            # Download recovery is per-backend: the old scheduler's tasks live in
+            # persistent state the next backend must re-enqueue, so the once-only
+            # guard has to re-arm. Uploads keep their once-per-session guard because
+            # their rows never left the table and would only be duplicated.
+            self._download_recovery_done = False
+            self._download_recovery_failed = False
+            self._set_status("请先登录")
+            self.refresh_cloud_usage()
+            self._render_items()
+        LOGGER.info("main_window.detach.complete")
+
     def auth_session(self) -> AuthSession | None:
         """Return the current safe session summary."""
         return self._auth_session
