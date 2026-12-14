@@ -402,16 +402,14 @@ class FileBrowserService:
                 session_id = snapshot.spec.upload_task_id
                 record_snapshot = snapshot
                 break
-        if self._upload_engine.discard(task_id) is None:
+        if self._upload_engine.has_worker(task_id):
+            # Executing (paused included): cancel and wait under the caller's
+            # timeout; engine.discard's own wait is not used here so the
+            # service contract (timeout -> False) is honoured exactly.
             self._upload_engine.cancel(task_id, cleanup=True)
-            if self._upload_engine.has_worker(task_id) and not self._upload_engine.wait_worker_exit(
-                task_id, timeout
-            ):
+            if not self._upload_engine.wait_worker_exit(task_id, timeout):
                 return False
-            if self._upload_engine.discard(task_id) is None and self._upload_engine.has_worker(
-                task_id
-            ):
-                return False
+        self._upload_engine.discard(task_id)
         if self._upload_store is not None:
             candidates = {session_id, task_id}
             if record_snapshot is not None:

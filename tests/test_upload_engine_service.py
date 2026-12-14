@@ -1,67 +1,25 @@
-"""Service-level wiring of the upload engine (no Qt)."""
+"""Service-level wiring of the upload engine: submit, control and recovery (no Qt)."""
 
 from __future__ import annotations
 
 import threading
-import time
 from collections.abc import Callable
 from pathlib import Path
 
 import pytest
 from test_file_browser import FakeClient
+from upload_engine_fixtures import _item_service as _item
+from upload_engine_fixtures import _service, _wait_for
 
 from openwopan.app.file_browser import FileBrowserError, FileBrowserService
 from openwopan.storage.settings import AppSettings
 from openwopan.tasks.scheduler import DownloadScheduler
 from openwopan.tasks.upload import UploadTaskState, UploadTaskStore, make_upload_task_id
-from openwopan.tasks.upload_control import UploadControl
 from openwopan.tasks.upload_engine import UploadEngine
 from openwopan.tasks.upload_types import (
-    UploadLoginRequiredError,
-    UploadTaskEvent,
     UploadTaskSpec,
 )
-from openwopan.wopan.errors import WopanAuthenticationError
-from openwopan.wopan.models import WopanItem, WopanItemKind
-
-
-def _item(parent_id: str, name: str, size: int) -> WopanItem:
-    return WopanItem(
-        item_id="uploaded",
-        name=name,
-        kind=WopanItemKind.FILE,
-        parent_id=parent_id,
-        download_id="fid",
-        size=size,
-    )
-
-
-def _service(tmp_path: Path, *, max_concurrent_uploads: int = 2) -> FileBrowserService:
-    scheduler = DownloadScheduler(max_concurrent_downloads=1)
-    engine = UploadEngine(
-        execute=lambda spec, control, progress: _item(
-            spec.parent_id, spec.upload_name or spec.local_path.name, 1
-        ),
-        max_concurrent_uploads=max_concurrent_uploads,
-    )
-    return FileBrowserService(
-        FakeClient(),  # type: ignore[arg-type]
-        settings=AppSettings(
-            max_concurrent_uploads=max_concurrent_uploads, enable_quick_transfer=False
-        ),
-        download_scheduler=scheduler,
-        upload_store=UploadTaskStore(tmp_path / "uploads"),
-        upload_engine=engine,
-    )
-
-
-def _wait_for(condition: Callable[[], bool], timeout: float = 5.0) -> None:
-    deadline = time.monotonic() + timeout
-    while time.monotonic() < deadline:
-        if condition():
-            return
-        time.sleep(0.005)
-    assert condition()
+from openwopan.wopan.models import WopanItem
 
 
 def test_submit_upload_deduplicates_by_target(tmp_path: Path) -> None:
@@ -78,7 +36,6 @@ def test_submit_upload_deduplicates_by_target(tmp_path: Path) -> None:
         service.close_downloads()
         service.close_uploads()
 
-
 def test_submit_upload_honours_explicit_task_id(tmp_path: Path) -> None:
     service = _service(tmp_path)
     local_path = tmp_path / "restored.bin"
@@ -90,7 +47,6 @@ def test_submit_upload_honours_explicit_task_id(tmp_path: Path) -> None:
     finally:
         service.close_downloads()
         service.close_uploads()
-
 
 @pytest.mark.parametrize(
     ("parent_id", "name", "match"),
@@ -114,7 +70,6 @@ def test_submit_upload_validates_inputs(
         service.close_downloads()
         service.close_uploads()
 
-
 def test_submit_upload_rejects_missing_and_non_file(tmp_path: Path) -> None:
     service = _service(tmp_path)
     folder = tmp_path / "folder"
@@ -128,6 +83,14 @@ def test_submit_upload_rejects_missing_and_non_file(tmp_path: Path) -> None:
         service.close_downloads()
         service.close_uploads()
 
+def test_submit_upload_rejects_empty_path_name(tmp_path: Path) -> None:
+    service = _service(tmp_path)
+    try:
+        with pytest.raises(FileBrowserError, match="上传文件名称不能为空"):
+            service.submit_upload("0", Path(""))
+    finally:
+        service.close_downloads()
+        service.close_uploads()
 
 def test_pause_resume_cancel_and_discard_round_trip(tmp_path: Path) -> None:
     gate = threading.Event()
@@ -160,7 +123,6 @@ def test_pause_resume_cancel_and_discard_round_trip(tmp_path: Path) -> None:
         service.close_downloads()
         service.close_uploads()
 
-
 def test_discard_upload_task_cancels_active_execution(tmp_path: Path) -> None:
     gate = threading.Event()
 
@@ -189,7 +151,6 @@ def test_discard_upload_task_cancels_active_execution(tmp_path: Path) -> None:
         service.close_downloads()
         service.close_uploads()
 
-
 def test_update_settings_propagates_upload_limit(tmp_path: Path) -> None:
     service = _service(tmp_path, max_concurrent_uploads=1)
     try:
@@ -204,7 +165,6 @@ def test_update_settings_propagates_upload_limit(tmp_path: Path) -> None:
     finally:
         service.close_downloads()
         service.close_uploads()
-
 
 def test_recover_uploads_registers_paused_engine_tasks(tmp_path: Path) -> None:
     store = UploadTaskStore(tmp_path / "uploads")
@@ -248,54 +208,6 @@ def test_recover_uploads_registers_paused_engine_tasks(tmp_path: Path) -> None:
         ]
         assert service.resume_upload(task_id) is True
         _wait_for(lambda: engine.records()[0].status == "已完成")
-    finally:
-        service.close_downloads()
-        service.close_uploads()
-
-
-def test_login_required_upload_maps_to_engine_signal(tmp_path: Path) -> None:
-    class LoginExpiredClient(FakeClient):
-        def upload_file(self, parent_id: str, local_path: Path, **kwargs: object) -> WopanItem:
-            raise WopanAuthenticationError("expired")
-
-    events: list[UploadTaskEvent] = []
-    service = FileBrowserService(
-        LoginExpiredClient(),  # type: ignore[arg-type]
-        settings=AppSettings(enable_quick_transfer=False),
-        download_scheduler=DownloadScheduler(max_concurrent_downloads=1),
-        upload_event_callback=events.append,
-    )
-    local_path = tmp_path / "expired.bin"
-    local_path.write_bytes(b"data")
-    try:
-        service.submit_upload("0", local_path, "expired.bin")
-        _wait_for(lambda: any(event.status == "失败" for event in events))
-        failure = next(event for event in events if event.status == "失败")
-        assert failure.login_required is True
-        assert "登录已过期" in failure.error
-    finally:
-        service.close_downloads()
-        service.close_uploads()
-
-
-def test_execute_upload_maps_login_error(tmp_path: Path) -> None:
-    class LoginExpiredClient(FakeClient):
-        def upload_file(self, parent_id: str, local_path: Path, **kwargs: object) -> WopanItem:
-            raise WopanAuthenticationError("expired")
-
-    service = FileBrowserService(
-        LoginExpiredClient(),  # type: ignore[arg-type]
-        settings=AppSettings(enable_quick_transfer=False),
-        download_scheduler=DownloadScheduler(max_concurrent_downloads=1),
-    )
-    local_path = tmp_path / "expired.bin"
-    local_path.write_bytes(b"data")
-    spec = UploadTaskSpec(task_id="t", parent_id="0", local_path=local_path)
-    try:
-        with pytest.raises(UploadLoginRequiredError):
-            service._execute_upload(  # type: ignore[attr-defined]
-                spec, UploadControl(), lambda done, total: None
-            )
     finally:
         service.close_downloads()
         service.close_uploads()

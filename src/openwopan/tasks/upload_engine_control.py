@@ -142,6 +142,10 @@ class UploadControlPlane:
             control = self._controls.get(task_id)
             if control is not None:
                 control.request_cancel(cleanup=cleanup)
+                # A body still waiting in the pool queue (slot held elsewhere,
+                # deferred executor) can be dropped at once; otherwise its done
+                # callback would only fire after an unrelated worker frees.
+                self._runner.cancel_pending(task_id)
                 return True
             self._queue_remove(task_id)
             state.status = "已取消"
