@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import logging
 import os
+import sqlite3
 import subprocess
 import sys
 import threading
@@ -9748,6 +9749,9 @@ def test_recovered_download_row_upserts_restored_row(
     rows = window.transfer_interface.download_records
     assert len(rows) == 1
     assert rows[0].status == "等待中"
+    # 窗口结构写入队即返回（不阻塞 GUI）；读前先排空再校验落盘。
+    assert window._transfer_history is not None
+    assert window._transfer_history.flush()
     db_rows = store.load_all()
     assert len(db_rows) == 1
     assert db_rows[0].status == "等待中"
@@ -10185,3 +10189,114 @@ def test_transfer_purge_handlers_ignore_malformed_or_log_failures(
     )
     window._on_transfer_purge_failed("boom")
     assert failures and any("transfer_purge.failed" in message for message in failures)
+
+
+# ---------------------------------------------------------------------------
+# T03: batch writer wiring (failure isolation, shutdown drain)
+# ---------------------------------------------------------------------------
+
+
+class _AlwaysFailingBatchStore(TransferRecordStore):
+    """Store whose batch transactions fail, as a disk error would."""
+
+    def apply_batch(self, operations: object) -> int:  # type: ignore[override]
+        raise sqlite3.OperationalError("disk I/O error")
+
+
+def test_persist_failure_is_observable_and_never_breaks_ui_state(
+    qapp: QApplication, tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    """AC1-c：批写失败可观测（日志+flush False），界面内存行照常更新。"""
+    adapter = TransferHistoryAdapter(_AlwaysFailingBatchStore(tmp_path / "records.sqlite3"))
+    interface = TransferInterface(persistence=adapter)
+    record = _history_record("download-1", "download", status="下载中")
+    interface.add_download_record(record)
+    interface.update_record("download", "download-1", bytes_done=50)
+
+    with caplog.at_level(logging.ERROR, logger="openwopan.app.transfer_history"):
+        interface._flush_pending_record_persist()
+        assert not adapter.flush()
+
+    assert any("transfer_history.save.failed" in r.message for r in caplog.records)
+    assert interface.update_record("download", "download-1", status="已完成")
+    row = interface._find_record("download", "download-1")
+    assert row is not None and row.status == "已完成"
+
+
+def test_stop_record_persistence_drains_queued_progress_to_disk(
+    qapp: QApplication, tmp_path: Path
+) -> None:
+    """退出排空：关窗路径把待写进度交给后台批写并在 2s 内落盘（读回校验）。"""
+    store = _opened_store(tmp_path)
+    adapter = TransferHistoryAdapter(store)
+    interface = TransferInterface(persistence=adapter)
+    interface.add_download_record(_history_record("download-1", "download", status="下载中"))
+    assert interface.update_record("download", "download-1", bytes_done=88)
+    assert ("download", "download-1") in interface._persist_dirty
+
+    interface.stop_record_persistence()
+
+    reader = TransferRecordStore(store.path)
+    reader.open()
+    try:
+        rows = reader.load_all()
+    finally:
+        reader.close()
+    assert [(row.task_id, row.bytes_done) for row in rows] == [("download-1", 88)]
+    assert not interface._persist_timer.isActive()
+    store.close()
+
+
+def test_delete_then_relogin_download_recovery_recreates_row(
+    qapp: QApplication, sync_threads: None, tmp_path: Path
+) -> None:
+    """删除语义（M2 声明）：重新登录的下载恢复回写同 key 会重建行。
+
+    理由：下载恢复按后端一次性重新武装（`set_file_browser` / 登出都会复位
+    `_download_recovery_done`），因为下载任务状态仍存在于 `DownloadTaskStore`；
+    用户删的是历史行，不是磁盘上的续传状态，重建行与调度器事实一致。
+    """
+    store = _opened_store(tmp_path)
+    window = MainWindow(WorkerFileBrowser(), transfer_record_store=store)
+    window.transfer_interface.add_download_record(_history_record("download-9", "download"))
+    window.transfer_interface.remove_records("download", {"download-9"})
+
+    persisted = SimpleNamespace(
+        task_id="download-9",
+        name="download-9.bin",
+        target_path=Path("/tmp/download-9.bin"),
+        status="等待中",
+        total_bytes=9,
+        bytes_done=2,
+        active_connections=0,
+        max_connections=1,
+        supports_resume=True,
+    )
+    window._add_persisted_download_record(persisted, render=False)
+    window.transfer_interface.stop_record_persistence()
+
+    rows = store.load_all()
+    assert [(row.task_id, row.status) for row in rows] == [("download-9", "等待中")]
+    store.close()
+
+
+def test_history_restore_cannot_resurrect_deleted_row(
+    qapp: QApplication, sync_threads: None, tmp_path: Path
+) -> None:
+    """删除语义（M2 声明）：历史加载每会话一次，删除后不会再有恢复回写。"""
+    store = _opened_store(tmp_path)
+    browser = HistoryRestoreBrowser()
+    window = MainWindow(browser, transfer_record_store=store)
+    window.set_file_browser(browser)
+    window._on_transfer_history_loaded((_history_record("download-7", "download"),))
+    window.transfer_interface.remove_records("download", {"download-7"})
+    window.transfer_interface.stop_record_persistence()
+    assert [row.task_id for row in store.load_all()] == []
+
+    # 一次性守卫：再次触发加载不会重放历史行。
+    window._load_transfer_history()
+    window.transfer_interface.stop_record_persistence()
+
+    assert [row.task_id for row in store.load_all()] == []
+    assert window.transfer_interface.download_records == []
+    store.close()

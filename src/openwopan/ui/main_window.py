@@ -1205,6 +1205,12 @@ class TransferInterface(QWidget):
         """Flush pending progress writes and stop the tick; called on window close."""
         self._persist_timer.stop()
         self._flush_pending_record_persist()
+        # Writes are queued on a background writer; wait for it to commit so a
+        # clean exit cannot silently drop the last progress batch. The adapter
+        # bounds the wait (2 s) and logs a timeout instead of blocking exit.
+        flush = getattr(self._persistence, "flush", None)
+        if callable(flush):
+            flush()
 
     def _discard_pending_progress(self, direction: str) -> None:
         """Drop one direction's pending coalesced render; the caller renders it now."""
@@ -3213,7 +3219,12 @@ class MainWindow(_MainWindowBase):
         if transfer_record_store is not None:
             from openwopan.app.transfer_history import TransferHistoryAdapter
 
-            self._transfer_history = TransferHistoryAdapter(transfer_record_store)
+            # 结构写（新增/状态/终态/删除）在 GUI 线程调用：只入队、立即返回，
+            # 绝不等磁盘（T03「慢写不阻塞 GUI」）。落盘由关窗
+            # stop_record_persistence → flush() 以及读路径的排空保证。
+            self._transfer_history = TransferHistoryAdapter(
+                transfer_record_store, await_structural_writes=False
+            )
         self.transfer_interface = TransferInterface(self, persistence=self._transfer_history)
         self.account_interface = AccountInterface(self)
         self.setting_interface = SettingsInterface(

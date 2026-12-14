@@ -12,13 +12,17 @@ from __future__ import annotations
 import logging
 import sqlite3
 import threading
-from collections.abc import Iterable, Mapping
+from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 from platformdirs import user_data_path
 
 from openwopan.storage.settings import APP_AUTHOR, APP_NAME
+
+if TYPE_CHECKING:
+    from openwopan.storage.transfer_record_batches import TransferRecordOperation
 
 LOGGER = logging.getLogger(__name__)
 
@@ -111,6 +115,11 @@ _SQL_SELECT_ALL = (
     "ORDER BY updated_at ASC, created_at ASC, direction ASC, task_id ASC"
 )
 _SQL_DELETE = "DELETE FROM transfer_records WHERE direction = ? AND task_id = ?"
+# Progress-only batch update: guarded (no insert), so a deleted row never returns.
+_SQL_UPDATE_PROGRESS = (
+    "UPDATE transfer_records SET bytes_done = ?, active_connections = ?, updated_at = ? "
+    "WHERE direction = ? AND task_id = ?"
+)
 # Retention rule (PRD 10-01 B6 R5): expire terminal rows by updated_at only —
 # 已完成/已取消 in either direction, or an upload 失败 that is not retryable.
 # Retryable uploads and every non-terminal row (已暂停 etc.) are never matched.
@@ -236,6 +245,22 @@ class TransferRecordStore:
             connection = self._require_connection()
             connection.executemany(_SQL_DELETE, [(direction, task_id) for task_id in ids])
             connection.commit()
+
+    def apply_batch(self, operations: Sequence[TransferRecordOperation]) -> int:
+        """Execute ordered operations in one transaction; all-or-nothing.
+
+        Returns the number of executed operations (progress updates without a
+        task id and deletes without ids are skipped, not counted). Any failure
+        rolls the whole batch back and re-raises, so previously committed rows
+        stay readable — the caller keeps the last confirmed state instead of a
+        half-applied batch. Sequencing lives in ``transfer_record_batches``
+        (imported lazily: that module imports this one for the SQL text).
+        """
+        from openwopan.storage.transfer_record_batches import apply_operations
+
+        with self._lock:
+            connection = self._require_connection()
+            return apply_operations(connection, operations)
 
     def load_all(self) -> list[TransferRecordRow]:
         """Return all rows ordered by update time ascending with a stable tie-break."""
