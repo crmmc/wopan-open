@@ -30,7 +30,7 @@ import benchmark_metrics as bm  # noqa: E402
 import benchmark_probe as probe  # noqa: E402
 import benchmark_selfcheck as selfcheck  # noqa: E402
 
-from openwopan.ui.main_window import TransferRecord  # noqa: E402
+from openwopan.tasks.transfer_record import TransferRecord  # noqa: E402
 
 SWITCHES = 100
 

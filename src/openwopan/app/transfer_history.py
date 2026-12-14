@@ -1,11 +1,11 @@
-"""App-layer adapter between UI transfer records and the SQLite history store.
+"""App-layer adapter between domain transfer records and the SQLite history store.
 
-The adapter implements the UI-side :class:`TransferRecordPersistence` protocol
-(defined in ``openwopan.ui.main_window`` without Qt dependencies) and converts
-``TransferRecord`` models to and from ``TransferRecordRow`` storage rows. All
-database failures degrade to in-memory state with an exception-level log: the
-transfer center keeps working even when the database is unusable, and the main
-window never sees a persistence error.
+The adapter implements the :class:`TransferRecordPersistence` protocol
+(defined in ``openwopan.tasks.transfer_record`` without Qt dependencies) and
+converts ``TransferRecord`` models to and from ``TransferRecordRow`` storage
+rows. All database failures degrade to in-memory state with an exception-level
+log: the transfer center keeps working even when the database is unusable, and
+the main window never sees a persistence error.
 """
 
 from __future__ import annotations
@@ -21,7 +21,7 @@ from openwopan.storage.transfer_records import (
     TransferRecordRow,
     TransferRecordStore,
 )
-from openwopan.ui.main_window import TransferRecord
+from openwopan.tasks.transfer_record import TransferRecord
 
 LOGGER = logging.getLogger(__name__)
 _SECONDS_PER_DAY = 86400.0
@@ -127,7 +127,7 @@ class TransferHistoryAdapter:
 
 
 def _to_row(record: TransferRecord) -> TransferRecordRow:
-    """Project a UI record onto a storage row (no URL or credential fields exist)."""
+    """Project a transfer record onto a storage row (no URL or credential fields exist)."""
     return TransferRecordRow(
         direction=record.direction,
         task_id=record.task_id,

@@ -17,7 +17,7 @@ from openwopan.storage.transfer_records import (
     _row_from_values,
     transfer_records_db_path,
 )
-from openwopan.ui.main_window import TransferRecord
+from openwopan.tasks.transfer_record import TransferRecord
 
 
 def _row(**overrides: object) -> TransferRecordRow:

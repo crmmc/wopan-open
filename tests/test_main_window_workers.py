@@ -35,9 +35,11 @@ from openwopan.app.file_browser import (
     FileBrowserUploadCancelledError,
 )
 from openwopan.app.transfer_history import TransferHistoryAdapter
+from openwopan.auth.session import AuthSession
 from openwopan.storage.settings import AppSettings
 from openwopan.storage.transfer_records import TransferRecordStore
 from openwopan.tasks.download import DownloadTaskControl, DownloadTaskState, DownloadTaskStore
+from openwopan.tasks.transfer_record import TransferKey, TransferRecord
 from openwopan.tasks.upload import (
     FolderUploadJob,
     MergeUploadEstimate,
@@ -60,7 +62,6 @@ from openwopan.ui.main_window import (
     PendingUploadTask,
     PlaceholderInterface,
     TransferInterface,
-    TransferRecord,
     UploadConflictDialog,
     UploadSummaryDialog,
     UploadWorker,
@@ -3785,6 +3786,471 @@ def test_main_window_download_events_coalesce_progress_and_connections(
 
     scheduled[0]()
     assert render_calls == ["download", "download"]
+
+
+# ---------------------------------------------------------------------------
+# AC1: identity isolation, single terminal transition, retry generations
+# ---------------------------------------------------------------------------
+
+
+def test_same_task_id_across_accounts_and_directions_never_overwrites(
+    qapp: QApplication,
+) -> None:
+    transfer = TransferInterface()
+    download_row = _make_record("same-id", account_id="account-a")
+    upload_row = _make_record(
+        "same-id", direction="upload", account_id="account-b", status="上传中"
+    )
+    transfer.add_download_record(download_row)
+    transfer.add_upload_record(upload_row)
+
+    transfer.update_record("download", "same-id", bytes_done=1024)
+
+    assert download_row.bytes_done == 1024
+    assert upload_row.bytes_done == 0
+    assert download_row.key != upload_row.key
+    assert download_row.key == TransferKey("account-a", "download", "same-id")
+
+
+def test_same_id_rows_across_accounts_are_looked_up_by_the_current_account(
+    qapp: QApplication,
+) -> None:
+    transfer = TransferInterface()
+    old_account_row = _make_record("same-id", account_id="account-a")
+    new_account_row = _make_record("same-id", account_id="account-b")
+    transfer.add_download_record(old_account_row)
+    transfer.add_download_record(new_account_row)
+    assert transfer._find_record("download", "same-id") is old_account_row
+
+    transfer.current_account_id = "account-b"
+    transfer.update_record("download", "same-id", bytes_done=1024)
+    assert new_account_row.bytes_done == 1024
+    assert old_account_row.bytes_done == 0
+
+    transfer.current_account_id = "account-a"
+    transfer.update_record("download", "same-id", bytes_done=2048)
+    assert old_account_row.bytes_done == 2048
+    assert new_account_row.bytes_done == 1024
+
+    # Both rows survive: a same-id task from another account is never replaced.
+    assert transfer.download_records == [old_account_row, new_account_row]
+
+
+def test_add_record_from_another_account_appends_instead_of_overwriting(
+    qapp: QApplication,
+) -> None:
+    transfer = TransferInterface()
+    old_account_row = _make_record("same-id", account_id="account-a", status="已暂停")
+    transfer.add_download_record(old_account_row)
+
+    new_account_row = _make_record("same-id", account_id="account-b", status="下载中")
+    transfer.add_download_record(new_account_row)
+
+    assert transfer.download_records == [old_account_row, new_account_row]
+    assert transfer._find_record("download", "same-id") is old_account_row
+
+    transfer.current_account_id = "account-b"
+    assert transfer._find_record("download", "same-id") is new_account_row
+
+
+def test_window_session_scopes_transfer_lookup_to_the_current_account(
+    qapp: QApplication,
+) -> None:
+    window = MainWindow(WorkerFileBrowser())
+    old_account_row = _make_record("same-id", account_id="account-a")
+    new_account_row = _make_record("same-id", account_id="account-b")
+    window.transfer_interface.add_download_record(old_account_row)
+    window.transfer_interface.add_download_record(new_account_row)
+
+    window.set_auth_session(AuthSession(account_id="account-b", display_name="User B"))
+    window.transfer_interface.update_record("download", "same-id", bytes_done=10)
+    assert new_account_row.bytes_done == 10
+    assert old_account_row.bytes_done == 0
+
+    window.clear_auth_session()
+    assert window.transfer_interface.current_account_id == ""
+    assert window.transfer_interface._find_record("download", "same-id") is old_account_row
+
+
+def test_window_stamps_the_current_account_on_created_and_recovered_rows(
+    qapp: QApplication, sync_threads: None
+) -> None:
+    browser = WorkerFileBrowser()
+    window = MainWindow(browser)
+    window.set_auth_session(_make_session())
+
+    created_id = window._create_download_record(_file_item(), Path("/tmp/report.txt"))
+    window._on_upload_recovery_succeeded((_upload_recovery_record("upload-9"),))
+
+    created = window.transfer_interface._find_record("download", created_id)
+    recovered = window.transfer_interface._find_record("upload", "upload-9")
+    assert created is not None and recovered is not None
+    assert created.account_id == _make_session().account_id
+    assert recovered.account_id == _make_session().account_id
+    assert created.key != TransferKey("account-b", "download", created_id)
+
+
+def test_download_event_repeating_completion_keeps_row_single_and_rendered_once(
+    qapp: QApplication,
+) -> None:
+    window = MainWindow()
+    task_id = window._create_download_record(
+        _file_item(), Path("/tmp/report.txt"), task_id="dup-terminal"
+    )
+    record = window.transfer_interface._find_record("download", task_id)
+    assert record is not None
+
+    window._on_download_event(
+        main_window_module.DownloadTaskEvent(task_id=task_id, status="已完成", bytes_done=2048)
+    )
+    version_after_completion = record.version
+    window._on_download_event(
+        main_window_module.DownloadTaskEvent(task_id=task_id, status="已完成", bytes_done=2048)
+    )
+
+    assert record.status == "已完成"
+    assert record.version == version_after_completion
+    matching = [
+        row
+        for row in window.transfer_interface.download_records
+        if (row.direction, row.task_id) == ("download", task_id)
+    ]
+    assert len(matching) == 1
+
+
+def test_stale_retry_generation_progress_is_never_applied(qapp: QApplication) -> None:
+    """Old-execution progress is refused by the real handler, the new one applies."""
+    task_id = "g-1"
+    window = MainWindow(WorkerFileBrowser())
+    window._create_download_record(_file_item(), Path("/tmp/report.txt"), task_id=task_id)
+    window._download_items_by_task[task_id] = _file_item()
+    record = window.transfer_interface._find_record("download", task_id)
+    assert record is not None
+
+    # The paused execution reports progress, then the real resume path opens a
+    # new execution generation.
+    window._on_download_event(
+        main_window_module.DownloadTaskEvent(task_id=task_id, status="已暂停", bytes_done=40)
+    )
+    window._resume_download_task(task_id)
+    assert record.generation == 1
+    record.status = "下载中"  # the new execution is running, not terminal
+    bytes_after_resume = record.bytes_done
+
+    # Progress still claiming the closed generation is refused by the handler.
+    for _ in range(3):
+        window._on_download_progress(80, 1000, task_id, generation=0)
+    assert record.bytes_done == bytes_after_resume
+
+    # Progress with no generation at all fails closed once generation > 0.
+    for _ in range(3):
+        window._on_download_progress(80, 1000, task_id)
+    assert record.bytes_done == bytes_after_resume
+
+    # The new execution's progress flows through the same handler.
+    window._on_download_progress(10, 1000, task_id, generation=1)
+    assert record.bytes_done == 10
+
+
+def test_download_worker_callbacks_from_a_closed_generation_are_ignored(
+    qapp: QApplication, sync_threads: None
+) -> None:
+    """A retried download's old generation cannot touch the new row.
+
+    Goes through the real ``_on_download_progress`` handler (not the model):
+    the generation is read off the emitting worker (QObject.sender), matching
+    how the window connects the worker signals.
+    """
+    window = MainWindow(WorkerFileBrowser())
+    task_id = "gen-download"
+    window._create_download_record(_file_item(), Path("/tmp/report.txt"), task_id=task_id)
+    window._download_items_by_task[task_id] = _file_item()
+    record = window.transfer_interface._find_record("download", task_id)
+    assert record is not None
+    assert record.generation == 0
+    old_worker = DownloadWorker(
+        window._file_browser, _file_item(), Path("/tmp/report.txt"), task_id,
+        DownloadTaskControl(), generation=0,
+    )
+    old_worker.moveToThread(window)  # sender() resolves this worker in the test
+    old_worker.progress.connect(window._on_download_progress)
+
+    # An explicit resume opens a new execution generation; the new execution
+    # is running (non-terminal), as it is while its worker reports progress.
+    window._start_download_task(_file_item(), Path("/tmp/report.txt"), task_id)
+    window._download_thread = None  # fall back to the direct restart path
+    window._resume_download_task(task_id)
+    window._download_thread = None
+    assert record.generation == 1
+    record.status = "下载中"
+    bytes_after_retry = record.bytes_done
+
+    for _ in range(3):
+        old_worker.progress.emit(999, 1000, task_id)
+    assert record.bytes_done == bytes_after_retry
+
+    window._on_download_progress(123, 1000, task_id, generation=1)
+    assert record.bytes_done == 123
+
+
+def test_upload_worker_callbacks_from_a_closed_generation_are_ignored(
+    qapp: QApplication, sync_threads: None, tmp_path: Path
+) -> None:
+    """Same generation gate on the upload handler path (via QObject.sender)."""
+    window = MainWindow(WorkerFileBrowser())
+    local_path = tmp_path / "file.txt"
+    local_path.write_text("x")
+    task_id = window._create_upload_record(local_path, parent_id="0")
+    record = window.transfer_interface._find_record("upload", task_id)
+    assert record is not None
+    old_worker = UploadWorker(
+        window._file_browser, "0", local_path, task_id, generation=0
+    )
+    old_worker.moveToThread(window)
+    old_worker.progress.connect(window._on_upload_progress)
+
+    window._start_upload_task("0", local_path, task_id, show_enqueue_status=False)
+    record.start_retry()
+    record.status = "上传中"  # the retried execution is running, not terminal
+    bytes_after_retry = record.bytes_done
+
+    for _ in range(3):
+        old_worker.progress.emit(999, 1000, task_id)
+    assert record.bytes_done == bytes_after_retry
+
+    window._on_upload_progress(321, 1000, task_id, generation=1)
+    assert record.bytes_done == 321
+
+
+def test_late_untagged_event_after_account_switch_never_touches_the_new_account(
+    qapp: QApplication,
+) -> None:
+    """F2: an old account's event is pinned to the row it was created under."""
+    window = MainWindow(WorkerFileBrowser())
+    task_id = "shared-id"
+    window.set_auth_session(AuthSession(account_id="account-a", display_name="A"))
+    window._create_download_record(_file_item(), Path("/tmp/a.txt"), task_id=task_id)
+    row_a = window.transfer_interface._find_record("download", task_id)
+    assert row_a is not None and row_a.account_id == "account-a"
+
+    # Switch to B: the untagged scheduler event must still resolve to A's row.
+    window.set_auth_session(AuthSession(account_id="account-b", display_name="B"))
+    assert window.transfer_interface._find_record("download", task_id) is None
+    window._on_download_event(
+        main_window_module.DownloadTaskEvent(task_id=task_id, status="下载中", bytes_done=99)
+    )
+    assert row_a.bytes_done == 99
+    assert window.transfer_interface._find_account_record("download", task_id, "account-b") is None
+
+    # B creates its own same-id row; updates land on their own account only.
+    window._create_download_record(_file_item(), Path("/tmp/b.txt"), task_id=task_id)
+    row_b = window.transfer_interface._find_record("download", task_id)
+    assert row_b is not None and row_b.account_id == "account-b"
+    window._on_download_event(
+        main_window_module.DownloadTaskEvent(task_id=task_id, status="下载中", bytes_done=5)
+    )
+    assert row_b.bytes_done == 5
+    assert row_a.bytes_done == 99
+
+
+def test_account_scoped_removal_keeps_the_other_accounts_same_id_row(
+    qapp: QApplication,
+) -> None:
+    """F6: deleting B's row must not delete A's same-id row."""
+    browser = WorkerFileBrowser()
+    browser.remove_download_record = "not-callable"  # type: ignore[assignment]
+    window = MainWindow(browser)
+    window.transfer_interface.add_download_record(
+        _make_record("same", account_id="account-a", status="已暂停")
+    )
+    window.set_auth_session(AuthSession(account_id="account-b", display_name="B"))
+    window.transfer_interface.add_download_record(
+        _make_record("same", account_id="account-b", status="已暂停")
+    )
+    window._download_task_accounts["same"] = "account-b"
+
+    window._remove_transfer_records("download", {"same"})
+
+    assert window.transfer_interface._find_account_record("download", "same", "account-b") is None
+    row_a = window.transfer_interface._find_account_record("download", "same", "account-a")
+    assert row_a is not None
+
+
+def test_transfer_table_shows_only_the_current_accounts_rows(qapp: QApplication) -> None:
+    """G2: display filters by account; the backing lists keep every row."""
+    transfer = TransferInterface()
+    download_a = _make_record("same", account_id="account-a")
+    download_b = _make_record("same", account_id="account-b")
+    transfer.add_download_record(download_a)
+    transfer.add_download_record(download_b)
+
+    transfer.current_account_id = "account-b"
+    assert transfer._filtered_download_records() == [download_b]
+    transfer.current_account_id = "account-a"
+    assert transfer._filtered_download_records() == [download_a]
+    transfer.current_account_id = ""
+    visible = transfer._filtered_download_records()
+    assert [id(record) for record in visible] == [id(download_a), id(download_b)]
+    # Identity isolation is preserved in the backing list at every step.
+    assert transfer.download_records == [download_a, download_b]
+
+
+def test_upload_table_shows_only_the_current_accounts_rows(qapp: QApplication) -> None:
+    """G2: same account scope on the upload direction."""
+    transfer = TransferInterface()
+    upload_a = _make_record("same", direction="upload", account_id="account-a", status="上传中")
+    upload_b = _make_record("same", direction="upload", account_id="account-b", status="上传中")
+    transfer.add_upload_record(upload_a)
+    transfer.add_upload_record(upload_b)
+
+    transfer.current_account_id = "account-a"
+    assert transfer._filtered_upload_records() == [upload_a]
+    transfer.current_account_id = "account-b"
+    assert transfer._filtered_upload_records() == [upload_b]
+    transfer.current_account_id = ""
+    visible = transfer._filtered_upload_records()
+    assert [id(record) for record in visible] == [id(upload_a), id(upload_b)]
+    assert transfer.upload_records == [upload_a, upload_b]
+
+
+def test_unstamped_rows_stay_visible_under_an_account_scope(qapp: QApplication) -> None:
+    """G2: legacy/unstamped rows ("") remain visible for single-account data."""
+    transfer = TransferInterface()
+    legacy = _make_record("legacy", account_id="")
+    current = _make_record("current", account_id="account-b")
+    transfer.add_download_record(legacy)
+    transfer.add_download_record(current)
+
+    transfer.current_account_id = "account-b"
+
+    visible = transfer._filtered_download_records()
+    assert [id(record) for record in visible] == [id(legacy), id(current)]
+
+
+def test_retry_selected_uploads_uses_the_current_accounts_row(
+    qapp: QApplication, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """F6: a same-id row of another account never supplies the retry target."""
+    window = MainWindow(WorkerFileBrowser())
+    launched: list[tuple[str, str, Path | None]] = []
+    monkeypatch.setattr(
+        window,
+        "_retry_upload_task",
+        lambda record: launched.append((record.account_id, record.task_id, record.target_path)),
+    )
+    window.transfer_interface.add_upload_record(
+        _make_record(
+            "same",
+            direction="upload",
+            account_id="account-a",
+            status="失败",
+            upload_retryable=True,
+            target_path=Path("/tmp/a.bin"),
+        )
+    )
+    window.set_auth_session(AuthSession(account_id="account-b", display_name="B"))
+    window.transfer_interface.add_upload_record(
+        _make_record(
+            "same",
+            direction="upload",
+            account_id="account-b",
+            status="失败",
+            upload_retryable=True,
+            target_path=Path("/tmp/b.bin"),
+        )
+    )
+    window._upload_task_accounts["same"] = "account-b"
+
+    window._retry_selected_uploads({"same"})
+
+    # The lookup is scoped to the current account: retry drives B's own row,
+    # never the same-id row left behind by A.
+    assert launched == [("account-b", "same", Path("/tmp/b.bin"))]
+
+
+def test_repeated_worker_completion_notifies_once(
+    qapp: QApplication, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """F3: a repeated completion applies once, so the toast shows once."""
+    spy = _InfoBarSpy()
+    spy.install(monkeypatch)
+    window = MainWindow(WorkerFileBrowser())
+    window.refresh_current_directory()
+    local_path = tmp_path / "report.txt"
+    task_id = window._create_download_record(_file_item(), local_path, task_id="done-once")
+    window._on_download_succeeded("report.txt", str(local_path), task_id, generation=0)
+    window._on_download_succeeded("report.txt", str(local_path), task_id, generation=0)
+
+    successes = [call for call in spy.calls if call[0] == "success"]
+    assert successes == [("success", "下载完成", "report.txt")]
+
+
+def test_terminal_row_cannot_be_reverted_by_a_running_event(qapp: QApplication) -> None:
+    """F3/F7: a late non-terminal scheduler event leaves a completed row intact."""
+    window = MainWindow(WorkerFileBrowser())
+    task_id = window._create_download_record(
+        _file_item(), Path("/tmp/report.txt"), task_id="terminal-guard"
+    )
+    window._on_download_event(
+        main_window_module.DownloadTaskEvent(task_id=task_id, status="已完成", bytes_done=2048)
+    )
+    record = window.transfer_interface._find_record("download", task_id)
+    assert record is not None
+    status_before = window.status_message()
+
+    window._on_download_event(
+        main_window_module.DownloadTaskEvent(task_id=task_id, status="下载中", bytes_done=1)
+    )
+
+    assert record.status == "已完成"
+    assert record.bytes_done == 2048
+    assert window.status_message() == status_before
+
+
+def test_update_without_generation_fails_closed_after_a_retry(qapp: QApplication) -> None:
+    """F5: once a row moved past generation 0, unidentified updates are stale."""
+    window = MainWindow(WorkerFileBrowser())
+    task_id = window._create_download_record(
+        _file_item(), Path("/tmp/report.txt"), task_id="fail-closed"
+    )
+    record = window.transfer_interface._find_record("download", task_id)
+    assert record is not None
+    record.start_retry()
+    assert record.generation == 1
+    bytes_before = record.bytes_done
+
+    applied = window.transfer_interface.update_record("download", task_id, bytes_done=99)
+
+    assert applied is False
+    assert record.bytes_done == bytes_before
+    # Generation 0 rows keep the legacy behaviour.
+    generation_zero = window.transfer_interface._find_record("download", task_id)
+    assert generation_zero is not None
+
+
+def test_in_place_upload_resume_syncs_the_live_worker_generation(
+    qapp: QApplication, sync_threads: None, tmp_path: Path
+) -> None:
+    """F4: pausing then resuming the same worker lets its new progress through."""
+    window = MainWindow(WorkerFileBrowser())
+    local_path = tmp_path / "file.txt"
+    local_path.write_text("x")
+    task_id = window._create_upload_record(local_path, parent_id="0")
+    record = window.transfer_interface._find_record("upload", task_id)
+    assert record is not None
+    worker = UploadWorker(window._file_browser, "0", local_path, task_id, generation=0)
+    worker.moveToThread(window)
+    worker.progress.connect(window._on_upload_progress)
+    window._upload_workers[task_id] = worker
+    record.status = "已暂停"
+    record.can_resume = True
+
+    window._resume_upload_task(task_id)
+
+    assert record.generation == 1
+    assert worker.generation == 1
+    worker.progress.emit(15, 100, task_id)
+    assert record.bytes_done == 15
 
 
 @pytest.mark.parametrize("width", [800, 900])

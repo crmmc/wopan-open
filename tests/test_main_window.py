@@ -15,6 +15,7 @@ import openwopan.ui.main_window as main_window_module
 from openwopan.app.file_browser import FileBrowserError, FileBrowserLoginRequiredError
 from openwopan.auth.session import AuthSession
 from openwopan.storage.settings import AppSettings
+from openwopan.tasks.transfer_record import TransferRecord
 from openwopan.ui.main_window import (
     DOWNLOAD_STATUS_FILTERS,
     FILE_COL_KIND,
@@ -35,7 +36,6 @@ from openwopan.ui.main_window import (
     UPLOAD_STATUS_FILTERS,
     MainWindow,
     TransferInterface,
-    TransferRecord,
 )
 from openwopan.ui.table_view import NO_MATCH_TEXT
 from openwopan.ui.target_folder_dialog import TargetEntry, TargetFolderDialog
@@ -2004,7 +2004,11 @@ def test_transfer_batch_updates_renders_once_per_direction(
 
     with transfer.batch_updates():
         for index in range(20):
-            transfer.add_upload_record(_upload_record(f"u-{index}", f"u{index}.txt"))
+            # Non-terminal start: the test exercises render coalescing, and a
+            # terminal row would correctly refuse the later status transitions.
+            transfer.add_upload_record(
+                _upload_record(f"u-{index}", f"u{index}.txt", status="上传中")
+            )
             transfer.add_download_record(
                 _upload_record(f"d-{index}", f"d{index}.txt", direction="download")
             )

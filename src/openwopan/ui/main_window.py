@@ -12,7 +12,7 @@ from contextlib import contextmanager
 from dataclasses import dataclass, replace
 from functools import partial
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Literal, Protocol, cast
+from typing import TYPE_CHECKING, Any, Literal, cast
 
 from PySide6.QtCore import (
     QItemSelectionModel,
@@ -94,6 +94,13 @@ from openwopan.storage.transfer_records import TransferRecordStore
 from openwopan.tasks.download import DownloadTaskControl, DownloadTaskRecord
 from openwopan.tasks.scheduler import DownloadTaskEvent
 from openwopan.tasks.transfer_rate import TransferRateEstimator
+from openwopan.tasks.transfer_record import (
+    TERMINAL_TRANSFER_STATUSES as _TERMINAL_TRANSFER_STATUSES,
+)
+from openwopan.tasks.transfer_record import TransferRecord as _TransferRecord
+from openwopan.tasks.transfer_record import (
+    TransferRecordPersistence as _TransferRecordPersistence,
+)
 from openwopan.tasks.upload import (
     FolderUploadJob,
     MergeUploadEstimate,
@@ -131,6 +138,59 @@ from openwopan.ui.target_folder_dialog import (
 )
 from openwopan.wopan.client import ROOT_DIRECTORY_ID
 from openwopan.wopan.models import WopanCloudUsage, WopanItem, WopanItemKind, WopanRecycleItem
+
+# Public surface of the window module. The transfer domain model lives in
+# ``openwopan.tasks.transfer_record``; it is intentionally not re-exported here
+# (private ``_TransferRecord`` aliases keep the old import path unavailable).
+__all__ = [
+    "ACTIVE_DOWNLOAD_STATUSES",
+    "ACTIVE_UPLOAD_STATUSES",
+    "AccountInterface",
+    "BrowserOperationWorker",
+    "BreadcrumbEntry",
+    "DIRECTORY_CACHE_MAX_ENTRIES",
+    "DOWNLOAD_STATUS_FILTERS",
+    "DownloadConflictDialog",
+    "DownloadWorker",
+    "DroppableTableWidget",
+    "FILE_COL_KIND",
+    "FILE_COL_NAME",
+    "FILE_COL_SIZE",
+    "FILE_SPLITTER_STRETCH_FACTORS",
+    "FILE_TYPE_FILTER_ALL",
+    "FILE_TYPE_FILTER_FILES",
+    "FILE_TYPE_FILTER_FOLDERS",
+    "FILE_TYPE_FILTERS",
+    "FileInterface",
+    "MainWindow",
+    "MAIN_WINDOW_DEFAULT_SIZE",
+    "MAIN_WINDOW_MINIMUM_SIZE",
+    "NameInputDialog",
+    "PendingFolderUpload",
+    "PendingUploadTask",
+    "PlaceholderInterface",
+    "ROOT_DISPLAY_NAME",
+    "SettingsInterface",
+    "THREAD_JOIN_TIMEOUT_MS",
+    "TRANSFER_ACTION_BUTTON_SIZE",
+    "TRANSFER_ACTION_COLUMN_WIDTH",
+    "TRANSFER_COL_ACTION",
+    "TRANSFER_COL_NAME",
+    "TRANSFER_COL_PROGRESS",
+    "TRANSFER_COL_SIZE",
+    "TRANSFER_COL_SPEED",
+    "TRANSFER_COL_STATUS",
+    "TRANSFER_STATUS_SORT_RANK",
+    "TRANSFER_STATUS_SORT_UNKNOWN_RANK",
+    "TRANSFER_TABLE_HEADERS",
+    "TransferInterface",
+    "UPLOAD_ACTIVE_FILTER_STATUSES",
+    "UPLOAD_STATUS_FILTERS",
+    "UploadConflictDialog",
+    "UploadScanWorker",
+    "UploadSummaryDialog",
+    "UploadWorker",
+]
 
 MAIN_WINDOW_DEFAULT_SIZE = (900, 600)
 MAIN_WINDOW_MINIMUM_SIZE = (800, 600)
@@ -204,7 +264,6 @@ DOWNLOAD_STATUS_FILTERS = (
     "已取消",
 )
 UPLOAD_ACTIVE_FILTER_STATUSES = frozenset({"等待中", "上传中", "创建目录中"})
-TERMINAL_TRANSFER_STATUSES = frozenset({"已完成", "失败", "已取消"})
 ACTIVE_DOWNLOAD_STATUSES = frozenset({"等待中", "校验中", "下载中", "合并中"})
 ACTIVE_UPLOAD_STATUSES = frozenset({"等待中", "上传中"})
 DownloadConflictResolution = Literal["skip", "copy"]
@@ -350,6 +409,8 @@ class DownloadWorker(QObject):
         local_path: Path,
         task_id: str,
         control: DownloadTaskControl,
+        *,
+        generation: int | None = None,
     ) -> None:
         super().__init__()
         self._file_browser = file_browser
@@ -357,6 +418,9 @@ class DownloadWorker(QObject):
         self._local_path = local_path
         self._task_id = task_id
         self._control = control
+        # Execution generation at launch; the window reads it off the emitting
+        # worker (QObject.sender) so slots can reject closed-execution callbacks.
+        self.generation = generation
 
     def run(self) -> None:
         """Run the blocking download in a worker thread."""
@@ -654,6 +718,8 @@ class UploadWorker(QObject):
         local_path: Path,
         task_id: str,
         upload_name: str | None = None,
+        *,
+        generation: int | None = None,
     ) -> None:
         super().__init__()
         self._file_browser = file_browser
@@ -661,6 +727,8 @@ class UploadWorker(QObject):
         self._local_path = local_path
         self._task_id = task_id
         self._upload_name = upload_name
+        # See DownloadWorker.generation.
+        self.generation = generation
         self._cancel_requested = threading.Event()
         self._pause_requested = threading.Event()
         self._resume_requested = threading.Event()
@@ -825,86 +893,6 @@ class PendingUploadTask:
     show_enqueue_status: bool
 
 
-@dataclass(slots=True)
-class TransferRecord:
-    """UI-owned in-memory transfer task row."""
-
-    task_id: str
-    direction: str
-    name: str
-    size: int | None
-    target_path: Path | None = None
-    status: str = "等待中"
-    bytes_done: int = 0
-    total_bytes: int | None = None
-    speed_bps: float = 0.0
-    active_connections: int = 0
-    max_connections: int = 1
-    can_resume: bool = False
-    error: str = ""
-    upload_parent_id: str | None = None
-    upload_name: str | None = None
-    upload_retryable: bool = False
-    created_at: float = 0.0
-    updated_at: float = 0.0
-    # Wall-clock epochs persisted by the history store; the monotonic fields
-    # above stay process-local and keep serving the speed sampler.
-    created_at_epoch: float = 0.0
-    updated_at_epoch: float = 0.0
-
-    def __post_init__(self) -> None:
-        now = time.monotonic()
-        if self.created_at <= 0:
-            self.created_at = now
-        if self.updated_at <= 0:
-            self.updated_at = self.created_at
-        wall_now = time.time()
-        if self.created_at_epoch <= 0:
-            self.created_at_epoch = wall_now
-        if self.updated_at_epoch <= 0:
-            self.updated_at_epoch = self.created_at_epoch
-
-    @property
-    def progress_percent(self) -> int:
-        if self.status == "已完成":
-            return 100
-        total = self.total_bytes or self.size
-        if not total or total <= 0:
-            return 0
-        return max(0, min(100, int(self.bytes_done * 100 / total)))
-
-
-class TransferRecordPersistence(Protocol):
-    """Persistence contract for transfer records (UI-side, Qt-free boundary).
-
-    Implementations live in the app layer and must never raise: persistence is
-    best-effort, and a failed write degrades to the in-memory row.
-    """
-
-    def save_record(self, record: TransferRecord) -> None:
-        """Upsert one full record row."""
-
-    def update_record_progress(
-        self,
-        direction: str,
-        task_id: str,
-        *,
-        bytes_done: int,
-        active_connections: int,
-        updated_at: float,
-    ) -> None:
-        """Persist progress-only fields of one row (no-op when the row is gone)."""
-
-    def delete_records(self, direction: str, task_ids: Iterable[str]) -> None:
-        """Delete rows by (direction, task id)."""
-
-    def load_history(self) -> tuple[TransferRecord, ...]:
-        """Load all persisted rows ordered by update time ascending."""
-
-    def purge_stale_records(self, max_age_days: int = ...) -> tuple[tuple[str, str], ...]:
-        """Delete retention-expired terminal rows; return their (direction, task_id) keys."""
-
-
 def _file_kind_rank(item: WopanItem) -> int:
     return 0 if item.kind is WopanItemKind.FOLDER else 1
 
@@ -935,14 +923,14 @@ TRANSFER_STATUS_SORT_RANK = {
 TRANSFER_STATUS_SORT_UNKNOWN_RANK = len(TRANSFER_STATUS_SORT_RANK)
 
 
-def _transfer_record_status_rank(record: TransferRecord) -> int:
+def _transfer_record_status_rank(record: _TransferRecord) -> int:
     return TRANSFER_STATUS_SORT_RANK.get(record.status, TRANSFER_STATUS_SORT_UNKNOWN_RANK)
 
 
 # Transfer-page header-click sort keys: only static columns (name/size/status)
 # are sortable — progress/speed change every coalesced render and would
 # reshuffle rows, the action column holds widgets.
-TRANSFER_TABLE_SORT_KEYS: dict[int, Callable[[TransferRecord], object]] = {
+TRANSFER_TABLE_SORT_KEYS: dict[int, Callable[[_TransferRecord], object]] = {
     TRANSFER_COL_NAME: lambda record: record.name.casefold(),
     TRANSFER_COL_SIZE: lambda record: record.size or 0,
     TRANSFER_COL_STATUS: _transfer_record_status_rank,
@@ -988,12 +976,17 @@ class TransferInterface(QWidget):
         self,
         parent: QWidget | None = None,
         *,
-        persistence: TransferRecordPersistence | None = None,
+        persistence: _TransferRecordPersistence | None = None,
     ) -> None:
         super().__init__(parent)
         self.setObjectName("TransferInterface")
-        self.upload_records: list[TransferRecord] = []
-        self.download_records: list[TransferRecord] = []
+        self.upload_records: list[_TransferRecord] = []
+        self.download_records: list[_TransferRecord] = []
+        # Account scoping: when non-empty, lookups only match rows of this
+        # account so a same-id task from a previous account is never
+        # overwritten after logout/relogin. Empty keeps the legacy
+        # direction+task-id lookup for unstamped rows.
+        self.current_account_id = ""
         self.upload_status_filter = "全部"
         self.download_status_filter = "全部"
         # Header-click sort state per table (session-persistent, not on disk);
@@ -1030,7 +1023,7 @@ class TransferInterface(QWidget):
         self._on_segment_changed("download")
 
     def add_upload_record(
-        self, record: TransferRecord, *, render: bool = True, persist: bool = True
+        self, record: _TransferRecord, *, render: bool = True, persist: bool = True
     ) -> None:
         """Add or replace an upload task row."""
         self._on_record_added("upload", record)
@@ -1042,7 +1035,7 @@ class TransferInterface(QWidget):
             self._render_direction("upload")
 
     def add_download_record(
-        self, record: TransferRecord, *, render: bool = True, persist: bool = True
+        self, record: _TransferRecord, *, render: bool = True, persist: bool = True
     ) -> None:
         """Add or replace a download task row."""
         self._on_record_added("download", record)
@@ -1053,7 +1046,7 @@ class TransferInterface(QWidget):
             self.flush_progress_render()
             self._render_direction("download")
 
-    def _on_record_added(self, direction: str, record: TransferRecord) -> None:
+    def _on_record_added(self, direction: str, record: _TransferRecord) -> None:
         """Reset speed state for a (re-)added record; recovered tasks re-baseline."""
         self._speed_estimators.pop((direction, record.task_id), None)
         if record.status in self.SAMPLING_STATUSES:
@@ -1071,11 +1064,45 @@ class TransferInterface(QWidget):
         max_connections: int | None = None,
         can_resume: bool | None = None,
         error: str | None = None,
-    ) -> None:
-        """Update a visible transfer record."""
-        record = self._find_record(direction, task_id)
+        generation: int | None = None,
+        account_id: str | None = None,
+    ) -> bool:
+        """Update a visible transfer record; stale ordered updates are dropped.
+
+        Returns True only when the row was actually changed. Rejected updates
+        leave every field untouched, so callers gate their user-facing
+        notifications on the return value.
+
+        - ``account_id``: when given, the row is located by
+          (account, direction, task id) instead of the current account, so a
+          late event from a previous session cannot touch another account's row.
+        - ``generation``: binds one worker callback to the execution generation
+          that launched it. Without it a row past generation 0 fails closed
+          (an unidentifiable callback is treated as stale).
+        - Terminal rows accept only a different terminal status; repeated
+          terminal statuses and any progress or non-terminal event are ignored.
+        """
+        record = (
+            self._find_account_record(direction, task_id, account_id)
+            if account_id is not None
+            else self._find_record(direction, task_id)
+        )
         if record is None:
-            return
+            return False
+        if generation is not None:
+            if generation != record.generation:
+                return False
+        elif record.generation > 0:
+            # Fail closed: once a row entered a later execution, an update that
+            # cannot name its generation has no way to prove it is current.
+            return False
+        if record.is_terminal:
+            if status is None or status == record.status:
+                # 终态只出现一次：重复终态与迟到的进度回调幂等丢弃，不改写行。
+                return False
+            if status not in _TERMINAL_TRANSFER_STATUSES:
+                # 终态不可被调度器迟到的非终态事件回退。
+                return False
         previous_status = record.status
         now = time.monotonic()
         # Progress-class fields (bytes/total/connections) display in the
@@ -1104,7 +1131,11 @@ class TransferInterface(QWidget):
             record.bytes_done = max(0, bytes_done)
         if error is not None:
             record.error = error
-        if record.status in TERMINAL_TRANSFER_STATUSES:
+        # Every field write above belongs to the current execution generation;
+        # this accepts exactly the next version, so a repeated event at an
+        # already-seen version is an idempotent no-op.
+        record.apply_update(generation=record.generation, version=record.version + 1)
+        if record.status in _TERMINAL_TRANSFER_STATUSES:
             # Terminal: zero the speed and release estimator state (R5).
             self._speed_estimators.pop((direction, task_id), None)
             record.speed_bps = 0.0
@@ -1120,7 +1151,7 @@ class TransferInterface(QWidget):
                 self._ensure_speed_sampler()
         record.updated_at = now
         record.updated_at_epoch = time.time()
-        if record.status in TERMINAL_TRANSFER_STATUSES:
+        if record.status in _TERMINAL_TRANSFER_STATUSES:
             self._discard_pending_progress(direction)
             self._save_record(record)
             self._render_direction(direction)
@@ -1131,8 +1162,9 @@ class TransferInterface(QWidget):
             self._discard_pending_progress(direction)
             self._save_record(record)
             self._render_direction(direction)
+        return True
 
-    def _save_record(self, record: TransferRecord) -> None:
+    def _save_record(self, record: _TransferRecord) -> None:
         """Write one full record row through the persistence boundary (best-effort)."""
         self._persist_dirty.discard((record.direction, record.task_id))
         if self._persistence is not None:
@@ -1276,8 +1308,10 @@ class TransferInterface(QWidget):
         if not has_active:
             self._speed_sampler.stop()
 
-    def remove_records(self, direction: str, task_ids: set[str]) -> None:
-        """Remove task rows by id."""
+    def remove_records(
+        self, direction: str, task_ids: set[str], *, account_id: str | None = None
+    ) -> None:
+        """Remove task rows by id; ``account_id`` keeps a same-id row of another account."""
         if task_ids:
             # 审计日志：历史上传输列表曾出现整表行无端消失且无法溯源，
             # 所有删除入口现在都留痕（方向/数量/样本 id）。
@@ -1287,23 +1321,44 @@ class TransferInterface(QWidget):
                 len(task_ids),
                 sorted(task_ids)[:5],
             )
+
+        def removed(record: _TransferRecord) -> bool:
+            if record.task_id not in task_ids:
+                return False
+            return account_id is None or record.account_id == account_id
+
         if direction == "upload":
             self.upload_records = [
-                record for record in self.upload_records if record.task_id not in task_ids
+                record for record in self.upload_records if not removed(record)
             ]
             self.flush_progress_render()
             self._render_direction("upload")
         else:
             self.download_records = [
-                record for record in self.download_records if record.task_id not in task_ids
+                record for record in self.download_records if not removed(record)
             ]
             self.flush_progress_render()
             self._render_direction("download")
-        for task_id in task_ids:
+        if account_id is None:
+            for task_id in task_ids:
+                self._speed_estimators.pop((direction, task_id), None)
+                self._persist_dirty.discard((direction, task_id))
+            if self._persistence is not None:
+                self._persistence.delete_records(direction, task_ids)
+            return
+        # Account-scoped removal still reaches persistence, which keys rows by
+        # (direction, task id) only; the latest writer owns the shared row.
+        remaining = {
+            record.task_id
+            for record in (self.upload_records if direction == "upload" else self.download_records)
+            if record.task_id in task_ids
+        }
+        purge_ids = task_ids - remaining
+        for task_id in purge_ids:
             self._speed_estimators.pop((direction, task_id), None)
             self._persist_dirty.discard((direction, task_id))
-        if self._persistence is not None:
-            self._persistence.delete_records(direction, task_ids)
+        if purge_ids and self._persistence is not None:
+            self._persistence.delete_records(direction, purge_ids)
 
     def active_download_folder(self) -> Path | None:
         """Return selected download folder or the latest download folder."""
@@ -1582,7 +1637,7 @@ class TransferInterface(QWidget):
     def _render_table(
         self,
         table: TableWidget,
-        records: list[TransferRecord],
+        records: list[_TransferRecord],
         direction: str,
     ) -> None:
         # Contract 16 (transfer page): a refill that changes the row-to-task
@@ -1668,7 +1723,7 @@ class TransferInterface(QWidget):
         self,
         table: TableWidget,
         row: int,
-        record: TransferRecord,
+        record: _TransferRecord,
         direction: str,
         in_window: bool,
     ) -> None:
@@ -1698,7 +1753,7 @@ class TransferInterface(QWidget):
 
     def _build_row_action_widget(
         self,
-        record: TransferRecord,
+        record: _TransferRecord,
         direction: str,
         parent: QWidget,
     ) -> QWidget:
@@ -1714,7 +1769,7 @@ class TransferInterface(QWidget):
         delete_button = self._build_action_button(FIF.DELETE, "删除", widget)
         delete_button.setEnabled(
             direction == "upload"
-            or record.status in TERMINAL_TRANSFER_STATUSES
+            or record.status in _TERMINAL_TRANSFER_STATUSES
             or record.status == "已暂停"
         )
         delete_button.clicked.connect(
@@ -1729,7 +1784,7 @@ class TransferInterface(QWidget):
     def _add_download_action_buttons(
         self,
         layout: QHBoxLayout,
-        record: TransferRecord,
+        record: _TransferRecord,
         parent: QWidget,
     ) -> None:
         pause_button = self._build_action_button(FIF.PAUSE, "暂停", parent)
@@ -1760,7 +1815,7 @@ class TransferInterface(QWidget):
     def _add_upload_action_buttons(
         self,
         layout: QHBoxLayout,
-        record: TransferRecord,
+        record: _TransferRecord,
         parent: QWidget,
     ) -> None:
         pause_button = self._build_action_button(FIF.PAUSE, "暂停", parent)
@@ -1807,38 +1862,57 @@ class TransferInterface(QWidget):
                 widget.setParent(None)
                 widget.deleteLater()
 
-    def _filtered_upload_records(self) -> list[TransferRecord]:
-        """Upload render sequence: status filter, then the active column sort."""
+    def _account_scoped_records(
+        self, records: list[_TransferRecord]
+    ) -> list[_TransferRecord]:
+        """Rows visible to the current account.
+
+        The backing lists keep every account's rows (identity isolation); the
+        display only shows the signed-in account's rows. Unstamped rows ("")
+        stay visible for legacy single-account data and tests.
+        """
+        if not self.current_account_id:
+            return records
+        return [
+            record
+            for record in records
+            if record.account_id in ("", self.current_account_id)
+        ]
+
+    def _filtered_upload_records(self) -> list[_TransferRecord]:
+        """Upload render sequence: account scope, status filter, then the sort."""
+        scoped = self._account_scoped_records(self.upload_records)
         if self.upload_status_filter == "全部":
-            visible = list(self.upload_records)
+            visible = list(scoped)
         elif self.upload_status_filter == "进行中":
             visible = [
                 record
-                for record in self.upload_records
+                for record in scoped
                 if record.status in UPLOAD_ACTIVE_FILTER_STATUSES
             ]
         else:
             visible = [
                 record
-                for record in self.upload_records
+                for record in scoped
                 if record.status == self.upload_status_filter
             ]
         return sorted_view(visible, self._upload_sort_state, TRANSFER_TABLE_SORT_KEYS)
 
-    def _filtered_download_records(self) -> list[TransferRecord]:
-        """Download render sequence: status filter, then the active column sort."""
+    def _filtered_download_records(self) -> list[_TransferRecord]:
+        """Download render sequence: account scope, status filter, then the sort."""
+        scoped = self._account_scoped_records(self.download_records)
         if self.download_status_filter == "全部":
-            visible = list(self.download_records)
+            visible = list(scoped)
         elif self.download_status_filter == "进行中":
             visible = [
                 record
-                for record in self.download_records
+                for record in scoped
                 if record.status in ACTIVE_DOWNLOAD_STATUSES
             ]
         else:
             visible = [
                 record
-                for record in self.download_records
+                for record in scoped
                 if record.status == self.download_status_filter
             ]
         return sorted_view(visible, self._download_sort_state, TRANSFER_TABLE_SORT_KEYS)
@@ -1918,7 +1992,7 @@ class TransferInterface(QWidget):
             if 0 <= row < len(visible)
             and (
                 direction == "upload"
-                or visible[row].status in TERMINAL_TRANSFER_STATUSES
+                or visible[row].status in _TERMINAL_TRANSFER_STATUSES
                 or visible[row].status == "已暂停"
             )
         }
@@ -2109,7 +2183,7 @@ class TransferInterface(QWidget):
             any(
                 0 <= row < len(visible)
                 and (
-                    visible[row].status in TERMINAL_TRANSFER_STATUSES
+                    visible[row].status in _TERMINAL_TRANSFER_STATUSES
                     or visible[row].status == "已暂停"
                 )
                 for row in rows
@@ -2126,20 +2200,45 @@ class TransferInterface(QWidget):
         if isinstance(speed_label, BodyLabel):  # pragma: no cover - docs/testing-exemptions.md
             speed_label.setText(f"总速度: {_format_speed(total_speed)}")
 
-    def _find_record(self, direction: str, task_id: str) -> TransferRecord | None:
+    def _find_record(self, direction: str, task_id: str) -> _TransferRecord | None:
         records = self.upload_records if direction == "upload" else self.download_records
-        return next((record for record in records if record.task_id == task_id), None)
+        return next(
+            (
+                record
+                for record in records
+                if record.task_id == task_id
+                and (not self.current_account_id or record.account_id == self.current_account_id)
+            ),
+            None,
+        )
+
+    def _find_account_record(
+        self, direction: str, task_id: str, account_id: str
+    ) -> _TransferRecord | None:
+        """Exact identity lookup: same task id under another account is a different row."""
+        records = self.upload_records if direction == "upload" else self.download_records
+        return next(
+            (
+                record
+                for record in records
+                if record.task_id == task_id and record.account_id == account_id
+            ),
+            None,
+        )
 
     @staticmethod
-    def _upsert_record(records: list[TransferRecord], record: TransferRecord) -> None:
+    def _upsert_record(records: list[_TransferRecord], record: _TransferRecord) -> None:
         for index, existing in enumerate(records):
-            if existing.task_id == record.task_id:
+            # Rows are keyed by account+task id: a same-id task from another
+            # account (leftover row of a previous session) is appended rather
+            # than replaced in place.
+            if (existing.task_id, existing.account_id) == (record.task_id, record.account_id):
                 records[index] = record
                 return
         records.append(record)
 
     @staticmethod
-    def _format_record_progress(record: TransferRecord) -> str:
+    def _format_record_progress(record: _TransferRecord) -> str:
         total = record.total_bytes or record.size
         percent = record.progress_percent
         if total and total > 0:
@@ -3028,6 +3127,9 @@ class MainWindow(_MainWindowBase):
         self._download_task_id: str | None = None
         self._download_controls: dict[str, DownloadTaskControl] = {}
         self._download_items_by_task: dict[str, WopanItem] = {}
+        # task id -> owning account. Events and worker callbacks carry no
+        # account, so this map pins each task to the row it was created under.
+        self._download_task_accounts: dict[str, str] = {}
         self._pending_download_events: dict[str, DownloadTaskEvent] = {}
         self._removed_download_task_ids: set[str] = set()
         self._download_target_thread: QThread | None = None
@@ -3059,6 +3161,8 @@ class MainWindow(_MainWindowBase):
         self._upload_workers: dict[str, UploadWorker] = {}
         self._upload_pending: list[PendingUploadTask] = []
         self._paused_uploads: dict[str, PendingUploadTask] = {}
+        # See _download_task_accounts.
+        self._upload_task_accounts: dict[str, str] = {}
         self._upload_removal_requested: set[str] = set()
         self._upload_delete_batch = False
         self._folder_prepare_thread: QThread | None = None
@@ -3078,7 +3182,7 @@ class MainWindow(_MainWindowBase):
         self._folder_prepare_pending: list[PendingFolderUpload] = []
         self._closing = False
         self._transfer_sequence = 0
-        self._transfer_history: TransferRecordPersistence | None = None
+        self._transfer_history: _TransferRecordPersistence | None = None
         self._transfer_history_thread: QThread | None = None
         self._transfer_history_worker: BrowserOperationWorker | None = None
         self._transfer_history_loaded = False
@@ -3107,8 +3211,6 @@ class MainWindow(_MainWindowBase):
 
         self.file_interface = FileInterface(self)
         if transfer_record_store is not None:
-            # Local import: app.transfer_history imports TransferRecord from this
-            # module, so a module-level import would be circular.
             from openwopan.app.transfer_history import TransferHistoryAdapter
 
             self._transfer_history = TransferHistoryAdapter(transfer_record_store)
@@ -3453,11 +3555,12 @@ class MainWindow(_MainWindowBase):
     def _on_transfer_history_loaded(self, result: object) -> None:
         if not isinstance(result, tuple) or self._closing:
             return
-        uploads: list[TransferRecord] = []
-        downloads: list[TransferRecord] = []
+        uploads: list[_TransferRecord] = []
+        downloads: list[_TransferRecord] = []
         for record in result:
-            if not isinstance(record, TransferRecord):
+            if not isinstance(record, _TransferRecord):
                 continue
+            record.account_id = self._current_account_id()
             if self.transfer_interface._find_record(record.direction, record.task_id) is not None:
                 # Same id is already alive this session (user-created race): the
                 # restored row is dropped and its database row deleted; the live
@@ -3500,7 +3603,7 @@ class MainWindow(_MainWindowBase):
                         # （只查非终态）：同一文件的失败历史行折叠其错误信息
                         # 进会话行后删除，避免同一文件出现两行失败——与
                         # _add_persisted_upload_record 的失败折叠互为镜像。
-                        self.transfer_interface.update_record(
+                        self._touch_record(
                             "upload",
                             failed_row.task_id,
                             error=_join_distinct_errors(failed_row.error, record.error),
@@ -3513,7 +3616,7 @@ class MainWindow(_MainWindowBase):
                             failed_row.task_id,
                         )
                         continue
-                if record.status not in TERMINAL_TRANSFER_STATUSES:
+                if record.status not in _TERMINAL_TRANSFER_STATUSES:
                     # 上传侧没有调度器认领恢复行：非终态历史行重启后没有
                     # 任何执行体，原样恢复会显示成僵尸「上传中/等待中」。
                     # 统一归一为「已暂停」——有会话的行随后被上传恢复合并
@@ -3528,7 +3631,7 @@ class MainWindow(_MainWindowBase):
             else:
                 if (
                     self._download_recovery_failed
-                    and record.status not in TERMINAL_TRANSFER_STATUSES
+                    and record.status not in _TERMINAL_TRANSFER_STATUSES
                 ):
                     # 下载恢复已失败（如离线启动）而后到达的历史行：调度器
                     # 不会认领它们，与 _on_download_recovery_failed 同法归一
@@ -3540,8 +3643,10 @@ class MainWindow(_MainWindowBase):
                 downloads.append(record)
         for record in uploads:
             self.transfer_interface.add_upload_record(record, render=False, persist=False)
+            self._upload_task_accounts[record.task_id] = record.account_id
         for record in downloads:
             self.transfer_interface.add_download_record(record, render=False, persist=False)
+            self._download_task_accounts[record.task_id] = record.account_id
         if uploads:
             self.transfer_interface._render_upload_table()
         if downloads:
@@ -3640,6 +3745,7 @@ class MainWindow(_MainWindowBase):
     def set_auth_session(self, session: AuthSession) -> None:
         """Attach a safe authenticated-session summary to the UI."""
         self._auth_session = session
+        self.transfer_interface.current_account_id = session.account_id
         self.account_interface.set_session(session)
         title_name = session.display_name or _mask_account_id(session.account_id)
         self.setWindowTitle(f"OpenWoPan - {title_name}")
@@ -3647,6 +3753,7 @@ class MainWindow(_MainWindowBase):
     def clear_auth_session(self) -> None:
         """Clear account state from the UI."""
         self._auth_session = None
+        self.transfer_interface.current_account_id = ""
         self._cloud_usage = None
         self._recycle_dirty = False
         self.account_interface.set_session(None)
@@ -4878,19 +4985,27 @@ class MainWindow(_MainWindowBase):
         self._download_event_signal.emit(event)
 
     def _on_download_event(self, event: object) -> None:
+        # 归属：调度器事件携带执行代次由 T05（产生/切换调度身份）与 T06
+        # （在事件通路传递并拒绝旧代次）负责。T02 只做终态防御：已终态的行
+        # 忽略任何非终态事件，重复终态也只生效一次。
         if self._closing or not isinstance(event, DownloadTaskEvent):
             return
         if event.task_id in self._removed_download_task_ids:
             return
-        record = self.transfer_interface._find_record("download", event.task_id)
+        account_id = self._task_account("download", event.task_id)
+        record = self.transfer_interface._find_account_record(
+            "download", event.task_id, account_id
+        )
         if record is None:
             self._pending_download_events[event.task_id] = event
             return
 
-        terminal = event.status in TERMINAL_TRANSFER_STATUSES
+        terminal = event.status in _TERMINAL_TRANSFER_STATUSES
         if terminal:
             # 终态后再无状态转换可补：丢弃同任务的滞留事件，防泄漏。
             self._pending_download_events.pop(event.task_id, None)
+        if record.is_terminal and not terminal:
+            return
         status = event.status if terminal or event.status != record.status else None
         total_bytes = (
             event.total_bytes
@@ -4903,7 +5018,7 @@ class MainWindow(_MainWindowBase):
         can_resume = event.status in {"已暂停", "失败"}
         can_resume_value = can_resume if can_resume != record.can_resume else None
         error = event.error if event.error != record.error else None
-        self.transfer_interface.update_record(
+        applied = self.transfer_interface.update_record(
             "download",
             event.task_id,
             status=status,
@@ -4913,7 +5028,10 @@ class MainWindow(_MainWindowBase):
             max_connections=max_connections,
             can_resume=can_resume_value,
             error=error,
+            account_id=account_id,
         )
+        if not applied:
+            return
         if event.status == "已完成":
             self._set_status("下载完成")
         elif event.status == "失败":
@@ -6049,7 +6167,18 @@ class MainWindow(_MainWindowBase):
 
         thread = QThread(self)
         control = DownloadTaskControl()
-        worker = DownloadWorker(self._file_browser, item, local_path, task_id, control)
+        # Bind this worker to the row's current execution generation; a launch
+        # after an explicit retry captures the fresh generation. Connections
+        # stay direct bound methods so Qt keeps the GUI-thread affinity.
+        record = self.transfer_interface._find_record("download", task_id)
+        worker = DownloadWorker(
+            self._file_browser,
+            item,
+            local_path,
+            task_id,
+            control,
+            generation=record.generation if record is not None else None,
+        )
         worker.moveToThread(thread)
 
         thread.started.connect(worker.run)
@@ -6072,7 +6201,7 @@ class MainWindow(_MainWindowBase):
         self._download_task_id = task_id
         self._download_controls[task_id] = control
         self._download_items_by_task[task_id] = item
-        self.transfer_interface.update_record("download", task_id, status="下载中")
+        self._touch_record("download", task_id, status="下载中")
         self._set_status(f"正在下载「{item.name}」...")
         self.update_operation_controls()
         thread.start()
@@ -6187,7 +6316,18 @@ class MainWindow(_MainWindowBase):
             self._set_status("请先登录")
             return
         thread = QThread(self)
-        worker = UploadWorker(self._file_browser, parent_id, local_path, task_id, upload_name)
+        # Same generation binding as the download launch path; the worker
+        # carries it on the signal payload so connections stay direct bound
+        # methods (GUI-thread affinity).
+        upload_record = self.transfer_interface._find_record("upload", task_id)
+        worker = UploadWorker(
+            self._file_browser,
+            parent_id,
+            local_path,
+            task_id,
+            upload_name,
+            generation=upload_record.generation if upload_record is not None else None,
+        )
         worker.moveToThread(thread)
 
         thread.started.connect(worker.run)
@@ -6208,44 +6348,62 @@ class MainWindow(_MainWindowBase):
         self._upload_worker = worker
         self._upload_path = local_path
         self._upload_task_id = task_id
-        self.transfer_interface.update_record("upload", task_id, status="上传中")
+        self._touch_record("upload", task_id, status="上传中")
         if show_enqueue_status:
             display_name = upload_name if upload_name is not None else local_path.name
             self._set_status(f"已添加「{display_name}」上传任务")
         self.update_operation_controls()
         thread.start()
 
+    def _sender_generation(self) -> int | None:
+        """Launch generation of the worker whose signal is being dispatched."""
+        sender = self.sender()
+        return getattr(sender, "generation", None) if sender is not None else None
+
     def _on_download_progress(
         self,
         bytes_read: int,
         total_bytes: object,
         task_id: str | None = None,
+        generation: int | None = None,
     ) -> None:
         total = total_bytes if isinstance(total_bytes, int) and total_bytes > 0 else None
+        generation = generation if generation is not None else self._sender_generation()
         record_id = task_id or self._download_task_id
-        if record_id is not None:
-            self.transfer_interface.update_record(
-                "download",
-                record_id,
-                bytes_done=bytes_read,
-                total_bytes=total,
-            )
+        applied = self._apply_record_update(
+            "download",
+            record_id,
+            bytes_done=bytes_read,
+            total_bytes=total,
+            generation=generation,
+            account_id=self._task_account("download", record_id) if record_id else None,
+        )
+        if applied is False:
+            return
         if total is None:
             self._set_status(f"正在下载：{_format_bytes(bytes_read)}")
             return
         self._set_status(f"正在下载：{_format_bytes(bytes_read)} / {_format_bytes(total)}")
 
-    def _on_download_status_changed(self, status: str, task_id: str | None = None) -> None:
+    def _on_download_status_changed(
+        self,
+        status: str,
+        task_id: str | None = None,
+        generation: int | None = None,
+    ) -> None:
+        generation = generation if generation is not None else self._sender_generation()
         record_id = task_id or self._download_task_id
         if record_id is None:
             return
-        self.transfer_interface.update_record(
+        applied = self._apply_record_update(
             "download",
             record_id,
             status=status,
             can_resume=status == "已暂停",
+            generation=generation,
+            account_id=self._task_account("download", record_id),
         )
-        if status in {"校验中", "合并中", "已暂停", "已取消"}:
+        if applied is not False and status in {"校验中", "合并中", "已暂停", "已取消"}:
             self._set_status(f"下载状态：{status}")
 
     def _on_download_connections_changed(
@@ -6253,7 +6411,9 @@ class MainWindow(_MainWindowBase):
         active_connections: int,
         max_connections: int,
         task_id: str | None = None,
+        generation: int | None = None,
     ) -> None:
+        generation = generation if generation is not None else self._sender_generation()
         record_id = task_id or self._download_task_id
         if record_id is None:
             return
@@ -6266,6 +6426,8 @@ class MainWindow(_MainWindowBase):
             record_id,
             active_connections=active_connections,
             max_connections=None if unchanged_max else max_connections,
+            generation=generation,
+            account_id=self._task_account("download", record_id),
         )
 
     def _on_download_succeeded(
@@ -6273,49 +6435,83 @@ class MainWindow(_MainWindowBase):
         item_name: str,
         local_path: str,
         task_id: str | None = None,
+        generation: int | None = None,
     ) -> None:
         path = Path(local_path)
+        generation = generation if generation is not None else self._sender_generation()
         LOGGER.info(
             "main_window.download.success name_length=%s path_name_length=%s",
             len(item_name),
             len(path.name),
         )
         record_id = task_id or self._download_task_id
-        if record_id is not None:
-            record = self.transfer_interface._find_record("download", record_id)
-            total = record.total_bytes or record.size if record is not None else None
-            self.transfer_interface.update_record(
-                "download",
-                record_id,
-                status="已完成",
-                bytes_done=total or 0,
-                total_bytes=total,
+        record = (
+            self.transfer_interface._find_account_record(
+                "download", record_id, self._task_account("download", record_id)
             )
+            if record_id is not None
+            else None
+        )
+        total = record.total_bytes or record.size if record is not None else None
+        applied = self._apply_record_update(
+            "download",
+            record_id,
+            status="已完成",
+            bytes_done=total or 0,
+            total_bytes=total,
+            generation=generation,
+            account_id=self._task_account("download", record_id) if record_id else None,
+        )
+        if applied is False:
+            return
         self._set_status(f"下载完成：{path.name}")
         InfoBar.success(title="下载完成", content=path.name, parent=self)
 
-    def _on_download_failed(self, message: str, task_id: str | None = None) -> None:
+    def _on_download_failed(
+        self,
+        message: str,
+        task_id: str | None = None,
+        generation: int | None = None,
+    ) -> None:
         LOGGER.warning("main_window.download.failed error=%s", message)
-        self._mark_transfer_failed("download", task_id or self._download_task_id, message)
+        generation = generation if generation is not None else self._sender_generation()
+        record_id = task_id or self._download_task_id
+        if not self._mark_transfer_failed("download", record_id, message, generation=generation):
+            return
         self._set_status(f"下载失败：{message}")
         InfoBar.error(title="下载失败", content=message, parent=self)
 
-    def _on_download_stopped(self, status: str, task_id: str | None = None) -> None:
+    def _on_download_stopped(
+        self,
+        status: str,
+        task_id: str | None = None,
+        generation: int | None = None,
+    ) -> None:
+        generation = generation if generation is not None else self._sender_generation()
         record_id = task_id or self._download_task_id
-        if record_id is not None:
-            self.transfer_interface.update_record(
-                "download",
-                record_id,
-                status=status,
-                active_connections=0,
-                can_resume=status == "已暂停",
-            )
-        self._set_status(f"下载状态：{status}")
+        applied = self._apply_record_update(
+            "download",
+            record_id,
+            status=status,
+            active_connections=0,
+            can_resume=status == "已暂停",
+            generation=generation,
+            account_id=self._task_account("download", record_id) if record_id else None,
+        )
+        if applied is not False:
+            self._set_status(f"下载状态：{status}")
 
-    def _on_download_login_required(self, message: str, task_id: str | None = None) -> None:
-        self._mark_transfer_failed("download", task_id or self._download_task_id, message)
+    def _on_download_login_required(
+        self,
+        message: str,
+        task_id: str | None = None,
+        generation: int | None = None,
+    ) -> None:
+        generation = generation if generation is not None else self._sender_generation()
+        self._mark_transfer_failed(
+            "download", task_id or self._download_task_id, message, generation=generation
+        )
         self._show_login_required_error(message)
-
     def _clear_download_task(self) -> None:
         self._delete_finished_thread()
         if self._download_task_id is not None:
@@ -6331,41 +6527,58 @@ class MainWindow(_MainWindowBase):
         bytes_done: object,
         total_bytes: object,
         task_id: str,
+        generation: int | None = None,
     ) -> None:
         if not isinstance(bytes_done, int) or not isinstance(total_bytes, int):
             return
         if task_id in self._upload_removal_requested:
             return
+        generation = generation if generation is not None else self._sender_generation()
+        self._upload_task_accounts.setdefault(task_id, self._current_account_id())
         self.transfer_interface.update_record(
             "upload",
             task_id,
             bytes_done=bytes_done,
             total_bytes=total_bytes,
+            generation=generation,
+            account_id=self._task_account("upload", task_id),
         )
 
-    def _on_upload_cancelled(self, task_id: str) -> None:
+    def _on_upload_cancelled(self, task_id: str, generation: int | None = None) -> None:
         # 终态即离开暂停表（防暂停竞态残留卡住批次收尾三态门）
+        generation = generation if generation is not None else self._sender_generation()
         self._paused_uploads.pop(task_id, None)
         folder_child = task_id in self._folder_upload_child_ids
         if folder_child:
             self._folder_upload_cancel_count += 1
-        self.transfer_interface.update_record("upload", task_id, status="已取消")
+        self._apply_record_update(
+            "upload",
+            task_id,
+            status="已取消",
+            generation=generation,
+            account_id=self._task_account("upload", task_id),
+        )
         if task_id in self._upload_removal_requested:
             self._upload_removal_requested.discard(task_id)
-            self.transfer_interface.remove_records("upload", {task_id})
+            self.transfer_interface.remove_records(
+                "upload", {task_id}, account_id=self._task_account("upload", task_id)
+            )
         if not self._closing and not folder_child:
             # A cancelled upload may have landed partially on the server; the
             # refresh below must see fresh data (B24).
             self._invalidate_directory_cache()
             self.refresh_current_directory()
 
-    def _on_upload_succeeded(self, item: object, task_id: str | None = None) -> None:
+    def _on_upload_succeeded(
+        self, item: object, task_id: str | None = None, generation: int | None = None
+    ) -> None:
+        generation = generation if generation is not None else self._sender_generation()
         if task_id in self._upload_removal_requested:
-            self._on_upload_cancelled(task_id)
+            self._on_upload_cancelled(task_id, generation)
             return
         if not isinstance(item, WopanItem):
             LOGGER.warning("main_window.upload.invalid_success_payload")
-            self._on_upload_failed("上传结果无效", task_id=task_id)
+            self._on_upload_failed("上传结果无效", task_id=task_id, generation=generation)
             return
         LOGGER.info(
             "main_window.upload.success item_id=%s name_length=%s",
@@ -6375,14 +6588,18 @@ class MainWindow(_MainWindowBase):
         record_id = task_id or self._upload_task_id
         if record_id is not None:
             self._paused_uploads.pop(record_id, None)
-            total = item.size if item.size is not None else None
-            self.transfer_interface.update_record(
-                "upload",
-                record_id,
-                status="已完成",
-                bytes_done=total or 0,
-                total_bytes=total,
-            )
+        total = item.size if item.size is not None else None
+        applied = self._apply_record_update(
+            "upload",
+            record_id,
+            status="已完成",
+            bytes_done=total or 0,
+            total_bytes=total,
+            generation=generation,
+            account_id=self._task_account("upload", record_id) if record_id else None,
+        )
+        if applied is False:
+            return
         if (
             record_id is not None
             and self._folder_upload_record_id is not None
@@ -6411,31 +6628,50 @@ class MainWindow(_MainWindowBase):
             return
         self._set_status(f"已上传「{item.name}」，但刷新后未在当前目录看到，请稍后再刷新")
 
-    def _on_upload_failed(self, message: str, task_id: str | None = None) -> None:
+    def _on_upload_failed(
+        self, message: str, task_id: str | None = None, generation: int | None = None
+    ) -> None:
+        generation = generation if generation is not None else self._sender_generation()
         if task_id in self._upload_removal_requested:
-            self._on_upload_cancelled(task_id)
+            self._on_upload_cancelled(task_id, generation)
             return
         LOGGER.warning("main_window.upload.failed error=%s", message)
         record_id = task_id or self._upload_task_id
         if record_id is not None:
             self._paused_uploads.pop(record_id, None)
+        applied = (
+            self._apply_record_update(
+                "upload",
+                record_id,
+                status="失败",
+                error=message,
+                generation=generation,
+                account_id=self._task_account("upload", record_id),
+            )
+            if record_id is not None
+            else None
+        )
+        if applied is False:
+            return
         if record_id is not None and record_id in self._folder_upload_child_ids:
             if record_id not in self._folder_upload_failed_ids:
                 self._folder_upload_failed_ids.add(record_id)
                 self._folder_upload_failure_count += 1
-        self._mark_transfer_failed("upload", record_id, message)
         self._set_status(f"上传失败：{message}")
         InfoBar.error(title="上传失败", content=message, parent=self)
 
-    def _on_upload_login_required(self, message: str, task_id: str | None = None) -> None:
+    def _on_upload_login_required(
+        self, message: str, task_id: str | None = None, generation: int | None = None
+    ) -> None:
+        generation = generation if generation is not None else self._sender_generation()
         if task_id in self._upload_removal_requested:
-            self._on_upload_cancelled(task_id)
+            self._on_upload_cancelled(task_id, generation)
             self._show_login_required_error(message)
             return
         failed_task_id = task_id or self._upload_task_id
         if failed_task_id is not None:
             self._paused_uploads.pop(failed_task_id, None)
-        self._mark_transfer_failed("upload", failed_task_id, message)
+        self._mark_transfer_failed("upload", failed_task_id, message, generation=generation)
         self._show_login_required_error(message)
         if failed_task_id not in self._folder_upload_child_ids:
             return
@@ -6453,7 +6689,7 @@ class MainWindow(_MainWindowBase):
                     # 活跃 worker 会各自以登录错误收尾，这里不重复标失败。
                     continue
                 child_record = self.transfer_interface._find_record("upload", child_id)
-                if child_record is None or child_record.status in TERMINAL_TRANSFER_STATUSES:
+                if child_record is None or child_record.status in _TERMINAL_TRANSFER_STATUSES:
                     # 已完成/已取消的子任务保持终态，不改标失败。
                     continue
                 self._paused_uploads.pop(child_id, None)
@@ -6506,7 +6742,7 @@ class MainWindow(_MainWindowBase):
         error: str = "",
     ) -> str:
         task_id = task_id or self._next_transfer_task_id("download")
-        record = TransferRecord(
+        record = _TransferRecord(
             task_id=task_id,
             direction="download",
             name=item.name,
@@ -6514,9 +6750,11 @@ class MainWindow(_MainWindowBase):
             target_path=local_path,
             status=status,
             error=error,
+            account_id=self._current_account_id(),
         )
         self.transfer_interface.add_download_record(record)
         self._download_items_by_task[task_id] = item
+        self._download_task_accounts[task_id] = record.account_id
         return task_id
 
     def _create_upload_record(
@@ -6534,7 +6772,7 @@ class MainWindow(_MainWindowBase):
             size = (
                 local_path.stat().st_size if local_path.exists() and local_path.is_file() else None
             )
-        record = TransferRecord(
+        record = _TransferRecord(
             task_id=task_id,
             direction="upload",
             name=name if name is not None else local_path.name,
@@ -6543,9 +6781,81 @@ class MainWindow(_MainWindowBase):
             upload_parent_id=parent_id,
             upload_name=upload_name,
             upload_retryable=retryable,
+            account_id=self._current_account_id(),
         )
         self.transfer_interface.add_upload_record(record)
+        self._upload_task_accounts[task_id] = record.account_id
         return task_id
+
+    def _current_account_id(self) -> str:
+        return self._auth_session.account_id if self._auth_session is not None else ""
+
+    def _task_account(self, direction: str, task_id: str) -> str:
+        """Owning account of a task; falls back to the current one for untracked ids."""
+        accounts = (
+            self._upload_task_accounts if direction == "upload" else self._download_task_accounts
+        )
+        return accounts.get(task_id, self._current_account_id())
+
+    def _apply_record_update(
+        self,
+        direction: str,
+        task_id: str | None,
+        *,
+        account_id: str | None = None,
+        **changes: object,
+    ) -> bool | None:
+        """Update one row for a worker/orphan event.
+
+        Returns True/False like :meth:`update_record`, or None when no row
+        exists. Callers suppress their user-facing feedback only on an explicit
+        False (an existing row refused the update); orphan events keep the
+        legacy notification because there is no row that could be duplicated.
+        """
+        if task_id is None:
+            return None
+        record = (
+            self.transfer_interface._find_account_record(direction, task_id, account_id)
+            if account_id is not None
+            else self.transfer_interface._find_record(direction, task_id)
+        )
+        if record is None:
+            return None
+        return self.transfer_interface.update_record(
+            direction,
+            task_id,
+            account_id=account_id,
+            **changes,  # type: ignore[arg-type]
+        )
+
+    def _touch_record(
+        self,
+        direction: str,
+        task_id: str,
+        *,
+        generation: int | None = None,
+        **changes: object,
+    ) -> bool:
+        """Apply a window-initiated command to the row of its own account.
+
+        The window knows which row it is driving, so it stamps the row's
+        current generation when the caller does not carry one. Returns whether
+        the update was applied.
+        """
+        account_id = self._task_account(direction, task_id)
+        record = self.transfer_interface._find_account_record(direction, task_id, account_id)
+        effective_generation = (
+            generation
+            if generation is not None
+            else (record.generation if record is not None else None)
+        )
+        return self.transfer_interface.update_record(
+            direction,
+            task_id,
+            generation=effective_generation,
+            account_id=account_id,
+            **changes,  # type: ignore[arg-type]
+        )
 
     def _next_transfer_task_id(self, direction: str) -> str:
         self._transfer_sequence += 1
@@ -6556,15 +6866,20 @@ class MainWindow(_MainWindowBase):
         direction: str,
         task_id: str | None,
         message: str,
-    ) -> None:
+        *,
+        generation: int | None = None,
+    ) -> bool:
         if task_id is None:
-            return
-        self.transfer_interface.update_record(
+            return False
+        applied = self._apply_record_update(
             direction,
             task_id,
             status="失败",
             error=message,
+            generation=generation,
+            account_id=self._task_account(direction, task_id),
         )
+        return applied is not False
 
     def _pause_selected_downloads(self, task_ids: object) -> None:
         if not isinstance(task_ids, set):
@@ -6616,9 +6931,7 @@ class MainWindow(_MainWindowBase):
                     upload_name=record.upload_name,
                     show_enqueue_status=False,
                 )
-            self.transfer_interface.update_record(
-                "upload", task_id, status="已暂停", can_resume=True
-            )
+            self._touch_record("upload", task_id, status="已暂停", can_resume=True)
             return
         pending = next((item for item in self._upload_pending if item.task_id == task_id), None)
         if pending is not None:
@@ -6640,14 +6953,12 @@ class MainWindow(_MainWindowBase):
                     upload_name=record.upload_name,
                     show_enqueue_status=False,
                 )
-                self.transfer_interface.update_record(
-                    "upload", task_id, status="已暂停", can_resume=True
-                )
+                self._touch_record("upload", task_id, status="已暂停", can_resume=True)
             return
         if task_id in self._paused_uploads or record.status not in ACTIVE_UPLOAD_STATUSES:
             return
         self._paused_uploads[task_id] = pending
-        self.transfer_interface.update_record("upload", task_id, status="已暂停", can_resume=True)
+        self._touch_record("upload", task_id, status="已暂停", can_resume=True)
         self._start_next_upload_task()
 
     def _resume_upload_task(self, task_id: str) -> None:
@@ -6658,9 +6969,11 @@ class MainWindow(_MainWindowBase):
         if worker is not None:
             worker.request_resume()
             self._paused_uploads.pop(task_id, None)
-            self.transfer_interface.update_record(
-                "upload", task_id, status="上传中", can_resume=False
-            )
+            # 显式继续开启新执行代次：上一条执行的迟到回调被拒绝。仍在运行
+            # 的 worker 继续发送，因此同步它的代次，新进度才会被接收。
+            record.start_retry()
+            worker.generation = record.generation
+            self._touch_record("upload", task_id, status="上传中", can_resume=False)
             return
         if record.target_path is not None and record.target_path.is_dir():
             # 文件夹汇总行（重启后归一为已暂停）：无可续传内容，批量继续
@@ -6684,7 +6997,10 @@ class MainWindow(_MainWindowBase):
                 upload_name=record.upload_name,
                 show_enqueue_status=False,
             )
-        self.transfer_interface.update_record("upload", task_id, status="等待中", can_resume=False)
+        # 先开新执行代次再写状态：新代次从版本 0 起算，旧执行更新在代次
+        # 检查处被拒。
+        record.start_retry()
+        self._touch_record("upload", task_id, status="等待中", can_resume=False)
         self._start_upload_task(
             pending.parent_id,
             pending.local_path,
@@ -6697,19 +7013,16 @@ class MainWindow(_MainWindowBase):
         """Retry selected failed uploads in their original targets."""
         if not isinstance(task_ids, set):
             return
-        records = {
-            record.task_id: record
-            for record in self.transfer_interface.upload_records
-            if record.task_id in task_ids
-        }
+        # Current-account scoped lookup: a same-id row of another account is a
+        # different row and must never supply this retry's target or generation.
         with self.transfer_interface.batch_updates():
             for task_id in sorted(task_ids):
-                record = records.get(task_id)
+                record = self.transfer_interface._find_record("upload", task_id)
                 if record is None or not record.upload_retryable or record.status != "失败":
                     continue
                 self._retry_upload_task(record)
 
-    def _retry_upload_task(self, record: TransferRecord) -> None:
+    def _retry_upload_task(self, record: _TransferRecord) -> None:
         if self._file_browser is None:
             self._set_status("请先登录")
             return
@@ -6718,7 +7031,8 @@ class MainWindow(_MainWindowBase):
             self._set_status(f"重试上传失败：{message}")
             InfoBar.warning(title="重试上传", content=message, parent=self)
             return
-        self.transfer_interface.update_record(
+        record.start_retry()
+        self._touch_record(
             "upload",
             record.task_id,
             status="等待中",
@@ -6738,6 +7052,9 @@ class MainWindow(_MainWindowBase):
         if not isinstance(task_ids, set):
             return
         normalized_ids = {task_id for task_id in task_ids if isinstance(task_id, str)}
+        # The table only shows the current account's rows, so a delete targets
+        # that account; unset account keeps the legacy delete-by-id behaviour.
+        removal_account = self.transfer_interface.current_account_id or None
         if direction == "download" and self._file_browser is not None:
             remove_record = getattr(self._file_browser, "remove_download_record", None)
             if callable(remove_record):
@@ -6764,12 +7081,15 @@ class MainWindow(_MainWindowBase):
             self._start_next_upload_task()
             self._start_next_pending_folder()
             return
-        self.transfer_interface.remove_records(direction, normalized_ids)
+        for task_id in normalized_ids:
+            self.transfer_interface.remove_records(
+                direction, {task_id}, account_id=removal_account
+            )
         for task_id in normalized_ids:
             self._download_items_by_task.pop(task_id, None)
             self._download_controls.pop(task_id, None)
 
-    def _discard_upload_sessions_for_record(self, record: TransferRecord) -> None:
+    def _discard_upload_sessions_for_record(self, record: _TransferRecord) -> None:
         """删除上传行时丢弃其持久化会话，避免下次重启复活已删除的任务。
 
         会话 id 由 (parent, 本地路径, upload_name) 哈希派生，与本会话行的
@@ -6791,7 +7111,7 @@ class MainWindow(_MainWindowBase):
         record = self.transfer_interface._find_record("upload", task_id)
         if record is None or task_id in self._upload_removal_requested:
             return
-        if record.status in TERMINAL_TRANSFER_STATUSES:
+        if record.status in _TERMINAL_TRANSFER_STATUSES:
             # 失败行按重试语义保留会话；用户删除行即放弃任务，须一并丢弃，
             # 否则 recover_uploads 每次重启都会为它重建一行（复活循环）。
             self._paused_uploads.pop(task_id, None)
@@ -6955,9 +7275,7 @@ class MainWindow(_MainWindowBase):
         control = self._download_controls.get(task_id)
         if control is not None:
             control.request_pause()
-            self.transfer_interface.update_record(
-                "download", task_id, status="已暂停", can_resume=True
-            )
+            self._touch_record("download", task_id, status="已暂停", can_resume=True)
             return
         pause_download = getattr(self._file_browser, "pause_download", None)
         if callable(pause_download):
@@ -6967,7 +7285,7 @@ class MainWindow(_MainWindowBase):
         control = self._download_controls.get(task_id)
         if control is not None:
             control.request_cancel(cleanup=True)
-            self.transfer_interface.update_record(
+            self._touch_record(
                 "download", task_id, status="已取消", active_connections=0, can_resume=False
             )
             return
@@ -6996,10 +7314,13 @@ class MainWindow(_MainWindowBase):
                 parent=self,
             )
             return
-        self.transfer_interface.update_record("download", task_id, status="等待中")
+        # 先开新执行代次再写「等待中」：新代次从版本 0 起算，行状态与代次
+        # 顺序一致，旧执行的任何更新都在代次检查处被拒。
+        record.start_retry()
+        self._touch_record("download", task_id, status="等待中")
         self._start_download_task(item, record.target_path, task_id)
 
-    def _find_displayed_item_for_download(self, record: TransferRecord) -> WopanItem | None:
+    def _find_displayed_item_for_download(self, record: _TransferRecord) -> WopanItem | None:
         for item in self._items:
             if item.kind is WopanItemKind.FILE and item.name == record.name and item.download_id:
                 return item
@@ -7059,8 +7380,8 @@ class MainWindow(_MainWindowBase):
         self._download_recovery_failed = True
         with self.transfer_interface.batch_updates():
             for record in list(self.transfer_interface.download_records):
-                if record.status not in TERMINAL_TRANSFER_STATUSES:
-                    self.transfer_interface.update_record(
+                if record.status not in _TERMINAL_TRANSFER_STATUSES:
+                    self._touch_record(
                         "download",
                         record.task_id,
                         status="已暂停",
@@ -7137,7 +7458,7 @@ class MainWindow(_MainWindowBase):
         target_path: Path | None,
         upload_parent_id: str | None,
         upload_name: str | None,
-    ) -> TransferRecord | None:
+    ) -> _TransferRecord | None:
         """Find a live non-terminal upload row for one (file, dir, name) target.
 
         Session-recovery rows and restored history rows describe the same
@@ -7149,7 +7470,7 @@ class MainWindow(_MainWindowBase):
                 record.target_path == target_path
                 and record.upload_parent_id == upload_parent_id
                 and record.upload_name == upload_name
-                and record.status not in TERMINAL_TRANSFER_STATUSES
+                and record.status not in _TERMINAL_TRANSFER_STATUSES
             ):
                 return record
         return None
@@ -7161,6 +7482,7 @@ class MainWindow(_MainWindowBase):
         persisted_record = cast(UploadTaskRecord, persisted)
         session_error = str(getattr(persisted_record, "error", "") or "")
         upload_name = getattr(persisted_record, "upload_name", None)
+        account_id = self._current_account_id()
         existing = self._find_upload_row_by_target(
             persisted_record.local_path,
             persisted_record.target_parent_id,
@@ -7178,7 +7500,7 @@ class MainWindow(_MainWindowBase):
         if existing is not None:
             # 会话行与已归一化的历史行指向同一文件：合并进现有行，保留其
             # 序列 task_id，避免同一文件出现两行。
-            self.transfer_interface.update_record(
+            self._touch_record(
                 "upload",
                 existing.task_id,
                 status=persisted_record.status,
@@ -7195,13 +7517,13 @@ class MainWindow(_MainWindowBase):
         if failed_row is not None:
             # 失败历史行 + 残留会话（失败时会话保留）：折叠断点信息、保留
             # 失败状态与重试按钮，不新增第二行。
-            self.transfer_interface.update_record(
+            self._touch_record(
                 "upload",
                 failed_row.task_id,
                 error=_join_distinct_errors(failed_row.error, session_error),
             )
             return None
-        record = TransferRecord(
+        record = _TransferRecord(
             task_id=persisted_record.task_id,
             direction="upload",
             name=persisted_record.name,
@@ -7212,8 +7534,10 @@ class MainWindow(_MainWindowBase):
             upload_parent_id=persisted_record.target_parent_id,
             upload_name=upload_name,
             upload_retryable=bool(getattr(persisted_record, "resumable", False)),
+            account_id=account_id,
         )
         self.transfer_interface.add_upload_record(record)
+        self._upload_task_accounts[record.task_id] = account_id
         return record.task_id
 
     def _find_failed_upload_row_by_target(
@@ -7221,7 +7545,7 @@ class MainWindow(_MainWindowBase):
         target_path: Path | None,
         upload_parent_id: str | None,
         upload_name: str | None,
-    ) -> TransferRecord | None:
+    ) -> _TransferRecord | None:
         for record in self.transfer_interface.upload_records:
             if (
                 record.target_path == target_path
@@ -7250,7 +7574,7 @@ class MainWindow(_MainWindowBase):
         if not all(hasattr(persisted, attribute) for attribute in required):
             return
         persisted_record = cast(DownloadTaskRecord, persisted)
-        record = TransferRecord(
+        record = _TransferRecord(
             task_id=persisted_record.task_id,
             direction="download",
             name=persisted_record.name,
@@ -7263,8 +7587,10 @@ class MainWindow(_MainWindowBase):
             max_connections=persisted_record.max_connections,
             can_resume=persisted_record.supports_resume,
             error=str(getattr(persisted, "error", "") or ""),
+            account_id=self._current_account_id(),
         )
         self.transfer_interface.add_download_record(record, render=render)
+        self._download_task_accounts[record.task_id] = record.account_id
 
     def _open_transfer_download_folder(self, folder: object) -> None:
         if not isinstance(folder, Path):

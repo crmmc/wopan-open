@@ -4,6 +4,11 @@ from importlib.metadata import PackageNotFoundError, version
 import pytest
 
 from openwopan import __version__
+from openwopan.tasks.transfer_record import (
+    TERMINAL_TRANSFER_STATUSES,
+    TransferKey,
+    TransferRecord,
+)
 from openwopan.wopan.models import (
     WopanCloudUsage,
     WopanItem,
@@ -119,3 +124,159 @@ def test_wopan_recycle_item_rejects_negative_size_and_keep_days() -> None:
         WopanRecycleItem(
             delete_no="d", item_id="i", name="n", kind=WopanItemKind.FILE, keep_days=-1
         )
+
+
+# ---------------------------------------------------------------------------
+# TransferRecord identity, generations and version ordering (AC1)
+# ---------------------------------------------------------------------------
+
+
+def _record(**overrides: object) -> TransferRecord:
+    values: dict[str, object] = {
+        "task_id": "task-1",
+        "direction": "download",
+        "name": "file.bin",
+        "size": 100,
+        "status": "下载中",
+        "account_id": "account-a",
+    }
+    values.update(overrides)
+    return TransferRecord(**values)  # type: ignore[arg-type]
+
+
+def test_transfer_key_isolates_same_task_id_across_accounts_and_directions() -> None:
+    base = _record()
+    other_account = _record(account_id="account-b")
+    other_direction = _record(direction="upload")
+    other_task = _record(task_id="task-2")
+
+    keys = {base.key, other_account.key, other_direction.key, other_task.key}
+
+    assert base.key == TransferKey("account-a", "download", "task-1")
+    assert len(keys) == 4
+    # Same task id across accounts/directions: updating one never touches the other.
+    assert base.apply_update(generation=0, version=1, bytes_done=50)
+    assert other_account.bytes_done == 0
+    assert other_direction.bytes_done == 0
+
+
+def test_transfer_record_repeated_update_is_idempotent_per_version() -> None:
+    record = _record(total_bytes=100)
+
+    assert record.apply_update(generation=0, version=1, bytes_done=40) is True
+    assert record.apply_update(generation=0, version=1, bytes_done=99) is False
+    assert record.bytes_done == 40
+    assert record.version == 1
+
+
+def test_transfer_record_rejects_version_ordering_regressions() -> None:
+    record = _record()
+    assert record.apply_update(generation=0, version=2, bytes_done=20)
+    assert record.version == 2
+
+    assert record.apply_update(generation=0, version=1, bytes_done=10) is False
+    assert record.bytes_done == 20
+    # Re-applying the version that is already current leaves the row unchanged.
+    assert record.apply_update(generation=0, version=2, bytes_done=30) is False
+    assert record.bytes_done == 20
+
+
+@pytest.mark.parametrize("terminal_status", sorted(TERMINAL_TRANSFER_STATUSES))
+def test_transfer_record_terminal_row_rejects_old_generation_and_stale_versions(
+    terminal_status: str,
+) -> None:
+    record = _record(status=terminal_status)
+    assert record.is_terminal
+    record.version = 5
+
+    # Old generation, even with a higher version, is rejected.
+    assert not record.apply_update(generation=-1, version=9, bytes_done=60)
+    # Same generation but a non-advancing version is rejected.
+    assert not record.apply_update(generation=0, version=5, bytes_done=50)
+    assert record.bytes_done == 0
+    assert record.version == 5
+
+
+def test_transfer_record_retry_opens_new_generation_and_accepts_progress() -> None:
+    record = _record(status="下载中")
+    assert record.apply_update(generation=0, version=1, bytes_done=40)
+    record.status = "失败"
+    record.error = "网络错误"
+
+    record.start_retry()
+    assert (record.generation, record.version, record.error) == (1, 0, "")
+
+    # Stale callback from the closed generation is rejected.
+    assert not record.apply_update(generation=0, version=2, bytes_done=80)
+    assert record.bytes_done == 40
+    # The new execution's progress is accepted.
+    assert record.apply_update(generation=1, version=1, bytes_done=10)
+    assert record.bytes_done == 10
+
+
+def test_transfer_record_rejects_partial_ordering_information() -> None:
+    record = _record()
+
+    with pytest.raises(ValueError, match="generation and version"):
+        record.apply_update(generation=0, bytes_done=1)
+    with pytest.raises(ValueError, match="generation and version"):
+        record.apply_update(version=1, bytes_done=1)
+
+
+def test_transfer_record_update_without_ordering_keeps_last_write_wins() -> None:
+    record = _record()
+
+    assert record.apply_update(status="已暂停", can_resume=True)
+    assert record.status == "已暂停"
+    assert record.can_resume is True
+    assert record.version == 0
+
+
+def test_transfer_record_ordered_update_fans_out_every_display_field() -> None:
+    record = _record(total_bytes=None, size=None)
+
+    assert record.apply_update(
+        generation=0,
+        version=1,
+        total_bytes=2048,
+        active_connections=3,
+        max_connections=4,
+        can_resume=True,
+        error="网络错误",
+    )
+
+    assert record.total_bytes == 2048
+    assert record.size == 2048  # total doubles as the size source
+    assert record.active_connections == 3
+    assert record.max_connections == 4
+    assert record.can_resume is True
+    assert record.error == "网络错误"
+
+    assert record.apply_update(generation=0, version=2, active_connections=-1, max_connections=0)
+    assert record.active_connections == 0
+    assert record.max_connections == 1
+
+
+@pytest.mark.parametrize(
+    ("status", "bytes_done", "total_bytes", "size", "expected"),
+    [
+        ("下载中", 0, 100, 100, 0),
+        ("下载中", 50, 100, 100, 50),
+        ("下载中", 100, 100, 100, 100),
+        ("下载中", 150, 100, 100, 100),  # clamped
+        ("已完成", 0, None, None, 100),  # terminal completion reads 100%
+        ("下载中", 10, None, None, 0),  # no total and no size
+        ("下载中", 10, 0, 0, 0),  # zero total never divides
+        ("下载中", 10, None, 200, 5),  # falls back to the file size
+    ],
+)
+def test_transfer_record_progress_percent_boundaries(
+    status: str,
+    bytes_done: int,
+    total_bytes: int | None,
+    size: int | None,
+    expected: int,
+) -> None:
+    record = _record(status=status, bytes_done=bytes_done, total_bytes=total_bytes, size=size)
+
+    assert record.progress_percent == expected

@@ -1,9 +1,12 @@
 from __future__ import annotations
 
+import inspect
 import json
 
 import pytest
 
+import openwopan.app.transfer_history as transfer_history_module
+import openwopan.tasks.transfer_record as transfer_record_module
 from openwopan.app.bootstrap import AppDependencies, build_dependencies
 from openwopan.auth.session import AuthSession
 from openwopan.auth.web_login import WebLoginCoordinator
@@ -164,3 +167,12 @@ def test_wopan_business_error_preserves_code_and_message() -> None:
     assert error.code == "1001"
     assert error.message == "login expired"
     assert str(error) == "[1001] login expired"
+
+
+def test_transfer_history_does_not_depend_on_the_window_model() -> None:
+    """The app-layer adapter must not import UI modules (reverse dependency gate)."""
+    source = inspect.getsource(transfer_history_module)
+
+    assert "openwopan.ui" not in source
+    assert transfer_history_module.TransferRecord is transfer_record_module.TransferRecord
+    assert transfer_record_module.TransferRecord.__module__ == "openwopan.tasks.transfer_record"

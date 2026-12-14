@@ -21,12 +21,12 @@ from PySide6.QtWidgets import QApplication, QTableWidgetItem
 
 import openwopan.ui.main_window as main_window_module
 from openwopan.tasks.transfer_rate import TransferRateEstimator
+from openwopan.tasks.transfer_record import TransferRecord
 from openwopan.ui.main_window import (
     TRANSFER_COL_PROGRESS,
     TRANSFER_COL_SPEED,
     MainWindow,
     TransferInterface,
-    TransferRecord,
 )
 
 # One-second sampling with tau=3s: alpha = 1 - exp(-1/3).
