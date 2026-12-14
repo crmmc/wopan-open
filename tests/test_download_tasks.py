@@ -999,6 +999,40 @@ def test_stop_during_stream_read_is_not_reported_as_failure(
     assert not (tmp_path / "out.bin").exists()
 
 
+class _PauseOnPartRemovalStore(DownloadTaskStore):
+    """Requests pause while a failing part clears its checkpoint."""
+
+    def __init__(self, root: Path, control: DownloadTaskControl) -> None:
+        super().__init__(root)
+        self._control = control
+
+    def remove_part_record(self, task_id: str, index: int) -> None:
+        super().remove_part_record(task_id, index)
+        self._control.request_pause()
+
+
+def test_pause_wins_over_concurrent_part_failure(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The scheduler checks the stop state before turning a part error into failure."""
+    monkeypatch.setattr(download, "BYTES_PER_MB", 4)
+    control = DownloadTaskControl()
+    store = _PauseOnPartRemovalStore(tmp_path / "store", control)
+
+    result = _run_ranges(
+        tmp_path,
+        _range_handler({"bytes=0-15": 500}),
+        store=store,
+        settings=_range_settings(retries=0),
+        control=control,
+    )
+
+    assert result.status == "已暂停"
+    state = store.load("t1")
+    assert state is not None and state.status == "已暂停"
+
+
 def test_download_empty_chunks_are_skipped(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,

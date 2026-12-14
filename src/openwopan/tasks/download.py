@@ -12,7 +12,7 @@ import tempfile
 import threading
 import time
 from collections.abc import Callable
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any, Literal
@@ -976,69 +976,99 @@ def _download_with_ranges(
             part_progress[index] = value
             _emit_progress(callbacks, sum(part_progress.values()), total_size)
 
-    while pending:
-        stop_result = control.stop_result()
-        if stop_result in ("paused", "cancelled"):
-            return _stop_range_download(stop_result, store, state, callbacks, control)
+    executor = ThreadPoolExecutor(max_workers=max_workers)
+    in_flight: dict[Future[PartResult], DownloadPart] = {}
+    stop_result: PartResult | None = None
+    failure: tuple[str, str] | None = None
 
-        batch = pending[:allowed_workers]
-        pending = pending[allowed_workers:]
-        _emit_connections(callbacks, len(batch), max_workers)
-        results: list[tuple[DownloadPart, PartResult]] = []
-        with ThreadPoolExecutor(max_workers=len(batch)) as executor:
-            futures = [
-                executor.submit(
-                    _download_range_part,
-                    http_client,
-                    current_url,
-                    store,
-                    state.task_id,
-                    part,
-                    settings.retry_max_attempts,
-                    callbacks,
-                    control,
-                    report_part_progress,
-                )
-                for part in batch
-            ]
-            for part, future in zip(batch, futures, strict=True):
-                try:
-                    results.append((part, future.result()))
-                except RangeDownloadUnsupported:
-                    raise
-        _emit_connections(callbacks, 0, max_workers)
-        stop_result = control.stop_result()
-        if stop_result in ("paused", "cancelled"):
-            return _stop_range_download(stop_result, store, state, callbacks, control)
+    def submit_part(part: DownloadPart) -> None:
+        in_flight[
+            executor.submit(
+                _download_range_part,
+                http_client,
+                current_url,
+                store,
+                state.task_id,
+                part,
+                settings.retry_max_attempts,
+                callbacks,
+                control,
+                report_part_progress,
+            )
+        ] = part
 
-        for part, result in results:
-            if result == "ok":
-                allowed_workers = min(max_workers, allowed_workers + 1)
-                url_refresh_count = 0
+    try:
+        # In-flight set instead of per-batch barriers: a slow part no longer
+        # holds idle slots, while the same worker budget, backoff, retry,
+        # refresh and validation semantics still apply to every part.
+        while pending or in_flight:
+            if stop_result is None and failure is None:
+                stop_result = control.stop_result()
+            if stop_result is None and failure is None:
+                # Always keep one part moving once the queue has work, even if
+                # the shrinking limit is temporarily behind the in-flight count.
+                while pending and (not in_flight or len(in_flight) < allowed_workers):
+                    submit_part(pending.pop(0))
+            if not in_flight:
+                break
+            _emit_connections(callbacks, len(in_flight), max_workers)
+            done, _ = wait(in_flight, return_when=FIRST_COMPLETED)
+            results: list[tuple[DownloadPart, PartResult]] = []
+            for future in done:
+                part = in_flight.pop(future)
+                results.append((part, future.result()))
+            _emit_connections(callbacks, len(in_flight), max_workers)
+            if stop_result is not None or failure is not None:
+                # Drain remaining workers without dispatching new requests.
                 continue
-            if result in ("paused", "cancelled"):
-                return _stop_range_download(result, store, state, callbacks, control)
-            report_part_progress(part.index, 0)
-            if result == "rate_limited":
-                rate_limit_count += 1
-                if rate_limit_count > MAX_RATE_LIMITS:
-                    _mark_failed(store, state, callbacks, "分片下载被限流")
-                    raise DownloadError("分片下载被限流，请稍后重试")
-                allowed_workers = max(1, allowed_workers - 1)
-                pending.append(part)
-                time.sleep(RATE_LIMIT_BACKOFF_SECONDS)
-                continue
-            if result == "url_expired":
-                url_refresh_count += 1
-                if refresh_url is None or url_refresh_count > MAX_URL_REFRESHES:
-                    _mark_failed(store, state, callbacks, "下载链接已过期或刷新失败")
-                    raise DownloadError("下载链接已过期或刷新失败")
-                current_url = refresh_url()
-                allowed_workers = max(1, allowed_workers - 1)
-                pending.append(part)
-                continue
-            _mark_failed(store, state, callbacks, "分片下载失败")
-            raise DownloadError("分片下载失败")
+
+            for part, result in results:
+                if result in ("paused", "cancelled"):
+                    stop_result = result
+                    break
+                if result == "ok":
+                    allowed_workers = min(max_workers, allowed_workers + 1)
+                    url_refresh_count = 0
+                    continue
+                report_part_progress(part.index, 0)
+                # A pause/cancel closes the active response; check it after
+                # joining part workers so a concurrent network error cannot
+                # turn the requested stop into a failure.
+                current_stop = control.stop_result()
+                if current_stop is not None:
+                    stop_result = current_stop
+                    break
+                if result == "rate_limited":
+                    rate_limit_count += 1
+                    if rate_limit_count > MAX_RATE_LIMITS:
+                        failure = ("分片下载被限流", "分片下载被限流，请稍后重试")
+                        break
+                    allowed_workers = max(1, allowed_workers - 1)
+                    pending.append(part)
+                    time.sleep(RATE_LIMIT_BACKOFF_SECONDS)
+                    continue
+                if result == "url_expired":
+                    url_refresh_count += 1
+                    if refresh_url is None or url_refresh_count > MAX_URL_REFRESHES:
+                        failure = ("下载链接已过期或刷新失败", "下载链接已过期或刷新失败")
+                        break
+                    current_url = refresh_url()
+                    allowed_workers = max(1, allowed_workers - 1)
+                    pending.append(part)
+                    continue
+                failure = ("分片下载失败", "分片下载失败")
+                break
+    finally:
+        # Join every submitted worker before the caller cleans up or fails the
+        # task, so no late part write can race the persisted result.
+        executor.shutdown(wait=True, cancel_futures=True)
+
+    if failure is not None:
+        failure_message, error_message = failure
+        _mark_failed(store, state, callbacks, failure_message)
+        raise DownloadError(error_message)
+    if stop_result in ("paused", "cancelled"):
+        return _stop_range_download(stop_result, store, state, callbacks, control)
 
     latest = store.load(state.task_id) or state
     latest.status = "合并中"

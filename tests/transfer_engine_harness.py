@@ -53,13 +53,23 @@ def _file_part(body: bytes) -> bytes:
 
 
 class LocalSource:
-    """Local HTTP source for ranged downloads and the upload2C part sink."""
+    """Local HTTP source for ranged downloads and the upload2C part sink.
 
-    def __init__(self, *, throttle: bool) -> None:
+    ``block_upload_part`` gates one part request inside ``do_POST``: the
+    request reaches the server, ``upload_part_started`` fires, and the reply
+    is withheld until ``release_upload_part`` is set. Tests use it to pause an
+    upload deterministically while one part is in flight.
+    """
+
+    def __init__(self, *, throttle: bool, block_upload_part: int | None = None) -> None:
         self.payload = DOWNLOAD_PAYLOAD
         self.throttle = throttle
         self.accepted: list[tuple[str, int, bytes]] = []
+        self.requested_parts: list[int] = []
         self.reject_names: set[str] = set()
+        self.block_upload_part = block_upload_part
+        self.upload_part_started = threading.Event()
+        self.release_upload_part = threading.Event()
         state = self
 
         class Handler(BaseHTTPRequestHandler):
@@ -98,6 +108,10 @@ class LocalSource:
                 raw = self.rfile.read(int(self.headers.get("Content-Length", "0")))
                 name = _form_field(raw, "fileName") or "uploaded.bin"
                 part_index = int(_form_field(raw, "partIndex") or "1")
+                state.requested_parts.append(part_index)
+                if state.block_upload_part == part_index:
+                    state.upload_part_started.set()
+                    state.release_upload_part.wait(30)
                 if name in state.reject_names:
                     reply: dict[str, object] = {"code": "150001", "msg": "upload rejected"}
                 else:

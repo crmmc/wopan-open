@@ -41,6 +41,13 @@ def fast_source() -> Iterator[LocalSource]:
     server.close()
 
 
+@pytest.fixture
+def gated_source() -> Iterator[LocalSource]:
+    server = LocalSource(throttle=True, block_upload_part=2)
+    yield server
+    server.close()
+
+
 def test_download_pause_restart_resume_keeps_content(
     tmp_path: Path, source: LocalSource
 ) -> None:
@@ -69,38 +76,39 @@ def test_download_pause_restart_resume_keeps_content(
 
 
 def test_upload_pause_restart_resume_keeps_content(
-    tmp_path: Path, source: LocalSource
+    tmp_path: Path, gated_source: LocalSource
 ) -> None:
     local_path = tmp_path / "upload.bin"
     local_path.write_bytes(UPLOAD_PAYLOAD)
     stores = tmp_path / "stores"
-    first = Env(stores, source)
+    first = Env(stores, gated_source)
     try:
         task_id = first.service.submit_upload("0", local_path, "upload.bin")
-        wait_for(lambda: _upload_bytes(first, task_id) > 0)
+        # Part 1 is confirmed by the sink, then part 2 is held in flight, so the
+        # pause always lands while exactly one part is still being acknowledged
+        # instead of racing the whole three-part pipeline.
+        wait_for(lambda: gated_source.part_count("upload.bin") == 1)
+        assert gated_source.upload_part_started.wait(30)
         assert first.service.pause_upload(task_id)
         wait_for(lambda: first.upload_status(task_id) == "已暂停")
-        assert source.part_count("upload.bin") < 3
+        gated_source.release_upload_part.set()
+        # The in-flight part may still be accepted once; no further part starts.
+        wait_for(lambda: gated_source.part_count("upload.bin") == 2)
+        assert gated_source.requested_parts == [1, 2]
+        assert first.upload_status(task_id) == "已暂停"
     finally:
+        gated_source.release_upload_part.set()
         first.close()
 
-    second = Env(stores, source)
+    second = Env(stores, gated_source)
     try:
         records = second.service.recover_uploads()
         assert [record.task_id for record in records] == [task_id]
         assert second.service.resume_upload(task_id)
         wait_for(lambda: second.upload_status(task_id) == "已完成")
-        assert source.uploaded_bytes("upload.bin") == UPLOAD_PAYLOAD
+        assert gated_source.uploaded_bytes("upload.bin") == UPLOAD_PAYLOAD
     finally:
         second.close()
-
-
-def _upload_bytes(env: Env, task_id: str) -> int:
-    return next(
-        record.bytes_done
-        for record in env.service.upload_records()
-        if record.task_id == task_id
-    )
 
 
 def test_batch_partial_failure_keeps_successes(
