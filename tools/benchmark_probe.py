@@ -27,10 +27,15 @@ def directory_busy(window: Any) -> bool:
 
 
 def cancel_upload_workers(window: Any) -> None:
-    """Ask every live upload worker to cancel so window close joins cleanly;
-    the worker map ``_upload_workers`` has no public accessor."""
-    for worker in list(window._upload_workers.values()):
-        worker.request_cancel()
+    """Stop every live upload so window close joins cleanly.
+
+    Uploads are owned by the engine since T04; the service exposes
+    ``close_uploads`` and the engine abandons executing tasks on close.
+    """
+    browser = file_browser(window)
+    close_uploads = getattr(browser, "close_uploads", None)
+    if callable(close_uploads):
+        close_uploads(wait=False)
 
 
 def show_transfer_page(window: Any) -> None:

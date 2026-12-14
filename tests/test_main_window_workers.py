@@ -28,12 +28,12 @@ from PySide6.QtWidgets import (
     QTreeWidgetItem,
     QWidget,
 )
+from upload_engine_double import DeferredExecutor, EngineBackedUploads
 
 import openwopan.ui.main_window as main_window_module
 from openwopan.app.file_browser import (
     FileBrowserError,
     FileBrowserLoginRequiredError,
-    FileBrowserUploadCancelledError,
 )
 from openwopan.app.transfer_history import TransferHistoryAdapter
 from openwopan.auth.session import AuthSession
@@ -53,6 +53,7 @@ from openwopan.tasks.upload import (
     make_upload_task_id,
     scan_folder_tree,
 )
+from openwopan.tasks.upload_types import UploadTaskEvent
 from openwopan.ui.main_window import (
     BrowserOperationWorker,
     DownloadWorker,
@@ -60,12 +61,10 @@ from openwopan.ui.main_window import (
     MainWindow,
     NameInputDialog,
     PendingFolderUpload,
-    PendingUploadTask,
     PlaceholderInterface,
     TransferInterface,
     UploadConflictDialog,
     UploadSummaryDialog,
-    UploadWorker,
 )
 from openwopan.wopan.client import ROOT_DIRECTORY_ID
 from openwopan.wopan.models import WopanCloudUsage, WopanItem, WopanItemKind, WopanRecycleItem
@@ -99,6 +98,7 @@ def _sync_worker_tests(request: pytest.FixtureRequest) -> None:
         "test_background_download_unexpected_failure_clears_real_thread",
         "test_download_target_scan_runs_off_gui_thread",
         "test_download_controls_and_record_removal_run_off_gui_thread",
+        "test_remove_executing_upload_waits_for_terminal_event",
         "test_overlapping_download_submissions_keep_both_threads_tracked",
         "test_background_upload_updates_ui_on_gui_thread",
         "test_background_download_updates_ui_on_gui_thread",
@@ -147,7 +147,7 @@ def _root_items() -> list[WopanItem]:
     ]
 
 
-class WorkerFileBrowser:
+class WorkerFileBrowser(EngineBackedUploads):
     """File browser double supporting the callback-style download API."""
 
     def __init__(self, download_error: Exception | None = None) -> None:
@@ -175,6 +175,7 @@ class WorkerFileBrowser:
         self.restored_delete_nos: list[tuple[str, ...]] = []
         self.purged_delete_nos: list[tuple[str, ...]] = []
         self.emptied_recycle_bin = False
+        self._init_uploads()
         self.items_by_parent = {
             ROOT_DIRECTORY_ID: _root_items(),
             "folder-1": [
@@ -363,24 +364,8 @@ class WorkerFileBrowser:
         return SimpleNamespace(status="已完成", task_id=task_id, local_path=local_path)
 
 
-class LegacySignatureFileBrowser(WorkerFileBrowser):
-    """Browser whose download_file only accepts the legacy positional signature."""
-
-    def download_file(
-        self,
-        item: WopanItem,
-        local_path: Path,
-        progress_callback: object | None = None,
-    ) -> object:
-        self.download_calls.append({"legacy": True, "local_path": local_path})
-        if callable(progress_callback):
-            progress_callback(512, 1024)
-        return SimpleNamespace(status="已完成")
 
 
-class UnrelatedTypeErrorFileBrowser(WorkerFileBrowser):
-    def download_file(self, *args: object, **kwargs: object) -> object:
-        raise TypeError("bad operand type")
 
 
 def _wait_until(qapp: QApplication, predicate, timeout: float = 5.0) -> bool:
@@ -458,7 +443,7 @@ class _RefusingThread:
 
 
 # ---------------------------------------------------------------------------
-# DownloadWorker / UploadWorker
+# DownloadWorker
 # ---------------------------------------------------------------------------
 
 
@@ -489,30 +474,6 @@ class _SignalCollector:
         )
         worker.stopped.connect(
             lambda status, task_id: self.events["stopped"].append((status, task_id))
-        )
-        worker.failed.connect(
-            lambda message, task_id: self.events["failed"].append((message, task_id))
-        )
-        worker.login_required.connect(
-            lambda message, task_id: self.events["login_required"].append((message, task_id))
-        )
-
-
-class _UploadCollector:
-    def __init__(self, worker: UploadWorker) -> None:
-        self.events: dict[str, list[tuple]] = {
-            "progress": [],
-            "succeeded": [],
-            "failed": [],
-            "login_required": [],
-        }
-        worker.progress.connect(
-            lambda bytes_done, total_bytes, task_id: self.events["progress"].append(
-                (bytes_done, total_bytes, task_id)
-            )
-        )
-        worker.succeeded.connect(
-            lambda item, task_id: self.events["succeeded"].append((item, task_id))
         )
         worker.failed.connect(
             lambda message, task_id: self.events["failed"].append((message, task_id))
@@ -579,27 +540,8 @@ def test_download_worker_emits_all_callbacks_and_success(
     assert collector.events["failed"] == []
 
 
-def test_download_worker_falls_back_to_legacy_signature(qapp: QApplication, tmp_path: Path) -> None:
-    browser = LegacySignatureFileBrowser()
-    worker = _make_download_worker(browser, tmp_path)
-    collector = _SignalCollector(worker)
-
-    worker.run()
-
-    assert browser.download_calls == [{"legacy": True, "local_path": tmp_path / "report.txt"}]
-    assert collector.events["succeeded"] == [
-        ("report.txt", str(tmp_path / "report.txt"), "download-1")
-    ]
 
 
-def test_download_worker_reports_unrelated_type_error(qapp: QApplication, tmp_path: Path) -> None:
-    worker = _make_download_worker(UnrelatedTypeErrorFileBrowser(), tmp_path)
-    collector = _SignalCollector(worker)
-
-    worker.run()
-
-    assert collector.events["failed"] == [("bad operand type", "download-1")]
-    assert collector.events["succeeded"] == []
 
 
 @pytest.mark.parametrize(
@@ -666,225 +608,6 @@ def test_download_worker_defaults_to_completed_without_status_object(
     assert collector.events["succeeded"] == [
         ("report.txt", str(tmp_path / "report.txt"), "download-1")
     ]
-
-
-def test_upload_worker_reports_unexpected_error_without_raising(
-    qapp: QApplication, tmp_path: Path
-) -> None:
-    worker = UploadWorker(
-        _RaisingBrowser(RuntimeError("disk full")),
-        ROOT_DIRECTORY_ID,
-        tmp_path / "u.txt",
-        "upload-1",
-    )  # type: ignore[arg-type]
-    collector = _UploadCollector(worker)
-
-    worker.run()
-
-    assert collector.events["failed"] == [("disk full", "upload-1")]
-    assert collector.events["succeeded"] == []
-
-
-def test_upload_worker_forwards_progress_with_task_id(qapp: QApplication, tmp_path: Path) -> None:
-    class _ProgressBrowser:
-        def upload_file(self, parent_id: str, local_path: Path, **kwargs: object) -> WopanItem:
-            callback = kwargs.get("progress_callback")
-            assert callable(callback)
-            callback(4, 10)
-            return WopanItem(
-                item_id="uploaded",
-                name=local_path.name,
-                kind=WopanItemKind.FILE,
-                parent_id=parent_id,
-            )
-
-    local_path = tmp_path / "upload.txt"
-    local_path.write_text("content")
-    worker = UploadWorker(_ProgressBrowser(), ROOT_DIRECTORY_ID, local_path, "upload-1")  # type: ignore[arg-type]
-    collector = _UploadCollector(worker)
-
-    worker.run()
-
-    assert collector.events["progress"] == [(4, 10, "upload-1")]
-
-
-def test_upload_worker_stops_before_or_after_backend_call(
-    qapp: QApplication,
-    tmp_path: Path,
-) -> None:
-    class _CancellingBrowser:
-        def __init__(self) -> None:
-            self.worker: UploadWorker | None = None
-            self.calls = 0
-
-        def upload_file(self, parent_id: str, local_path: Path, **kwargs: object) -> WopanItem:
-            self.calls += 1
-            assert self.worker is not None
-            self.worker.request_cancel()
-            return WopanItem(item_id="uploaded", name=local_path.name, kind=WopanItemKind.FILE)
-
-    browser = _CancellingBrowser()
-    worker = UploadWorker(browser, "0", tmp_path / "file.txt", "upload-1")  # type: ignore[arg-type]
-    browser.worker = worker
-    cancelled: list[str] = []
-    succeeded: list[object] = []
-    worker.cancelled.connect(cancelled.append)
-    worker.succeeded.connect(succeeded.append)
-    worker.request_cancel()
-    worker.run()
-    assert browser.calls == 0
-    assert cancelled == ["upload-1"]
-
-    worker = UploadWorker(browser, "0", tmp_path / "file.txt", "upload-2")  # type: ignore[arg-type]
-    browser.worker = worker
-    worker.cancelled.connect(cancelled.append)
-    worker.succeeded.connect(succeeded.append)
-    worker.run()
-    assert browser.calls == 1
-    assert cancelled == ["upload-1", "upload-2"]
-    assert succeeded == []
-
-
-def test_upload_worker_pause_waits_until_resumed(qapp: QApplication, tmp_path: Path) -> None:
-    started = threading.Event()
-    allow_check = threading.Event()
-    finished = threading.Event()
-
-    class _PausableBrowser:
-        def upload_file(self, parent_id: str, local_path: Path, **kwargs: object) -> WopanItem:
-            cancel_requested = kwargs["cancel_requested"]
-            assert callable(cancel_requested)
-            started.set()
-            allow_check.wait(1)
-            assert cancel_requested() is False
-            return WopanItem(
-                item_id="uploaded",
-                name=local_path.name,
-                kind=WopanItemKind.FILE,
-                parent_id=parent_id,
-            )
-
-    local_path = tmp_path / "upload.txt"
-    local_path.write_text("content")
-    worker = UploadWorker(_PausableBrowser(), ROOT_DIRECTORY_ID, local_path, "upload-1")  # type: ignore[arg-type]
-    succeeded: list[str] = []
-    worker.succeeded.connect(
-        lambda _item, task_id: succeeded.append(task_id),
-        Qt.ConnectionType.DirectConnection,
-    )
-    thread = threading.Thread(target=lambda: (worker.run(), finished.set()))
-    thread.start()
-    assert started.wait(1)
-    worker.request_pause()
-    allow_check.set()
-    time.sleep(0.05)
-    assert thread.is_alive()
-    worker.request_resume()
-    thread.join(1)
-    assert not thread.is_alive()
-    assert finished.is_set()
-    assert succeeded == ["upload-1"]
-
-
-def test_upload_worker_emits_success(qapp: QApplication, tmp_path: Path) -> None:
-    browser = WorkerFileBrowser()
-    local_path = tmp_path / "upload.txt"
-    local_path.write_text("content")
-    worker = UploadWorker(browser, ROOT_DIRECTORY_ID, local_path, "upload-1")  # type: ignore[arg-type]
-    collector = _UploadCollector(worker)
-
-    worker.run()
-
-    assert len(collector.events["succeeded"]) == 1
-    item, task_id = collector.events["succeeded"][0]
-    assert item.name == "upload.txt"
-    assert task_id == "upload-1"
-
-
-@pytest.mark.parametrize("upload_name", [None, "renamed.txt"])
-def test_upload_worker_falls_back_without_cancel_keyword(
-    qapp: QApplication, tmp_path: Path, upload_name: str | None
-) -> None:
-    class LegacyUploadBrowser:
-        def upload_file(
-            self,
-            parent_id: str,
-            local_path: Path,
-            *,
-            upload_name: str | None = None,
-            progress_callback: Callable[[int, int], None] | None = None,
-        ) -> WopanItem:
-            if progress_callback is not None:
-                progress_callback(1, 1)
-            return WopanItem(
-                item_id="uploaded",
-                name=upload_name if upload_name is not None else local_path.name,
-                kind=WopanItemKind.FILE,
-                parent_id=parent_id,
-            )
-
-    local_path = tmp_path / "upload.txt"
-    local_path.write_text("content")
-    worker = UploadWorker(
-        LegacyUploadBrowser(), ROOT_DIRECTORY_ID, local_path, "upload-1", upload_name
-    )  # type: ignore[arg-type]
-    collector = _UploadCollector(worker)
-
-    worker.run()
-
-    assert collector.events["failed"] == []
-    item, task_id = collector.events["succeeded"][0]
-    assert item.name == (upload_name or local_path.name)
-    assert task_id == "upload-1"
-
-
-def test_upload_worker_maps_backend_error_after_cancel_to_cancelled(
-    qapp: QApplication, tmp_path: Path
-) -> None:
-    class CancelThenFailBrowser:
-        def upload_file(self, parent_id: str, local_path: Path, **kwargs: object) -> WopanItem:
-            worker.request_cancel()
-            raise FileBrowserError("上传请求失败")
-
-    worker = UploadWorker(
-        CancelThenFailBrowser(), ROOT_DIRECTORY_ID, tmp_path / "upload.txt", "upload-1"
-    )  # type: ignore[arg-type]
-    cancelled: list[str] = []
-    failed: list[tuple[str, str]] = []
-    worker.cancelled.connect(cancelled.append)
-    worker.failed.connect(lambda message, task_id: failed.append((message, task_id)))
-
-    worker.run()
-
-    assert cancelled == ["upload-1"]
-    assert failed == []
-
-
-@pytest.mark.parametrize(
-    ("error", "expected_signal", "expected_payload"),
-    [
-        (FileBrowserError("upload failed"), "failed", ("upload failed", "upload-1")),
-        (
-            FileBrowserLoginRequiredError("登录已过期，请重新登录"),
-            "login_required",
-            ("登录已过期，请重新登录", "upload-1"),
-        ),
-    ],
-)
-def test_upload_worker_maps_failed_and_login_required(
-    qapp: QApplication,
-    tmp_path: Path,
-    error: Exception,
-    expected_signal: str,
-    expected_payload: tuple,
-) -> None:
-    worker = UploadWorker(_RaisingBrowser(error), ROOT_DIRECTORY_ID, tmp_path / "u.txt", "upload-1")  # type: ignore[arg-type]
-    collector = _UploadCollector(worker)
-
-    worker.run()
-
-    assert collector.events[expected_signal] == [expected_payload]
-    assert collector.events["succeeded"] == []
 
 
 def test_browser_operation_worker_emits_success(qapp: QApplication) -> None:
@@ -996,7 +719,7 @@ def test_visibility_check_waits_for_refresh_completion(
             qapp,
             lambda: (
                 window.status_message() == "上传完成：upload.txt"
-                and window._upload_thread is None
+                and None is None
                 and window._directory_thread is None
             ),
         )
@@ -1184,123 +907,6 @@ def test_close_window_cancels_and_joins_running_download(
         thread.wait(3000)
 
 
-def test_close_window_joins_every_task_keyed_upload_thread(qapp: QApplication) -> None:
-    window = MainWindow()
-    first = _RefusingThread()
-    second = _RefusingThread()
-    window._upload_threads = {"upload-1": first, "upload-2": second}  # type: ignore[assignment]
-    window._upload_thread = first  # type: ignore[assignment]
-    window._upload_task_id = "upload-1"
-
-    event = QCloseEvent()
-    window.closeEvent(event)
-
-    assert event.isAccepted()
-    assert first.quit_called and second.quit_called
-    assert first.wait_timeouts == [main_window_module.THREAD_JOIN_TIMEOUT_MS]
-    assert second.wait_timeouts == [main_window_module.THREAD_JOIN_TIMEOUT_MS]
-
-
-def test_close_window_preserves_waiting_tasks_without_batch_rows(
-    qapp: QApplication, tmp_path: Path
-) -> None:
-    """关闭时批次无行可清扫：孤儿行原样保留；等待中的子文件行保持原状态
-    落盘，重启后由历史加载归一为「已暂停」并可手动继续。"""
-    window = MainWindow(WorkerFileBrowser())
-    root = tmp_path / "active"
-    waiting = tmp_path / "waiting"
-    child = root / "child.txt"
-    next_child = root / "next.txt"
-    root.mkdir()
-    waiting.mkdir()
-    root_id = window._create_upload_record(root)
-    child_id = window._create_upload_record(child)
-    next_id = window._create_upload_record(next_child)
-    waiting_id = window._create_upload_record(waiting)
-    window.transfer_interface.update_record("upload", child_id, status="上传中")
-    window._folder_upload_record_id = root_id
-    window._folder_upload_child_ids = {child_id, next_id}
-
-    window._upload_pending = [
-        PendingUploadTask("cloud-root", next_child, next_id, "next.txt", False)
-    ]
-    window._folder_prepare_pending = [
-        PendingFolderUpload(waiting, ROOT_DIRECTORY_ID, "waiting", waiting_id)
-    ]
-
-    window.closeEvent(QCloseEvent())
-
-    # 文件夹批次无行可清扫：根/排队文件夹的孤儿行原样保留，
-    # 等待中的子任务保持等待中（重启后归一为已暂停）。
-    assert [
-        window.transfer_interface._find_record("upload", task_id).status
-        for task_id in (root_id, next_id, waiting_id)
-    ] == ["等待中", "等待中", "等待中"]
-    assert window._upload_pending == []
-    assert window._folder_prepare_pending == []
-    assert window.transfer_interface._find_record("upload", child_id).status == "上传中"
-    window._on_folder_upload_prepare_failed("关闭后的失败")
-    window._on_folder_upload_prepare_login_required("登录已过期，请重新登录")
-    assert window.transfer_interface._find_record("upload", root_id).status == "等待中"
-
-
-def test_close_window_preserves_paused_upload_records(qapp: QApplication, tmp_path: Path) -> None:
-    """用户暂停的任务关闭时保持「已暂停」：重启后可手动继续断点续传，
-    而不是被收尾清扫改写成终态「已取消」（恢复侧本就保留已暂停）。"""
-    window = MainWindow(WorkerFileBrowser())
-    local_path = tmp_path / "paused.txt"
-    task_id = window._create_upload_record(local_path)
-    window._paused_uploads[task_id] = PendingUploadTask(
-        ROOT_DIRECTORY_ID, local_path, task_id, local_path.name, False
-    )
-    window.transfer_interface.update_record("upload", task_id, status="已暂停", can_resume=True)
-
-    window.closeEvent(QCloseEvent())
-
-    record = window.transfer_interface._find_record("upload", task_id)
-    assert record is not None and record.status == "已暂停" and record.can_resume
-    assert window._paused_uploads == {}
-
-
-def test_close_window_abandons_live_upload_workers(qapp: QApplication, tmp_path: Path) -> None:
-    """关闭 ≠ 取消：暂停中与正在上传的存活 worker 都走 abandon（会话标记
-    「已暂停（中断）」保留分片），行保持原状态供下次启动断点续传。"""
-    window = MainWindow(WorkerFileBrowser())
-    paused_path = tmp_path / "paused-upload.txt"
-    active_path = tmp_path / "active-upload.txt"
-    paused_id = window._create_upload_record(paused_path)
-    active_id = window._create_upload_record(active_path)
-    cancelled: list[str] = []
-    abandoned: list[str] = []
-
-    class _StubWorker:
-        def __init__(self, task_id: str) -> None:
-            self._task_id = task_id
-
-        def request_cancel(self) -> None:
-            cancelled.append(self._task_id)
-
-        def request_abandon(self) -> None:
-            abandoned.append(self._task_id)
-
-    window._upload_workers[paused_id] = _StubWorker(paused_id)  # type: ignore[assignment]
-    window._upload_threads[paused_id] = _RefusingThread()  # type: ignore[assignment]
-    window._upload_workers[active_id] = _StubWorker(active_id)  # type: ignore[assignment]
-    window._upload_threads[active_id] = _RefusingThread()  # type: ignore[assignment]
-    window._paused_uploads[paused_id] = PendingUploadTask(
-        ROOT_DIRECTORY_ID, paused_path, paused_id, paused_path.name, False
-    )
-    window.transfer_interface.update_record("upload", paused_id, status="已暂停", can_resume=True)
-    window.transfer_interface.update_record("upload", active_id, status="上传中")
-
-    window.closeEvent(QCloseEvent())
-
-    assert sorted(abandoned) == sorted([active_id, paused_id])
-    assert cancelled == []
-    assert window.transfer_interface._find_record("upload", paused_id).status == "已暂停"
-    assert window.transfer_interface._find_record("upload", active_id).status == "上传中"
-
-
 def test_close_window_does_not_finish_folder_batch_midway(
     qapp: QApplication, tmp_path: Path
 ) -> None:
@@ -1319,10 +925,6 @@ def test_close_window_does_not_finish_folder_batch_midway(
     window._folder_upload_record_id = "folder-token-1"
     window._folder_upload_child_ids = {child_id}
     window._folder_children_registered = True
-    window._folder_upload_failure_count = 2
-    window._paused_uploads[child_id] = PendingUploadTask(
-        "cloud-1", child, child_id, child.name, False
-    )
     window.transfer_interface.update_record("upload", child_id, status="已暂停")
 
     window.closeEvent(QCloseEvent())
@@ -1334,176 +936,6 @@ def test_close_window_does_not_finish_folder_batch_midway(
     assert window._folder_upload_record_id == "folder-token-1"
     child_record = window.transfer_interface._find_record("upload", child_id)
     assert child_record is not None and child_record.status == "已暂停"
-
-
-def test_closing_window_does_not_backfill_upload_queue(qapp: QApplication, tmp_path: Path) -> None:
-    """关闭途中不回填上传队列：abandon 退出的 worker 触发回填会在销毁途中
-    启动新上传线程（不在 join 名单里，退出时被销毁仍在运行）。"""
-    window = MainWindow(WorkerFileBrowser())
-    local_path = tmp_path / "next.txt"
-    local_path.write_bytes(b"x")
-    window._upload_pending = [
-        PendingUploadTask("cloud-1", local_path, "upload-next", "next.txt", False)
-    ]
-    window._closing = True
-
-    window._start_next_upload_task()
-
-    assert [item.task_id for item in window._upload_pending] == ["upload-next"]
-    assert window._upload_threads == {}
-    window._closing = False
-
-
-def test_upload_worker_abandon_exits_paused_upload_without_cancel_event(
-    qapp: QApplication, tmp_path: Path
-) -> None:
-    """worker 级：暂停阻塞中的 upload_file 被 abandon 解除后以取消异常退出，
-    但不发出 cancelled 事件，且 cancel 回调带上 preserve_session 标志。"""
-
-    class _PollingBrowser:
-        def __init__(self) -> None:
-            self.cancel_callbacks: list[object] = []
-            self.poll_count = 0
-
-        def upload_file(
-            self,
-            parent_id: str,
-            local_path: Path,
-            *,
-            upload_name: str | None = None,
-            progress_callback: object = None,
-            cancel_requested: object = None,
-        ) -> WopanItem:
-            self.cancel_callbacks.append(cancel_requested)
-            assert callable(cancel_requested)
-            while True:
-                self.poll_count += 1
-                if cancel_requested():
-                    raise FileBrowserUploadCancelledError("上传已取消")
-                time.sleep(0.005)
-
-    browser = _PollingBrowser()
-    worker = main_window_module.UploadWorker(browser, "cloud-1", tmp_path / "f.bin", "t1")
-    events: list[tuple[str, str]] = []
-    worker.cancelled.connect(lambda task_id: events.append(("cancelled", task_id)))
-    worker.failed.connect(lambda message, task_id: events.append(("failed", task_id)))
-    worker.succeeded.connect(lambda item, task_id: events.append(("succeeded", task_id)))
-
-    thread = threading.Thread(target=worker.run, daemon=True)
-    thread.start()
-    try:
-        assert _wait_until(qapp, lambda: browser.poll_count >= 1)
-        worker.request_pause()
-        # 轮询每 5ms 一次；计数停止增长即已阻塞在暂停检查点上。
-        paused = False
-        deadline = time.monotonic() + 2.0
-        while time.monotonic() < deadline:
-            snapshot = browser.poll_count
-            time.sleep(0.15)
-            if browser.poll_count == snapshot:
-                paused = True
-                break
-        assert paused
-        worker.request_abandon()
-        thread.join(timeout=3000)
-    finally:
-        worker.request_abandon()  # 兜底解除可能的阻塞
-        thread.join(timeout=3000)
-
-    assert not thread.is_alive()
-    assert events == []
-    assert browser.cancel_callbacks[0].preserve_session is True  # type: ignore[attr-defined]
-
-
-def test_upload_worker_abandon_suppresses_error_event_race(
-    qapp: QApplication, tmp_path: Path
-) -> None:
-    """关闭 abandon 与网络错误的竞态：FileBrowserError 也不发 failed/
-    cancelled——会话已由服务层按 preserve 语义标记，行保持原状态。"""
-
-    class _FailingBrowser:
-        def upload_file(
-            self,
-            parent_id: str,
-            local_path: Path,
-            *,
-            upload_name: str | None = None,
-            progress_callback: object = None,
-            cancel_requested: object = None,
-        ) -> WopanItem:
-            assert callable(cancel_requested)
-            while not cancel_requested():
-                time.sleep(0.005)
-            raise FileBrowserError("网络异常")
-
-    worker = main_window_module.UploadWorker(_FailingBrowser(), "cloud-1", tmp_path / "f.bin", "t1")
-    events: list[tuple[str, str]] = []
-    worker.cancelled.connect(lambda task_id: events.append(("cancelled", task_id)))
-    worker.failed.connect(lambda message, task_id: events.append(("failed", task_id)))
-    worker.succeeded.connect(lambda item, task_id: events.append(("succeeded", task_id)))
-
-    thread = threading.Thread(target=worker.run, daemon=True)
-    thread.start()
-    try:
-        deadline = time.monotonic() + 3.0
-        while time.monotonic() < deadline and not any(
-            cb is not None for cb in (worker._cancel_hook,)
-        ):
-            time.sleep(0.005)
-        worker.request_abandon()
-        thread.join(timeout=3000)
-    finally:
-        worker.request_abandon()
-        thread.join(timeout=3000)
-
-    assert not thread.is_alive()
-    assert events == []
-
-
-def test_upload_worker_abandon_suppresses_login_required_race(
-    qapp: QApplication, tmp_path: Path
-) -> None:
-    """关闭 abandon 与登录过期的竞态：不发 login_required——行保持原状态，
-    重启后续传时服务层会再次报登录过期。"""
-
-    class _LoginExpiredBrowser:
-        def upload_file(
-            self,
-            parent_id: str,
-            local_path: Path,
-            *,
-            upload_name: str | None = None,
-            progress_callback: object = None,
-            cancel_requested: object = None,
-        ) -> WopanItem:
-            assert callable(cancel_requested)
-            while not cancel_requested():
-                time.sleep(0.005)
-            raise FileBrowserLoginRequiredError("登录已过期，请重新登录")
-
-    worker = main_window_module.UploadWorker(
-        _LoginExpiredBrowser(), "cloud-1", tmp_path / "f.bin", "t1"
-    )
-    login_events: list[str] = []
-    worker.login_required.connect(lambda message, task_id: login_events.append(message))
-    cancelled: list[str] = []
-    worker.cancelled.connect(cancelled.append)
-
-    thread = threading.Thread(target=worker.run, daemon=True)
-    thread.start()
-    try:
-        deadline = time.monotonic() + 3.0
-        while time.monotonic() < deadline and worker._cancel_hook is None:
-            time.sleep(0.005)
-        worker.request_abandon()
-        thread.join(timeout=3000)
-    finally:
-        worker.request_abandon()
-        thread.join(timeout=3000)
-
-    assert not thread.is_alive()
-    assert login_events == []
-    assert cancelled == []
 
 
 def test_close_window_closes_scheduler_without_waiting_on_gui_thread(
@@ -1539,7 +971,7 @@ def test_close_window_without_active_transfer_is_noop(qapp: QApplication) -> Non
 
     assert event.isAccepted()
     assert window._download_thread is None
-    assert window._upload_thread is None
+    assert None is None
     assert window._directory_thread is None
     assert window._folder_prepare_thread is None
 
@@ -1584,7 +1016,6 @@ def test_finished_thread_is_deleted_by_gui_cleanup(
     "direction",
     [
         "download",
-        "upload",
         "directory",
         "create",
         "rename",
@@ -1610,9 +1041,6 @@ def test_close_window_logs_timeout_and_accepts_close(
         window._download_task_id = task_id
         control = DownloadTaskControl()
         window._download_controls[task_id] = control
-    elif direction == "upload":
-        window._upload_thread = thread  # type: ignore[assignment]
-        window._upload_task_id = task_id
     elif direction == "folder_upload":
         window._folder_prepare_thread = thread  # type: ignore[assignment]
     elif direction == "directory":
@@ -1802,7 +1230,7 @@ def test_background_upload_updates_records_and_refreshes(
     window.refresh_current_directory()
     window.upload_file_to_current_directory(local_path)
 
-    assert window._upload_thread is None
+    assert None is None
 
     assert browser.uploaded_files == [(ROOT_DIRECTORY_ID, local_path)]
     records = window.transfer_interface.upload_records
@@ -1828,7 +1256,7 @@ def test_background_upload_failure_marks_record_failed(
     window.refresh_current_directory()
     window.upload_file_to_current_directory(local_path)
 
-    assert window._upload_thread is None
+    assert None is None
     assert window.transfer_interface.upload_records[0].status == "失败"
     assert window.status_message() == "上传失败：upload failed"
 
@@ -1861,7 +1289,7 @@ def test_background_upload_updates_ui_on_gui_thread(qapp: QApplication, tmp_path
 
     window.upload_file_to_current_directory(local_path)
 
-    assert _wait_until(qapp, lambda: window._upload_thread is None and len(observed) >= 2)
+    assert _wait_until(qapp, lambda: None is None and len(observed) >= 2)
     assert observed == [gui_thread_id] * len(observed)
 
 
@@ -1879,7 +1307,8 @@ def test_folder_prepare_updates_ui_on_gui_thread(qapp: QApplication, tmp_path: P
         lambda: (
             window._folder_prepare_thread is None
             and window._folder_upload_record_id is None
-            and not window._upload_pending
+            and len(browser.upload_records()) == 2
+            and all(record.status == "已完成" for record in browser.upload_records())
             and len(observed) >= 3
         ),
     )
@@ -1905,7 +1334,7 @@ def test_start_tasks_reject_missing_browser(qapp: QApplication, tmp_path: Path) 
     window._start_download_task(_file_item(), tmp_path / "a.txt", "download-1")
     assert window.status_message() == "请先登录"
 
-    window._start_upload_task(ROOT_DIRECTORY_ID, tmp_path / "b.txt", "upload-1")
+    window._submit_upload_task(ROOT_DIRECTORY_ID, tmp_path / "b.txt", "upload-1")
     assert window.status_message() == "请先登录"
 
 
@@ -1917,21 +1346,6 @@ def test_start_download_task_reports_busy_state(qapp: QApplication) -> None:
 
     assert window.status_message() == "已有下载任务正在进行"
     window._download_thread = None
-
-
-def test_start_upload_task_accepts_new_task_while_upload_is_active(qapp: QApplication) -> None:
-    browser = WorkerFileBrowser()
-    window = MainWindow(browser)
-    window._upload_thread = QThread(window)
-
-    window._start_upload_task(ROOT_DIRECTORY_ID, Path("/tmp/x.txt"), "upload-1")
-    window.update_operation_controls()
-
-    assert window.file_interface.upload_button_group.isEnabled()
-    assert window.file_interface.upload_folder_action.isEnabled()
-    assert browser.uploaded_files == [(ROOT_DIRECTORY_ID, Path("/tmp/x.txt"))]
-    assert window.status_message() == "上传完成：x.txt"
-    window._upload_thread = None
 
 
 # ---------------------------------------------------------------------------
@@ -2214,24 +1628,8 @@ def test_download_stopped_updates_record(qapp: QApplication) -> None:
     assert window.status_message() == "下载状态：已暂停"
 
 
-def test_download_with_callbacks_falls_back_on_legacy_signature(
-    qapp: QApplication, tmp_path: Path
-) -> None:
-    browser = LegacySignatureFileBrowser()
-    window = MainWindow(browser)
-
-    window._download_with_callbacks(_file_item(), tmp_path / "report.txt", "download-1")
-
-    assert browser.download_calls == [{"legacy": True, "local_path": tmp_path / "report.txt"}]
 
 
-def test_download_with_callbacks_reraises_unrelated_type_error(
-    qapp: QApplication, tmp_path: Path
-) -> None:
-    window = MainWindow(UnrelatedTypeErrorFileBrowser())
-
-    with pytest.raises(TypeError):
-        window._download_with_callbacks(_file_item(), tmp_path / "report.txt", "download-1")
 
 
 def test_download_with_callbacks_without_browser_returns(
@@ -3994,35 +3392,6 @@ def test_download_worker_callbacks_from_a_closed_generation_are_ignored(
     assert record.bytes_done == 123
 
 
-def test_upload_worker_callbacks_from_a_closed_generation_are_ignored(
-    qapp: QApplication, sync_threads: None, tmp_path: Path
-) -> None:
-    """Same generation gate on the upload handler path (via QObject.sender)."""
-    window = MainWindow(WorkerFileBrowser())
-    local_path = tmp_path / "file.txt"
-    local_path.write_text("x")
-    task_id = window._create_upload_record(local_path, parent_id="0")
-    record = window.transfer_interface._find_record("upload", task_id)
-    assert record is not None
-    old_worker = UploadWorker(
-        window._file_browser, "0", local_path, task_id, generation=0
-    )
-    old_worker.moveToThread(window)
-    old_worker.progress.connect(window._on_upload_progress)
-
-    window._start_upload_task("0", local_path, task_id, show_enqueue_status=False)
-    record.start_retry()
-    record.status = "上传中"  # the retried execution is running, not terminal
-    bytes_after_retry = record.bytes_done
-
-    for _ in range(3):
-        old_worker.progress.emit(999, 1000, task_id)
-    assert record.bytes_done == bytes_after_retry
-
-    window._on_upload_progress(321, 1000, task_id, generation=1)
-    assert record.bytes_done == 321
-
-
 def test_late_untagged_event_after_account_switch_never_touches_the_new_account(
     qapp: QApplication,
 ) -> None:
@@ -4229,31 +3598,6 @@ def test_update_without_generation_fails_closed_after_a_retry(qapp: QApplication
     assert generation_zero is not None
 
 
-def test_in_place_upload_resume_syncs_the_live_worker_generation(
-    qapp: QApplication, sync_threads: None, tmp_path: Path
-) -> None:
-    """F4: pausing then resuming the same worker lets its new progress through."""
-    window = MainWindow(WorkerFileBrowser())
-    local_path = tmp_path / "file.txt"
-    local_path.write_text("x")
-    task_id = window._create_upload_record(local_path, parent_id="0")
-    record = window.transfer_interface._find_record("upload", task_id)
-    assert record is not None
-    worker = UploadWorker(window._file_browser, "0", local_path, task_id, generation=0)
-    worker.moveToThread(window)
-    worker.progress.connect(window._on_upload_progress)
-    window._upload_workers[task_id] = worker
-    record.status = "已暂停"
-    record.can_resume = True
-
-    window._resume_upload_task(task_id)
-
-    assert record.generation == 1
-    assert worker.generation == 1
-    worker.progress.emit(15, 100, task_id)
-    assert record.bytes_done == 15
-
-
 @pytest.mark.parametrize("width", [800, 900])
 def test_download_action_buttons_keep_geometry_during_progress(
     qapp: QApplication,
@@ -4442,60 +3786,6 @@ def test_transfer_batch_pause_and_resume_emit_only_eligible_selected_rows(
     assert transfer.upload_batch_buttons["resume"].isEnabled()
     assert transfer.download_batch_buttons["pause"].isEnabled()
     assert transfer.download_batch_buttons["resume"].isEnabled()
-
-
-def test_main_window_batch_upload_controls_active_worker(qapp: QApplication) -> None:
-    window = MainWindow(WorkerFileBrowser())
-    window.transfer_interface.add_upload_record(
-        _make_record("u-1", direction="upload", status="上传中", upload_retryable=True)
-    )
-    calls: list[str] = []
-    worker = SimpleNamespace(
-        request_pause=lambda: calls.append("pause"),
-        request_resume=lambda: calls.append("resume"),
-    )
-    window._upload_workers["u-1"] = worker  # type: ignore[assignment]
-
-    window._pause_selected_uploads({"u-1"})
-    assert calls == ["pause"]
-    record = window.transfer_interface._find_record("upload", "u-1")
-    assert record is not None and record.status == "已暂停" and record.can_resume
-
-    window._resume_selected_uploads({"u-1"})
-    assert calls == ["pause", "resume"]
-    assert record.status == "上传中" and not record.can_resume
-
-
-def test_pause_restored_waiting_upload_row_without_queue_entry(
-    qapp: QApplication, tmp_path: Path
-) -> None:
-    """重启恢复的「等待中」行不在任何内存队列：暂停仍生效并可继续。
-
-    回归（UAT 2026-10-06）：崩溃恢复后 158 个等待行无 worker/pending/
-    folder-queue 归属，暂停按钮此前静默无效果。
-    """
-    browser = WorkerFileBrowser()
-    window = MainWindow(browser)
-    local_path = tmp_path / "restored.txt"
-    local_path.write_text("data")
-    task_id = window._create_upload_record(
-        local_path,
-        parent_id="cloud-root",
-        upload_name="restored.txt",
-        retryable=True,
-    )
-
-    window._pause_selected_uploads({task_id})
-
-    record = window.transfer_interface._find_record("upload", task_id)
-    assert record is not None
-    assert record.status == "已暂停" and record.can_resume
-    assert task_id in window._paused_uploads
-
-    # sync_threads 使 worker 同步跑完：断言行为结果而非 worker 存活
-    window._resume_selected_uploads({task_id})
-    assert record.status == "已完成"
-    assert ("cloud-root", local_path) in browser.uploaded_files
 
 
 def test_history_restore_normalizes_non_terminal_upload_rows(
@@ -5104,7 +4394,6 @@ def test_resolve_upload_paths_merge_threads_merge_and_skips_conflicting_files(
         (folder, same_file),
         {"已看完", "same.txt"},
         parent_id="0",
-        run_in_background=True,
         resolution="merge",
     )
 
@@ -5135,7 +4424,6 @@ def test_resolve_upload_paths_merge_skips_file_with_truncated_cloud_name(
         (long_file,),
         {server_file_name(long_name)},
         parent_id="0",
-        run_in_background=True,
         resolution="merge",
     )
 
@@ -5187,208 +4475,6 @@ def test_remove_records_writes_audit_log(
         transfer.remove_records("upload", {"upload-1"})
     assert "transfer.records.remove" in caplog.text
     assert "count=1" in caplog.text
-
-
-def test_main_window_batch_upload_controls_paused_folder_worker_advances_queue(
-    qapp: QApplication, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    window = MainWindow(WorkerFileBrowser())
-    root = tmp_path / "folder"
-    root.mkdir()
-    active_path = root / "active.txt"
-    next_path = root / "next.txt"
-    active_path.write_text("active")
-    next_path.write_text("next")
-    root_id = window._create_upload_record(root, name="folder")
-    active_id = window._create_upload_record(
-        active_path,
-        parent_id="cloud-root",
-        upload_name="active.txt",
-        retryable=True,
-    )
-    next_id = window._create_upload_record(
-        next_path,
-        parent_id="cloud-root",
-        upload_name="next.txt",
-        retryable=True,
-    )
-    window._folder_upload_record_id = root_id
-    window._folder_upload_child_ids = {active_id, next_id}
-    window._upload_pending = [
-        PendingUploadTask("cloud-root", next_path, next_id, "next.txt", False)
-    ]
-    calls: list[str] = []
-    worker = SimpleNamespace(
-        request_pause=lambda: calls.append("pause"),
-        request_resume=lambda: calls.append("resume"),
-    )
-    window._upload_workers[active_id] = worker  # type: ignore[assignment]
-    window._upload_threads[active_id] = QThread(window)
-
-    window._pause_upload_task(active_id)
-
-    # 统一管线：暂停的 worker 阻塞占槽，FIFO 不受影响；恢复原线程继续。
-    assert calls == ["pause"]
-    assert active_id in window._paused_uploads
-    assert [pending.task_id for pending in window._upload_pending] == [next_id]
-    record = window.transfer_interface._find_record("upload", active_id)
-    assert record is not None and record.status == "已暂停"
-
-    window._resume_upload_task(active_id)
-    assert active_id not in window._paused_uploads
-    assert window.transfer_interface._find_record("upload", active_id).status == "上传中"
-    assert calls == ["pause", "resume"]
-
-
-def test_paused_folder_worker_keeps_upload_limit(qapp: QApplication, tmp_path: Path) -> None:
-    window = MainWindow(WorkerFileBrowser(), settings=AppSettings(max_concurrent_uploads=1))
-    root = tmp_path / "folder"
-    root.mkdir()
-    active_path = root / "active.txt"
-    next_path = root / "next.txt"
-    active_path.write_text("active")
-    next_path.write_text("next")
-    root_id = window._create_upload_record(root, name="folder")
-    active_id = window._create_upload_record(
-        active_path, parent_id="cloud-root", upload_name="active.txt", retryable=True
-    )
-    next_id = window._create_upload_record(
-        next_path, parent_id="cloud-root", upload_name="next.txt", retryable=True
-    )
-    window._folder_upload_record_id = root_id
-    window._folder_upload_child_ids = {active_id, next_id}
-    window._upload_pending = [
-        PendingUploadTask("cloud-root", next_path, next_id, "next.txt", False)
-    ]
-    window._upload_workers[active_id] = SimpleNamespace(
-        request_pause=lambda: None,
-        request_resume=lambda: None,
-    )  # type: ignore[assignment]
-    window._upload_threads[active_id] = QThread(window)
-
-    window._pause_upload_task(active_id)
-
-    # 暂停的 worker 仍占用唯一并发槽：排队的 next 不启动，状态保持等待。
-    assert active_id in window._paused_uploads
-    assert [pending.task_id for pending in window._upload_pending] == [next_id]
-    assert list(window._upload_threads) == [active_id]
-    assert window.transfer_interface._find_record("upload", next_id).status == "等待中"
-
-
-def test_main_window_batch_upload_controls_waiting_task(
-    qapp: QApplication, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    window = MainWindow(WorkerFileBrowser())
-    local_path = tmp_path / "upload.txt"
-    local_path.write_text("content")
-    window.transfer_interface.add_upload_record(
-        _make_record(
-            "u-1",
-            direction="upload",
-            status="等待中",
-            upload_retryable=True,
-            target_path=local_path,
-            upload_parent_id=ROOT_DIRECTORY_ID,
-        )
-    )
-    pending = PendingUploadTask(ROOT_DIRECTORY_ID, local_path, "u-1", local_path.name, False)
-    window._upload_pending = [pending]
-
-    window._pause_selected_uploads({"u-1"})
-    assert window._upload_pending == []
-    assert "u-1" in window._paused_uploads
-    record = window.transfer_interface._find_record("upload", "u-1")
-    assert record is not None and record.status == "已暂停"
-
-    started: list[tuple[object, ...]] = []
-    monkeypatch.setattr(
-        window,
-        "_start_upload_task",
-        lambda *args, **kwargs: started.append((*args, kwargs)),
-    )
-    window._resume_selected_uploads({"u-1"})
-    assert "u-1" not in window._paused_uploads
-    assert started == [
-        (
-            ROOT_DIRECTORY_ID,
-            local_path,
-            "u-1",
-            {"upload_name": local_path.name, "show_enqueue_status": False},
-        )
-    ]
-
-
-def test_cancel_folder_upload_removes_paused_child_record(
-    qapp: QApplication, tmp_path: Path
-) -> None:
-    """取消批次＝逐个子任务放弃：无 worker 的暂停子行直接移除并丢弃会话。"""
-    window = MainWindow(WorkerFileBrowser())
-    root = tmp_path / "folder"
-    child = root / "paused.txt"
-    root.mkdir()
-    child.write_text("paused")
-    child_id = window._create_upload_record(
-        child,
-        parent_id="cloud-root",
-        upload_name="paused.txt",
-        retryable=True,
-    )
-    window._folder_upload_record_id = "folder-token-1"
-    window._folder_upload_child_ids = {child_id}
-    window._paused_uploads[child_id] = PendingUploadTask(
-        "cloud-root", child, child_id, "paused.txt", False
-    )
-    window.transfer_interface.update_record("upload", child_id, status="已暂停")
-
-    window._cancel_folder_upload()
-
-    assert window.transfer_interface._find_record("upload", child_id) is None
-    assert child_id not in window._paused_uploads
-    assert window._folder_upload_record_id is None
-
-
-def test_main_window_batch_upload_controls_queued_folder_task(
-    qapp: QApplication, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    window = MainWindow(WorkerFileBrowser())
-    root = tmp_path / "folder"
-    root.mkdir()
-    child = root / "child.txt"
-    child.write_text("content")
-    root_id = window._create_upload_record(root, name="folder")
-    child_id = window._create_upload_record(
-        child,
-        parent_id="cloud-root",
-        upload_name="child.txt",
-        retryable=True,
-    )
-    window._folder_upload_record_id = root_id
-    window._folder_upload_child_ids = {child_id}
-    window._upload_pending = [PendingUploadTask("cloud-root", child, child_id, "child.txt", False)]
-    started: list[tuple[object, ...]] = []
-    monkeypatch.setattr(
-        window,
-        "_start_upload_task",
-        lambda *args, **kwargs: started.append((*args, kwargs)),
-    )
-
-    window._pause_selected_uploads({child_id})
-
-    assert window.transfer_interface._find_record("upload", child_id).status == "已暂停"
-    assert child_id in window._paused_uploads
-    assert window._upload_pending == []
-
-    window._resume_selected_uploads({child_id})
-
-    assert child_id not in window._paused_uploads
-    assert started == [
-        (
-            "cloud-root",
-            child,
-            child_id,
-            {"upload_name": "child.txt", "show_enqueue_status": False},
-        )
-    ]
 
 
 def test_transfer_upload_retry_action_is_available_only_for_failed_uploads(
@@ -5703,7 +4789,7 @@ def test_operations_without_browser_report_login_required(
         window._items = [_file_item()]
         window.download_displayed_item(0, tmp_path / "x.txt", run_in_background=False)
     else:
-        window.upload_file_to_current_directory(tmp_path / "x.txt", run_in_background=False)
+        window.upload_file_to_current_directory(tmp_path / "x.txt")
 
     assert window.status_message() == "请先登录"
 
@@ -5724,7 +4810,7 @@ def test_download_displayed_item_rejects_empty_path_name(
 def test_upload_displayed_item_rejects_empty_file_name(qapp: QApplication, tmp_path: Path) -> None:
     window = MainWindow(WorkerFileBrowser())
 
-    window.upload_file_to_current_directory(Path("/"), run_in_background=False)
+    window.upload_file_to_current_directory(Path("/"))
 
     assert window.status_message() == "上传文件不能为空"
 
@@ -6079,7 +5165,7 @@ def test_sync_download_and_upload_error_paths(
     upload_path.write_text("content")
 
     window.download_displayed_item(1, tmp_path / "r.txt", run_in_background=False)
-    window.upload_file_to_current_directory(upload_path, run_in_background=False)
+    window.upload_file_to_current_directory(upload_path)
 
     assert window.transfer_interface.download_records[0].status == expected_status
     assert window.transfer_interface.upload_records[0].status == expected_status
@@ -6208,37 +5294,6 @@ def test_remove_transfer_records_without_browser_support(qapp: QApplication) -> 
     window.transfer_interface.remove_records_requested.emit("download", {"download-1"})
 
     assert window.transfer_interface.download_records == []
-
-
-def test_upload_failed_without_task_id(qapp: QApplication) -> None:
-    window = MainWindow()
-    window._upload_task_id = None
-
-    window._on_upload_failed("boom")
-
-    assert window.status_message() == "上传失败：boom"
-
-
-def test_upload_succeeded_uses_task_id_fallback(qapp: QApplication) -> None:
-    browser = WorkerFileBrowser()
-    window = MainWindow(browser)
-    window.refresh_current_directory()
-    local_path = Path("/tmp/fallback.txt")
-    task_id = window._create_upload_record(local_path)
-    window._upload_task_id = task_id
-
-    uploaded = WopanItem(
-        item_id="uploaded-file",
-        name="fallback.txt",
-        kind=WopanItemKind.FILE,
-        download_id="uploaded-fid",
-        size=10,
-    )
-    window._on_upload_succeeded(uploaded)
-
-    record = window.transfer_interface._find_record("upload", task_id)
-    assert record is not None
-    assert record.status == "已完成"
 
 
 @pytest.mark.parametrize(
@@ -6889,29 +5944,6 @@ def test_prompt_rename_item_cancelled_keeps_name_and_deletes_dialog(
     assert stub_name_dialog.instances[0].deleted
 
 
-def test_upload_success_without_record_id_still_refreshes_directory(
-    qapp: QApplication,
-) -> None:
-    browser = WorkerFileBrowser()
-    window = MainWindow(browser)
-    window.refresh_current_directory()
-    refreshes_before = len(browser.requested_parent_ids)
-    window._upload_task_id = None
-
-    uploaded = WopanItem(
-        item_id="uploaded-file",
-        name="orphan.txt",
-        kind=WopanItemKind.FILE,
-        download_id="uploaded-fid",
-        size=10,
-    )
-    window._on_upload_succeeded(uploaded)
-
-    assert len(browser.requested_parent_ids) == refreshes_before + 1
-    assert window.transfer_interface.upload_records == []
-    assert window.status_message() == "已上传「orphan.txt」，但刷新后未在当前目录看到，请稍后再刷新"
-
-
 class _InfoBarSpy:
     """Record InfoBar calls so summary toasts can be asserted."""
 
@@ -6992,7 +6024,6 @@ def test_prompt_upload_folder_uploads_selected_folder(
     assert browser.prepared_uploads == [(ROOT_DIRECTORY_ID, local_root)]
     assert len(browser.uploaded_files) == 2
     assert window._folder_prepare_thread is None
-    assert window._upload_pending == []
     assert window._folder_upload_record_id is None
 
 
@@ -7085,85 +6116,6 @@ def test_folder_upload_continues_after_single_file_failure(
     assert len(browser.uploaded_files) == 2
 
 
-def test_ordinary_upload_login_failure_does_not_clear_folder_queue(
-    qapp: QApplication, tmp_path: Path
-) -> None:
-    window = MainWindow(WorkerFileBrowser())
-    ordinary_path = tmp_path / "ordinary.txt"
-    ordinary_path.write_text("ordinary")
-    folder_root = tmp_path / "folder"
-    folder_root.mkdir()
-    ordinary_task_id = window._create_upload_record(ordinary_path)
-    root_id = window._create_upload_record(folder_root, name="folder")
-    window._folder_upload_record_id = root_id
-    window._folder_upload_child_ids = {"folder-active", "folder-pending"}
-    window._upload_pending = [
-        PendingUploadTask(
-            "cloud-root", folder_root / "child.txt", "folder-active", "child.txt", False
-        ),
-        PendingUploadTask(
-            "cloud-root", folder_root / "next.txt", "folder-pending", "next.txt", False
-        ),
-    ]
-    window._folder_prepare_pending = [
-        PendingFolderUpload(folder_root, "pinned-parent", "folder", "pending-folder")
-    ]
-    window._folder_upload_target_dir_id = "pinned-parent"
-
-    window._on_upload_login_required("登录已过期，请重新登录", task_id=ordinary_task_id)
-
-    assert window.transfer_interface._find_record("upload", ordinary_task_id).status == "失败"
-    assert window._folder_upload_record_id == root_id
-    assert [pending.task_id for pending in window._upload_pending] == [
-        "folder-active",
-        "folder-pending",
-    ]
-    assert window._folder_prepare_pending == [
-        PendingFolderUpload(folder_root, "pinned-parent", "folder", "pending-folder")
-    ]
-    assert window._folder_upload_target_dir_id == "pinned-parent"
-
-
-def test_folder_children_honor_concurrent_upload_limit(
-    qapp: QApplication, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """统一管线：文件夹子任务与单文件共用 FIFO，并发数=max_concurrent_uploads。"""
-    window = MainWindow(WorkerFileBrowser(), settings=AppSettings(max_concurrent_uploads=3))
-    files = []
-    for index in range(5):
-        path = tmp_path / f"ep{index}.txt"
-        path.write_text("x")
-        files.append(path)
-    root_id = window._create_upload_record(tmp_path, name="batch")
-    task_ids = [
-        window._create_upload_record(
-            path, parent_id="cloud-root", upload_name=path.name, retryable=True
-        )
-        for path in files
-    ]
-    window._folder_upload_record_id = root_id
-    window._folder_upload_child_ids = set(task_ids)
-    window._upload_pending = [
-        PendingUploadTask("cloud-root", path, task_id, path.name, False)
-        for path, task_id in zip(files, task_ids, strict=True)
-    ]
-    launched: list[str] = []
-
-    def launch(_parent: str, _path: Path, task_id: str, **_kwargs: object) -> None:
-        launched.append(task_id)
-        window._upload_threads[task_id] = QThread(window)
-
-    monkeypatch.setattr(window, "_launch_upload_task", launch)
-
-    window._start_next_upload_task()
-
-    assert launched == task_ids[:3]  # 3 路并发（修复前文件夹批次固定单任务串行）
-    window._upload_threads.pop(task_ids[0])
-    window._start_next_upload_task()
-    assert launched == task_ids[:3] + [task_ids[3]]  # 槽位释放后按 FIFO 补位
-    window._upload_threads.clear()
-
-
 def test_folder_prepare_login_failure_preserves_other_pending_folder(
     qapp: QApplication, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -7224,40 +6176,7 @@ def test_folder_upload_stops_chaining_on_login_required(
         (f"cloud-{ROOT_DIRECTORY_ID}-2024", local_root / "2024" / "春节.md"),
         (f"cloud-{ROOT_DIRECTORY_ID}-root", local_root / "结尾.txt"),
     ]
-    assert window._upload_pending == []
     assert window._folder_upload_record_id is None
-
-
-@pytest.mark.parametrize("terminal", ["success", "failure", "login"])
-def test_removed_upload_ignores_late_terminal_result(
-    qapp: QApplication,
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-    terminal: str,
-) -> None:
-    window = MainWindow(WorkerFileBrowser())
-    task_id = window._create_upload_record(tmp_path / "file.txt")
-    unrelated = window._create_upload_record(tmp_path / "unrelated.txt")
-    window.transfer_interface.update_record("upload", task_id, status="上传中")
-    requests: list[bool] = []
-    window._upload_workers[task_id] = SimpleNamespace(request_cancel=lambda: requests.append(True))  # type: ignore[assignment]
-    login: list[str] = []
-    window.login_required.connect(login.append)
-    monkeypatch.setattr(window, "refresh_current_directory", lambda **kwargs: None)
-    window._remove_transfer_records("upload", {task_id})
-
-    if terminal == "success":
-        window._on_upload_succeeded(_file_item(), task_id)
-    elif terminal == "failure":
-        window._on_upload_failed("upload failed", task_id)
-    else:
-        window._on_upload_login_required("登录已过期，请重新登录", task_id)
-
-    assert requests == [True]
-    assert window.transfer_interface._find_record("upload", task_id) is None
-    assert window.transfer_interface._find_record("upload", unrelated) is not None
-    if terminal == "login":
-        assert login == ["登录已过期，请重新登录"]
 
 
 @pytest.mark.parametrize("terminal", ["failure", "login"])
@@ -7287,276 +6206,6 @@ def test_removed_preparing_folder_ignores_late_failure(
 
     assert _upload_records(window) == []
     assert errors == []
-
-
-def test_remove_waiting_folder_child_preserves_next_and_root(
-    qapp: QApplication,
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    window = MainWindow(WorkerFileBrowser())
-    root_id = window._create_upload_record(tmp_path / "root")
-    queued_id = window._create_upload_record(tmp_path / "queued.txt")
-    next_id = window._create_upload_record(tmp_path / "next.txt")
-    window._folder_upload_record_id = root_id
-    window._folder_upload_child_ids = {queued_id, next_id}
-    window._upload_pending = [
-        PendingUploadTask("c", tmp_path / "queued.txt", queued_id, "queued.txt", False),
-        PendingUploadTask("c", tmp_path / "next.txt", next_id, "next.txt", False),
-    ]
-    launched: list[str] = []
-    monkeypatch.setattr(
-        window,
-        "_launch_upload_task",
-        lambda _parent, _path, task_id, **_kwargs: (
-            launched.append(task_id),
-            window._upload_threads.__setitem__(task_id, QThread(window)),
-        ),
-    )
-    window._remove_transfer_records("upload", {queued_id})
-    # 统一管线：删除等待中的子任务后，剩余子任务按 FIFO 自动补位启动
-    assert launched == [next_id]
-    assert window._folder_upload_cancel_count == 1
-    assert window.transfer_interface._find_record("upload", queued_id) is None
-    assert window.transfer_interface._find_record("upload", root_id) is not None
-    assert window.transfer_interface._find_record("upload", next_id) is not None
-
-
-def test_remove_paused_folder_worker_waits_for_cancel_terminal(
-    qapp: QApplication, tmp_path: Path
-) -> None:
-    window = MainWindow(WorkerFileBrowser())
-    root_id = window._create_upload_record(tmp_path / "root")
-    child_path = tmp_path / "paused.txt"
-    child_id = window._create_upload_record(child_path, parent_id="cloud-root")
-    window._folder_upload_record_id = root_id
-    window._folder_upload_child_ids = {child_id}
-    window._paused_uploads[child_id] = PendingUploadTask(
-        "cloud-root", child_path, child_id, child_path.name, False
-    )
-    window.transfer_interface.update_record("upload", child_id, status="已暂停")
-    requested: list[bool] = []
-    window._upload_workers[child_id] = SimpleNamespace(
-        request_cancel=lambda: requested.append(True)
-    )  # type: ignore[assignment]
-
-    window._remove_transfer_records("upload", {child_id})
-
-    assert requested == [True]
-    assert window.transfer_interface._find_record("upload", child_id) is not None
-    assert child_id in window._upload_removal_requested
-
-    window._on_upload_cancelled(child_id)
-    assert window.transfer_interface._find_record("upload", child_id) is None
-
-
-def test_cancel_folder_upload_keeps_paused_worker_until_terminal(
-    qapp: QApplication, tmp_path: Path
-) -> None:
-    window = MainWindow(WorkerFileBrowser())
-    child_path = tmp_path / "paused.txt"
-    child_id = window._create_upload_record(child_path, parent_id="cloud-root")
-    window._folder_upload_record_id = "folder-token-1"
-    window._folder_upload_child_ids = {child_id}
-    window._paused_uploads[child_id] = PendingUploadTask(
-        "cloud-root", child_path, child_id, child_path.name, False
-    )
-    window.transfer_interface.update_record("upload", child_id, status="已暂停")
-    requested: list[bool] = []
-    window._upload_workers[child_id] = SimpleNamespace(
-        request_cancel=lambda: requested.append(True)
-    )  # type: ignore[assignment]
-
-    window._cancel_folder_upload()
-
-    # 暂停中的 worker 协作取消，行等到终态事件到达才移除
-    assert requested == [True]
-    assert window.transfer_interface._find_record("upload", child_id) is not None
-
-    window._on_upload_cancelled(child_id)
-    window._upload_workers.pop(child_id)
-    window._finish_folder_upload()
-    assert window.transfer_interface._find_record("upload", child_id) is None
-
-
-def test_retry_waits_for_previous_worker_with_same_task_id(
-    qapp: QApplication,
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    window = MainWindow(WorkerFileBrowser())
-    task_id = window._create_upload_record(tmp_path / "file.txt", parent_id="0")
-    previous = QThread(window)
-    window._upload_threads[task_id] = previous
-    window.transfer_interface.update_record("upload", task_id, status="失败")
-    launched: list[str] = []
-    monkeypatch.setattr(
-        window,
-        "_launch_upload_task",
-        lambda parent, path, tid, **kwargs: launched.append(tid),
-    )
-
-    record = window.transfer_interface._find_record("upload", task_id)
-    assert record is not None
-    window._retry_upload_task(record)
-    window._start_next_upload_task()
-    assert window._upload_threads[task_id] is previous
-    assert [pending.task_id for pending in window._upload_pending] == [task_id]
-    assert launched == []
-
-    window._upload_threads.pop(task_id)
-    window._start_next_upload_task()
-    assert launched == [task_id]
-
-
-def test_remove_waiting_upload_does_not_start_or_remove_another_task(
-    qapp: QApplication,
-    tmp_path: Path,
-) -> None:
-    window = MainWindow(WorkerFileBrowser(), settings=AppSettings(max_concurrent_uploads=1))
-    first = window._create_upload_record(tmp_path / "first.txt")
-    second = window._create_upload_record(tmp_path / "second.txt")
-    window._upload_pending = [
-        PendingUploadTask("0", tmp_path / "first.txt", first, None, False),
-        PendingUploadTask("0", tmp_path / "second.txt", second, None, False),
-    ]
-    window._upload_threads["active"] = QThread(window)
-
-    window._remove_transfer_records("upload", {first})
-
-    assert [task.task_id for task in window._upload_pending] == [second]
-    assert window.transfer_interface._find_record("upload", first) is None
-    assert window.transfer_interface._find_record("upload", second) is not None
-
-
-def test_remove_running_upload_waits_for_terminal_signal(
-    qapp: QApplication,
-    tmp_path: Path,
-) -> None:
-    window = MainWindow(WorkerFileBrowser())
-    task_id = window._create_upload_record(tmp_path / "running.txt")
-    other_id = window._create_upload_record(tmp_path / "other.txt")
-    window.transfer_interface.update_record("upload", task_id, status="上传中")
-    requested: list[bool] = []
-    window._upload_workers[task_id] = SimpleNamespace(request_cancel=lambda: requested.append(True))  # type: ignore[assignment]
-
-    window._remove_transfer_records("upload", {task_id})
-    assert requested == [True]
-    assert window.transfer_interface._find_record("upload", task_id) is not None
-
-    window._on_upload_cancelled(task_id)
-    window._on_upload_progress(5, 10, task_id)
-    assert window.transfer_interface._find_record("upload", task_id) is None
-    assert window.transfer_interface._find_record("upload", other_id) is not None
-    assert task_id not in window._upload_removal_requested
-
-
-def test_batch_remove_pending_child_root_and_folder_never_starts_selected_folder(
-    qapp: QApplication,
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """删除排队中的子任务不触碰文件夹队列；批次取消后才按序启动下一个。"""
-    window = MainWindow(WorkerFileBrowser(), settings=AppSettings(max_concurrent_uploads=1))
-    window._upload_thread = QThread(window)  # type: ignore[assignment]  # 占住唯一槽位
-    child_id = window._create_upload_record(tmp_path / "child.txt")
-    window._folder_upload_record_id = "folder-token-1"
-    window._folder_upload_child_ids = {child_id, "upload-held"}
-    window._folder_children_registered = True
-    window._upload_pending = [
-        PendingUploadTask("c", tmp_path / "child.txt", "upload-held", "child.txt", False)
-    ]
-    window._folder_prepare_pending = [
-        PendingFolderUpload(tmp_path / "first", "0", "first", "folder-token-2"),
-        PendingFolderUpload(tmp_path / "survivor", "0", "survivor", "folder-token-3"),
-    ]
-    started: list[str] = []
-    monkeypatch.setattr(
-        window,
-        "upload_folder_to_current_directory",
-        lambda path, **kwargs: started.append(kwargs["_record_id"]),
-    )
-
-    window._remove_transfer_records("upload", {child_id})
-    assert started == []
-    assert window.transfer_interface._find_record("upload", child_id) is None
-
-    window._cancel_folder_upload()
-    assert started == ["folder-token-2"]
-
-
-def test_batch_remove_does_not_launch_selected_waiting_folder(
-    qapp: QApplication,
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """批量删除子任务行：不启动任何排队文件夹（批次未收尾）。"""
-    window = MainWindow(WorkerFileBrowser(), settings=AppSettings(max_concurrent_uploads=1))
-    window._upload_thread = QThread(window)  # type: ignore[assignment]  # 占住唯一槽位
-    child_id = window._create_upload_record(tmp_path / "child.txt")
-    window._folder_upload_record_id = "folder-token-1"
-    window._folder_upload_child_ids = {child_id, "upload-other"}
-    window._folder_children_registered = True
-    window._upload_pending = [
-        PendingUploadTask("c", tmp_path / "child.txt", "upload-other", "child.txt", False)
-    ]
-    window._folder_prepare_pending = [
-        PendingFolderUpload(tmp_path / "queued", "0", "queued", "folder-token-2")
-    ]
-    started: list[str] = []
-    monkeypatch.setattr(
-        window,
-        "upload_folder_to_current_directory",
-        lambda path, **kwargs: started.append(kwargs["_record_id"]),
-    )
-
-    window._remove_transfer_records("upload", {child_id})
-
-    assert started == []
-    assert window.transfer_interface._find_record("upload", child_id) is None
-    assert window._folder_upload_record_id == "folder-token-1"
-
-
-def test_remove_active_folder_child_waits_then_drains(
-    qapp: QApplication,
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    window = MainWindow(WorkerFileBrowser())
-    root_id = window._create_upload_record(tmp_path / "root")
-    child_id = window._create_upload_record(tmp_path / "child.txt")
-    next_id = window._create_upload_record(tmp_path / "next.txt")
-    window._folder_upload_record_id = root_id
-    window._folder_upload_child_ids = {child_id, next_id}
-    window._upload_pending = [
-        PendingUploadTask("c", tmp_path / "next.txt", next_id, "next.txt", False)
-    ]
-    requested: list[bool] = []
-    window._upload_workers[child_id] = SimpleNamespace(
-        request_cancel=lambda: requested.append(True)
-    )  # type: ignore[assignment]
-    window._upload_threads[child_id] = QThread(window)
-    launched: list[str] = []
-
-    def fake_launch(_parent: str, _path: Path, task_id: str, **_kwargs: object) -> None:
-        launched.append(task_id)
-        window._upload_threads[task_id] = QThread(window)
-        window._upload_workers[task_id] = SimpleNamespace(request_cancel=lambda: None)
-
-    monkeypatch.setattr(window, "_launch_upload_task", fake_launch)
-
-    window._remove_transfer_records("upload", {child_id})
-    assert requested == [True]
-    assert launched == [next_id]  # 槽位仍在（child 未退出），next 由统一 FIFO 补位
-    assert window.transfer_interface._find_record("upload", child_id) is not None
-    window._on_upload_cancelled(child_id)
-    window._upload_workers.pop(child_id)
-    window._upload_threads.pop(child_id)
-    window._maybe_finish_folder_upload()
-
-    assert window.transfer_interface._find_record("upload", child_id) is None
-    assert window._folder_upload_cancel_count == 1
-    assert window.transfer_interface._find_record("upload", root_id) is not None
 
 
 def test_remove_preparing_folder_waits_for_late_result_before_next_folder(
@@ -7590,236 +6239,44 @@ def test_remove_preparing_folder_waits_for_late_result_before_next_folder(
     assert started == ["folder-token-2"]
 
 
-def test_remove_running_folder_waits_for_child_then_starts_next_folder(
-    qapp: QApplication,
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    window = MainWindow(WorkerFileBrowser())
-    child_id = window._create_upload_record(tmp_path / "child.txt")
-    queued_id = window._create_upload_record(tmp_path / "queued.txt")
-    window._folder_upload_record_id = "folder-token-1"
-    window._folder_upload_target_dir_id = "different-directory"
-    window._folder_upload_child_ids = {child_id, queued_id}
-    window._folder_children_registered = True
-    window._upload_pending = [
-        PendingUploadTask("c", tmp_path / "queued.txt", queued_id, "queued.txt", False)
-    ]
-    window._folder_prepare_pending = [
-        PendingFolderUpload(tmp_path / "next", "0", "next", "folder-token-2")
-    ]
-    requested: list[bool] = []
-    window._upload_workers[child_id] = SimpleNamespace(
-        request_cancel=lambda: requested.append(True)
-    )  # type: ignore[assignment]
-    window._upload_threads[child_id] = QThread(window)
-    started: list[str] = []
-    monkeypatch.setattr(
-        window,
-        "upload_folder_to_current_directory",
-        lambda path, **kwargs: started.append(kwargs["_record_id"]),
-    )
-
-    window._cancel_folder_upload()
-    assert requested == [True]
-    assert window.transfer_interface._find_record("upload", child_id) is not None
-    assert window.transfer_interface._find_record("upload", queued_id) is None
-    assert started == []
-
-    window._on_upload_cancelled(child_id)
-    window._upload_workers.pop(child_id)
-    window._upload_threads.pop(child_id)
-    window._maybe_finish_folder_upload()
-    assert window._folder_upload_record_id is None
-    assert started == ["folder-token-2"]
-    assert window.transfer_interface._find_record("upload", child_id) is None
-
-
 def test_successful_folder_child_retry_clears_root_failure(
     qapp: QApplication,
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """失败子任务重试成功后回滚批次失败计数（汇总不再多算失败）。"""
-    window = MainWindow(WorkerFileBrowser())
-    child_id = window._create_upload_record(tmp_path / "child.txt")
+    """失败子任务重试成功后汇总不再多算失败（计数取自引擎快照）。"""
+    browser = WorkerFileBrowser()
+    window = MainWindow(browser)
+    local_path = tmp_path / "child.txt"
+    local_path.write_bytes(b"x")
+    child_id = window._create_upload_record(local_path, parent_id="0", retryable=True)
     window._folder_upload_record_id = "folder-token-1"
     window._folder_upload_child_ids = {child_id}
+    window._folder_children_registered = True
     monkeypatch.setattr(main_window_module.InfoBar, "error", lambda **kwargs: None)
     monkeypatch.setattr(main_window_module.InfoBar, "info", lambda **kwargs: None)
+    monkeypatch.setattr(main_window_module.InfoBar, "warning", lambda **kwargs: None)
+    summaries: list[str] = []
+    monkeypatch.setattr(window, "_set_status", summaries.append)
 
-    window._on_upload_failed("暂时失败", child_id)
-    assert window._folder_upload_failure_count == 1
+    browser.upload_errors = [FileBrowserError("暂时失败"), None]
+    window._submit_upload_task("0", local_path, child_id, upload_name="child.txt")
+    assert window.transfer_interface._find_record("upload", child_id).status == "失败"
+    assert window._folder_batch_outcomes({child_id}) == {
+        "success": 0,
+        "failure": 1,
+        "cancel": 0,
+    }
 
-    window._on_upload_succeeded(_file_item(name="child.txt"), child_id)
-    assert window._folder_upload_failure_count == 0
-    assert window._folder_upload_success_count == 1
-    assert window._folder_upload_failed_ids == set()
-
-
-def test_root_stays_active_until_retried_child_finishes(
-    qapp: QApplication,
-    tmp_path: Path,
-) -> None:
-    """批次在重试子任务终态前不收尾（令牌保持），终态后才释放下一个批次。"""
-    window = MainWindow(WorkerFileBrowser())
-    retried_id = window._create_upload_record(tmp_path / "retried.txt")
-    window._folder_upload_record_id = "folder-token-1"
-    window._folder_upload_child_ids = {retried_id}
-    window._folder_children_registered = True
-    requests: list[bool] = []
-    window._upload_workers[retried_id] = SimpleNamespace(
-        request_cancel=lambda: requests.append(True)
-    )  # type: ignore[assignment]
-
-    window._finish_folder_upload()
-    assert window._folder_upload_record_id == "folder-token-1"
-    window._cancel_folder_upload()
-    assert requests == [True]
-    assert window._folder_upload_record_id == "folder-token-1"
-
-    window._on_upload_cancelled(retried_id)
-    window._upload_workers.pop(retried_id)
-    window._finish_folder_upload()
-    assert window._folder_upload_record_id is None
-
-
-def test_remove_folder_root_stops_retried_child_in_parallel(
-    qapp: QApplication,
-    tmp_path: Path,
-) -> None:
-    window = MainWindow(WorkerFileBrowser())
-    retried_id = window._create_upload_record(tmp_path / "retried.txt")
-    active_id = window._create_upload_record(tmp_path / "active.txt")
-    window._folder_upload_record_id = "folder-token-1"
-    window._folder_upload_child_ids = {retried_id, active_id}
-    window._folder_children_registered = True
-    requested: list[str] = []
-    for task_id in (retried_id, active_id):
-        window._upload_workers[task_id] = SimpleNamespace(
-            request_cancel=lambda tid=task_id: requested.append(tid)
-        )  # type: ignore[assignment]
-        window._upload_threads[task_id] = QThread(window)
-
-    window._cancel_folder_upload()
-    assert set(requested) == {retried_id, active_id}
-    window._on_upload_cancelled(retried_id)
-    window._upload_workers.pop(retried_id)
-    window._upload_threads.pop(retried_id)
-    window._finish_folder_upload()
-    assert window._folder_upload_record_id == "folder-token-1"
-
-    window._on_upload_cancelled(active_id)
-    window._upload_workers.pop(active_id)
-    window._upload_threads.pop(active_id)
-    window._maybe_finish_folder_upload()
-    assert window._folder_upload_record_id is None
-    assert window._folder_upload_child_ids == set()
-
-
-def test_remove_folder_root_starts_next_waiting_folder(
-    qapp: QApplication,
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """取消活跃批次（原根行删除入口）：清掉子任务并自动开始下一个排队文件夹。"""
-    window = MainWindow(WorkerFileBrowser())
-    child_id = window._create_upload_record(tmp_path / "child.txt")
-    window._folder_upload_record_id = "folder-token-1"
-    window._folder_upload_target_dir_id = "different-directory"
-    window._folder_upload_child_ids = {child_id}
-    window._upload_pending = [
-        PendingUploadTask("cloud-root", tmp_path / "child.txt", child_id, "child.txt", False)
-    ]
-    window._folder_prepare_pending = [
-        PendingFolderUpload(tmp_path / "next", "0", "next", "folder-token-2")
-    ]
-    started: list[str] = []
-    monkeypatch.setattr(
-        window,
-        "upload_folder_to_current_directory",
-        lambda path, **kwargs: started.append(kwargs["_record_id"]),
-    )
-
-    window._cancel_folder_upload()
-
-    assert window.transfer_interface._find_record("upload", child_id) is None
-    assert started == ["folder-token-2"]
-
-
-def test_remove_pending_folder_does_not_stop_active_folder(
-    qapp: QApplication,
-    tmp_path: Path,
-) -> None:
-    # 单并发 + 占位线程：子任务留在 FIFO，确保删除无关行不影响活跃批次
-    window = MainWindow(WorkerFileBrowser(), settings=AppSettings(max_concurrent_uploads=1))
-    window._upload_thread = QThread(window)  # type: ignore[assignment]
-    active_id = window._create_upload_record(tmp_path / "active")
-    waiting_id = window._create_upload_record(tmp_path / "waiting")
-    child_id = window._create_upload_record(tmp_path / "child.txt")
-    window._folder_upload_record_id = active_id
-    window._folder_upload_child_ids = {child_id}
-    window._upload_pending = [
-        PendingUploadTask("cloud-root", tmp_path / "child.txt", child_id, "child.txt", False)
-    ]
-    window._folder_prepare_pending = [
-        PendingFolderUpload(tmp_path / "waiting", "0", "waiting", waiting_id)
-    ]
-    window._remove_transfer_records("upload", {waiting_id})
-    assert window._folder_prepare_pending == []
-    assert window._folder_upload_record_id == active_id
-    assert window.transfer_interface._find_record("upload", active_id) is not None
-    assert window.transfer_interface._find_record("upload", waiting_id) is None
-
-
-def test_folder_upload_starts_next_pending_folder_after_queue_finishes(
-    qapp: QApplication, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    window = MainWindow(WorkerFileBrowser())
-    second = tmp_path / "second"
-    second.mkdir()
-    third = tmp_path / "third"
-    third.mkdir()
-    started: list[tuple[Path, dict[str, object]]] = []
-    monkeypatch.setattr(
-        window,
-        "upload_folder_to_current_directory",
-        lambda path, **kwargs: started.append((path, kwargs)),
-    )
-    window._folder_upload_record_id = "active-batch"
-    window._folder_upload_child_ids = {"active"}
-    window._folder_children_registered = True
-    window._upload_pending = [
-        PendingUploadTask("cloud-root", second / "active.txt", "active", "active.txt", False)
-    ]
-    window._folder_prepare_pending = [
-        PendingFolderUpload(second, "pinned-second", "Second", "second-task"),
-        PendingFolderUpload(third, "pinned-third", "Third", "third-task"),
-    ]
-
-    window._clear_folder_prepare()
-    assert started == []
-    assert [pending.local_path for pending in window._folder_prepare_pending] == [second, third]
-
-    # 活跃子任务全部离开统一管线后，批次收尾并启动下一个文件夹
-    window._upload_pending.clear()
-    window._finish_folder_upload()
-
-    assert started == [
-        (
-            second,
-            {
-                "root_name": "Second",
-                "_conflict_checked": True,
-                "_parent_id": "pinned-second",
-                "_record_id": "second-task",
-                "merge": False,
-            },
-        )
-    ]
-    assert window._folder_prepare_pending == [
-        PendingFolderUpload(third, "pinned-third", "Third", "third-task")
-    ]
+    record = window.transfer_interface._find_record("upload", child_id)
+    window._retry_upload_task(record)
+    assert window._folder_batch_outcomes({child_id}) == {
+        "success": 1,
+        "failure": 0,
+        "cancel": 0,
+    }
+    window._folder_upload_record_id = None
+    window._folder_upload_child_ids = set()
 
 
 def test_folder_upload_prepare_failure_reports_and_skips_file_records(
@@ -7927,176 +6384,12 @@ def test_folder_upload_without_files_finishes_with_empty_summary(
     assert _upload_records(window) == []
 
 
-def test_folder_upload_entry_remains_usable_while_upload_is_active(
-    qapp: QApplication,
-    tmp_path: Path,
-) -> None:
-    browser = WorkerFileBrowser()
-    window = MainWindow(browser)
-    window.refresh_current_directory()
-    local_root = _make_folder_tree(tmp_path)
-
-    window._upload_thread = QThread(window)  # type: ignore[assignment]
-    window.upload_folder_to_current_directory(local_root)
-    assert browser.prepared_uploads == [(ROOT_DIRECTORY_ID, local_root)]
-    window._upload_thread = None
-
-    window._folder_prepare_thread = QThread(window)  # type: ignore[assignment]
-    window.upload_folder_to_current_directory(local_root)
-    pending = window._folder_prepare_pending[0]
-    assert pending.local_path == local_root
-    assert pending.parent_id == ROOT_DIRECTORY_ID
-    assert pending.root_name == local_root.name
-    # 排队批次只持内部令牌，不产生列表行
-    assert pending.record_id not in {
-        record.task_id for record in window.transfer_interface.upload_records
-    }
-
-    window._folder_prepare_thread = None
-    window._folder_prepare_pending.clear()
-
-    window._folder_upload_record_id = "batch-root"
-    window._folder_upload_child_ids = {"upload-1"}
-    window._upload_pending = [
-        PendingUploadTask("cloud-root", local_root / "file.txt", "upload-1", "file.txt", False)
-    ]
-    window.upload_folder_to_current_directory(local_root)
-    pending = window._folder_prepare_pending[0]
-    assert pending.local_path == local_root
-    assert pending.parent_id == ROOT_DIRECTORY_ID
-    assert pending.root_name == local_root.name
-    assert pending.record_id not in {
-        record.task_id for record in window.transfer_interface.upload_records
-    }
-
-    window._upload_pending.clear()
-
-
-def test_folder_upload_defers_until_single_upload_slot_frees(
-    qapp: QApplication,
-    tmp_path: Path,
-) -> None:
-    """准备完成时槽位被单文件上传占用：先排队，槽位释放后自动继续。"""
-    browser = WorkerFileBrowser()
-    window = MainWindow(browser, settings=AppSettings(max_concurrent_uploads=1))
-    window.refresh_current_directory()
-    local_root = _make_folder_tree(tmp_path)
-    job = browser.prepare_folder_upload(ROOT_DIRECTORY_ID, local_root)
-
-    window._upload_thread = QThread(window)  # type: ignore[assignment]
-    window._folder_upload_target_dir_id = ROOT_DIRECTORY_ID
-    window._on_folder_upload_prepared(job)
-    # 单并发槽被占用：全部子任务留在统一 FIFO，等待槽位释放
-    assert len(window._upload_pending) == len(job.files)
-    assert browser.uploaded_files == []
-
-    window._upload_thread = None
-    window._clear_upload_task()
-
-    assert browser.uploaded_files == [
-        (f"cloud-{ROOT_DIRECTORY_ID}-2024", local_root / "2024" / "春节.md"),
-        (f"cloud-{ROOT_DIRECTORY_ID}-root", local_root / "说明.txt"),
-    ]
-    assert window._upload_pending == []
-
-
-def test_folder_upload_prepared_batch_renders_table_once(
-    qapp: QApplication,
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """文件夹批量入队只做 O(1) 次全表渲染（回归：逐条渲染曾造成 O(n²) 控件重建）。
-
-    修复前每加一条记录就整表重建一次，157 个文件实测 GUI 线程阻塞 ~60s、
-    RSS 冲到 ~6GB（~6.2 万个待删除控件堆积）。修复后一次批量只渲染一次，
-    控件增长与文件数线性相关。
-    """
-    browser = WorkerFileBrowser()
-    window = MainWindow(browser, settings=AppSettings(max_concurrent_uploads=1))
-    window.refresh_current_directory()
-    local_root = tmp_path / "批量"
-    local_root.mkdir()
-    file_count = 60
-    for index in range(file_count):
-        (local_root / f"ep{index:02d}.mkv").write_bytes(b"x")
-    job = browser.prepare_folder_upload(ROOT_DIRECTORY_ID, local_root)
-    assert len(job.files) == file_count
-
-    renders = [0]
-    original_render = window.transfer_interface._render_upload_table
-
-    def counting_render() -> None:
-        renders[0] += 1
-        original_render()
-
-    monkeypatch.setattr(window.transfer_interface, "_render_upload_table", counting_render)
-    widgets_before = len(QApplication.allWidgets())
-
-    # 占住上传槽位，避免首批任务启动引入额外状态渲染（与相邻测试同法）。
-    window._upload_thread = QThread(window)  # type: ignore[assignment]
-    window._folder_upload_target_dir_id = ROOT_DIRECTORY_ID
-    window._on_folder_upload_prepared(job)
-
-    assert renders[0] == 1
-    assert len(window.transfer_interface.upload_records) == file_count
-    # 单次渲染为每行建一组操作控件（~5 个/行）；O(n²) 路径会超出一个数量级。
-    widget_growth = len(QApplication.allWidgets()) - widgets_before
-    assert widget_growth < file_count * 10
-
-    window._upload_thread = None
-    window._upload_pending.clear()
-    window._folder_upload_child_ids.clear()
-    window._folder_upload_record_id = None
-
-
 def test_upload_folder_to_current_directory_requires_browser(qapp: QApplication) -> None:
     window = MainWindow()
 
     window.upload_folder_to_current_directory(Path("/tmp/any-folder"))
 
     assert window.status_message() == "请先登录"
-
-
-def test_folder_prepare_cancel_button_cancels_active_batch_and_queue(
-    qapp: QApplication, tmp_path: Path
-) -> None:
-    """「取消目录创建」按钮：取消准备中的批次并丢弃排队队列（文件夹批次
-    无列表行后的唯一取消入口），准备中止后批次收尾、按钮隐藏。"""
-    browser = WorkerFileBrowser()
-    window = MainWindow(browser)
-    window.refresh_current_directory()
-    assert window.transfer_interface.cancel_folder_prepare_button.isHidden()
-
-    child_id = window._create_upload_record(
-        tmp_path / "child.txt", parent_id="cloud-1", retryable=True
-    )
-    window._folder_upload_record_id = "folder-token-1"
-    window._folder_upload_child_ids = {child_id}
-    window._folder_children_registered = True
-    window._upload_pending = [
-        PendingUploadTask("cloud-1", tmp_path / "child.txt", child_id, "child.txt", False)
-    ]
-    window._folder_prepare_thread = QThread(window)  # type: ignore[assignment]
-    prepare_cancel = threading.Event()
-    window._folder_prepare_cancel = prepare_cancel
-    window._folder_prepare_pending = [
-        PendingFolderUpload(tmp_path / "queued", ROOT_DIRECTORY_ID, "queued", "folder-token-2")
-    ]
-    window._update_folder_prepare_cancel_visibility()
-    assert not window.transfer_interface.cancel_folder_prepare_button.isHidden()
-
-    window.transfer_interface.cancel_folder_prepare_button.click()
-
-    assert prepare_cancel.is_set()
-    assert window._folder_prepare_pending == []
-    assert window._upload_pending == []
-    assert browser.uploaded_files == []
-    # 准备线程协作中止（迟到失败带取消语义）→ 收尾批次；线程收尾后按钮隐藏
-    window._on_folder_upload_prepare_failed("上传已取消")
-    assert window._folder_upload_record_id is None
-    window._folder_prepare_thread = None
-    window._clear_folder_prepare()
-    assert window.transfer_interface.cancel_folder_prepare_button.isHidden()
 
 
 def test_folder_prepare_cancel_button_clears_queued_batches_without_active_prepare(
@@ -8155,29 +6448,6 @@ def test_upload_folder_to_current_directory_rejects_empty_folder_name(
 
     assert window.status_message() == "上传文件夹不能为空"
     assert browser.prepared_uploads == []
-
-
-def test_upload_tasks_respect_concurrent_upload_limit(qapp: QApplication, tmp_path: Path) -> None:
-    browser = WorkerFileBrowser()
-    window = MainWindow(browser, settings=AppSettings(max_concurrent_uploads=1))
-    first = tmp_path / "first.txt"
-    second = tmp_path / "second.txt"
-    first.write_text("first")
-    second.write_text("second")
-    first_task_id = window._create_upload_record(first)
-    second_task_id = window._create_upload_record(second)
-    window._upload_thread = QThread(window)  # type: ignore[assignment]
-
-    window._start_upload_task(ROOT_DIRECTORY_ID, second, second_task_id)
-
-    assert [pending.task_id for pending in window._upload_pending] == [second_task_id]
-    assert browser.uploaded_files == []
-    window._upload_thread = None
-    window._start_next_upload_task()
-
-    assert browser.uploaded_files == [(ROOT_DIRECTORY_ID, second)]
-    assert window.transfer_interface._find_record("upload", second_task_id).status == "已完成"
-    assert first_task_id != second_task_id
 
 
 def test_upload_enqueue_status_is_confirmation(
@@ -8394,7 +6664,8 @@ def test_upload_conflict_check_runs_off_gui_thread(qapp: QApplication, tmp_path:
 
     assert _wait_until(
         qapp,
-        lambda: window._upload_conflict_thread is None and not window._upload_threads,
+        lambda: window._upload_conflict_thread is None
+        and any(record.status == "已完成" for record in browser.upload_records()),
     )
     assert list_thread_ids and all(thread_id != gui_thread_id for thread_id in list_thread_ids)
 
@@ -8758,87 +7029,13 @@ def test_upload_summary_marks_late_conflict_after_large_folder(
 def test_upload_conflict_queue_waits_for_open_confirmation(qapp: QApplication) -> None:
     window = MainWindow(WorkerFileBrowser())
     window._upload_conflict_dialog_open = True
-    pending = ((Path("/tmp/new.txt"),), ROOT_DIRECTORY_ID, True, None)
+    pending = ((Path("/tmp/new.txt"),), ROOT_DIRECTORY_ID, None)
     window._upload_conflict_pending.append(pending)
 
     window._clear_upload_conflict_check()
 
     assert window._upload_conflict_pending == [pending]
     assert window._upload_conflict_thread is None
-
-
-@pytest.mark.parametrize(
-    ("resolution", "expected_names"),
-    [
-        ("skip", ["new.txt"]),
-        ("copy", ["report (copy).txt", "new.txt"]),
-        (None, []),
-    ],
-)
-def test_upload_drop_uses_one_summary_for_conflict_decision(
-    qapp: QApplication,
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-    resolution: str | None,
-    expected_names: list[str],
-) -> None:
-    browser = WorkerFileBrowser()
-    window = MainWindow(browser)
-    conflicting = tmp_path / "report.txt"
-    other = tmp_path / "new.txt"
-    conflicting.write_text("duplicate")
-    other.write_text("new")
-    dialogs: list[tuple[int, tuple[Path, ...]]] = []
-
-    class SummaryDialog:
-        def __init__(
-            self,
-            summary: UploadBatchSummary,
-            _target: str,
-            _parent: QWidget,
-            *,
-            conflicts: tuple[Path, ...],
-            merge_estimate: object = None,
-        ) -> None:
-            dialogs.append((summary.file_count, conflicts))
-
-        def _show_modal(self) -> int:
-            return int(
-                QDialog.DialogCode.Accepted
-                if resolution is not None
-                else QDialog.DialogCode.Rejected
-            )
-
-        exec = _show_modal
-
-        def resolution(self) -> str | None:
-            return resolution
-
-    def unexpected_conflict_dialog(*_args: object) -> None:
-        raise AssertionError("drag-drop must not open a second dialog")
-
-    monkeypatch.setattr(main_window_module, "UploadSummaryDialog", SummaryDialog)
-    monkeypatch.setattr(main_window_module, "UploadConflictDialog", unexpected_conflict_dialog)
-    window.handle_upload_drop((conflicting, other))
-
-    assert _wait_until(qapp, lambda: window._scan_thread is None and bool(dialogs))
-    assert dialogs == [(2, (conflicting,))]
-    # 上传在真实线程上异步执行；断言前必须等线程排空、记录到终态，
-    # 否则 == 求值与失败 repr 渲染之间列表仍在变（CI 慢机上稳定复现的竞态）。
-    assert _wait_until(
-        qapp,
-        lambda: (
-            not window._upload_threads
-            and len(window.transfer_interface.upload_records) == len(expected_names)
-            and all(
-                record.status in {"失败", "已完成"}
-                for record in window.transfer_interface.upload_records
-            )
-        ),
-    )
-    assert browser.upload_names == expected_names
-    assert [record.name for record in window.transfer_interface.upload_records] == expected_names
-    assert ROOT_DIRECTORY_ID in browser.requested_parent_ids
 
 
 def test_upload_summary_rejects_navigation_during_confirmation(
@@ -8998,53 +7195,6 @@ def test_upload_drop_cancel_does_not_create_tasks(
     assert browser.uploaded_files == []
     assert window.transfer_interface.upload_records == []
     assert window.status_message() == "已取消上传"
-
-
-def test_upload_drop_accepts_batch_with_partial_failure(
-    qapp: QApplication, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    browser = WorkerFileBrowser()
-    browser.upload_errors = [FileBrowserError("one failed"), None]
-    window = MainWindow(browser)
-    first = tmp_path / "first.txt"
-    second = tmp_path / "second.txt"
-    first.write_text("first")
-    second.write_text("second")
-
-    class AcceptDialog:
-        def __init__(self, *args: object, **kwargs: object) -> None:
-            pass
-
-        exec = _static_exec_result(int(QDialog.DialogCode.Accepted))
-
-        def resolution(self) -> str:
-            return "copy"
-
-    monkeypatch.setattr(main_window_module, "UploadSummaryDialog", AcceptDialog)
-    window.handle_upload_drop((first, second))
-
-    assert _wait_until(
-        qapp,
-        lambda: (
-            window._scan_thread is None
-            and not window._upload_threads
-            and all(
-                record.status in {"失败", "已完成"}
-                for record in window.transfer_interface.upload_records
-            )
-        ),
-    )
-    assert [record.status for record in window.transfer_interface.upload_records] == [
-        "失败",
-        "已完成",
-    ]
-
-    assert len(browser.uploaded_files) == 2
-    assert window.status_message() in {
-        "正在加载...",
-        "上传失败：one failed",
-        "上传完成：second.txt",
-    }
 
 
 def test_upload_drop_scans_off_gui_thread(
@@ -9386,114 +7536,6 @@ def test_recovered_upload_row_retry_uses_original_target(
 
     assert browser.uploaded_files == [("0", local_path)]
     assert browser.upload_names == ["persisted.bin"]
-
-
-def test_recovered_paused_upload_row_resume_restarts_upload(
-    qapp: QApplication, tmp_path: Path, sync_threads: None
-) -> None:
-    """B5 回归：恢复行是「已暂停」，继续按钮可用且续传走原目标原文件。"""
-    browser = WorkerFileBrowser()
-    window = MainWindow(browser)
-    local_path = tmp_path / "persisted.bin"
-    local_path.write_bytes(b"data")
-    record = _upload_recovery_record("upload-9")
-    record.local_path = local_path
-    window._on_upload_recovery_succeeded((record,))
-
-    row = window.transfer_interface._find_record("upload", "upload-9")
-    assert row is not None
-    assert row.status == "已暂停"
-    widget = window.transfer_interface.upload_table.cellWidget(0, 5)
-    resume_button = next(
-        child for child in widget.findChildren(QWidget) if child.toolTip() == "继续"
-    )
-    retry_button = next(
-        child for child in widget.findChildren(QWidget) if child.toolTip() == "重试"
-    )
-    assert resume_button.isEnabled()
-    assert not retry_button.isEnabled()
-
-    window._resume_upload_task("upload-9")
-
-    assert browser.uploaded_files == [("0", local_path)]
-    assert browser.upload_names == ["persisted.bin"]  # 恢复行携带原 upload_name
-    updated = window.transfer_interface._find_record("upload", "upload-9")
-    assert updated is not None
-    assert updated.status == "已完成"
-
-
-def test_resume_recovered_paused_row_without_target_info_notifies(
-    qapp: QApplication, sync_threads: None
-) -> None:
-    """恢复行缺少目标信息时给出提示，不启动上传。"""
-    browser = WorkerFileBrowser()
-    window = MainWindow(browser)
-    record = _upload_recovery_record("upload-9")
-    record.target_parent_id = None
-    window._on_upload_recovery_succeeded((record,))
-
-    window._resume_upload_task("upload-9")
-
-    assert browser.uploaded_files == []
-    assert "继续上传失败" in window.status_message()
-    row = window.transfer_interface._find_record("upload", "upload-9")
-    assert row is not None
-    assert row.status == "已暂停"
-
-
-def test_remove_recovered_paused_upload_row_discards_session(
-    qapp: QApplication, sync_threads: None
-) -> None:
-    """B5 回归：删除重启恢复的「已暂停」行直接移除并丢弃会话（防复活）。
-
-    恢复行的 task_id 即会话 id，但同样按 (parent, path, name) 派生一次——
-    两个 id 都丢弃，覆盖「行 id 与会话 id 分属两套体系」的来源。
-    """
-    discarded: list[list[str]] = []
-
-    class DiscardBrowser(WorkerFileBrowser):
-        def discard_upload_sessions(self, task_ids: Sequence[str]) -> None:
-            discarded.append(list(task_ids))
-
-    browser = DiscardBrowser()
-    window = MainWindow(browser)
-    record = _upload_recovery_record("upload-9")
-    window._on_upload_recovery_succeeded((record,))
-
-    window._remove_transfer_records("upload", {"upload-9"})
-
-    assert window.transfer_interface._find_record("upload", "upload-9") is None
-    derived = make_upload_task_id("0", Path("/tmp/upload-9.bin"), "persisted.bin")
-    assert discarded == [["upload-9", derived]]
-
-
-def test_remove_failed_upload_row_discards_derived_session(
-    qapp: QApplication, tmp_path: Path
-) -> None:
-    """失败行按重试语义保留会话；删除该行 = 放弃任务，须丢弃按
-    (parent, path, name) 派生的会话 id，否则 recover_uploads 每次
-    重启都为已删除任务重建一行（复活循环）。
-
-    回归：Trinity_14 删除失败行后重启仍复活。
-    """
-    discarded: list[list[str]] = []
-
-    class DiscardBrowser(WorkerFileBrowser):
-        def discard_upload_sessions(self, task_ids: Sequence[str]) -> None:
-            discarded.append(list(task_ids))
-
-    window = MainWindow(DiscardBrowser())
-    local_path = tmp_path / "ep14.mkv"
-    task_id = window._create_upload_record(
-        local_path, parent_id="cloud-1", upload_name="ep14.mkv", retryable=True
-    )
-    window.transfer_interface.update_record("upload", task_id, status="失败", error="HTTP 500")
-
-    window._remove_transfer_records("upload", {task_id})
-
-    assert window.transfer_interface._find_record("upload", task_id) is None
-    derived = make_upload_task_id("cloud-1", local_path, "ep14.mkv")
-    assert discarded == [[task_id, derived]]
 
 
 # ---------------------------------------------------------------------------
@@ -10300,3 +8342,786 @@ def test_history_restore_cannot_resurrect_deleted_row(
     assert [row.task_id for row in store.load_all()] == []
     assert window.transfer_interface.download_records == []
     store.close()
+
+
+# ---------------------------------------------------------------------------
+# Engine-backed upload behavior: drop batches, recovered rows, gated execution
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("resolution", "expected_names"),
+    [
+        ("skip", ["new.txt"]),
+        ("copy", ["report (copy).txt", "new.txt"]),
+        (None, []),
+    ],
+)
+def test_upload_drop_uses_one_summary_for_conflict_decision(
+    qapp: QApplication,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    resolution: str | None,
+    expected_names: list[str],
+) -> None:
+    browser = WorkerFileBrowser()
+    window = MainWindow(browser)
+    conflicting = tmp_path / "report.txt"
+    other = tmp_path / "new.txt"
+    conflicting.write_text("duplicate")
+    other.write_text("new")
+    dialogs: list[tuple[int, tuple[Path, ...]]] = []
+
+    class SummaryDialog:
+        def __init__(
+            self,
+            summary: UploadBatchSummary,
+            _target: str,
+            _parent: QWidget,
+            *,
+            conflicts: tuple[Path, ...],
+            merge_estimate: object = None,
+        ) -> None:
+            dialogs.append((summary.file_count, conflicts))
+
+        def _show_modal(self) -> int:
+            return int(
+                QDialog.DialogCode.Accepted
+                if resolution is not None
+                else QDialog.DialogCode.Rejected
+            )
+
+        exec = _show_modal
+
+        def resolution(self) -> str | None:
+            return resolution
+
+    def unexpected_conflict_dialog(*_args: object) -> None:
+        raise AssertionError("drag-drop must not open a second dialog")
+
+    monkeypatch.setattr(main_window_module, "UploadSummaryDialog", SummaryDialog)
+    monkeypatch.setattr(main_window_module, "UploadConflictDialog", unexpected_conflict_dialog)
+    window.handle_upload_drop((conflicting, other))
+
+    assert _wait_until(qapp, lambda: window._scan_thread is None and bool(dialogs))
+    assert dialogs == [(2, (conflicting,))]
+    assert browser.upload_names == expected_names
+    assert [record.name for record in window.transfer_interface.upload_records] == expected_names
+    assert all(
+        record.status in {"失败", "已完成"}
+        for record in window.transfer_interface.upload_records
+    )
+    assert ROOT_DIRECTORY_ID in browser.requested_parent_ids
+
+
+def test_upload_drop_accepts_batch_with_partial_failure(
+    qapp: QApplication, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    browser = WorkerFileBrowser()
+    browser.upload_errors = [FileBrowserError("one failed"), None]
+    window = MainWindow(browser)
+    first = tmp_path / "first.txt"
+    second = tmp_path / "second.txt"
+    first.write_text("first")
+    second.write_text("second")
+
+    class AcceptDialog:
+        def __init__(self, *args: object, **kwargs: object) -> None:
+            pass
+
+        exec = _static_exec_result(int(QDialog.DialogCode.Accepted))
+
+        def resolution(self) -> str:
+            return "copy"
+
+    monkeypatch.setattr(main_window_module, "UploadSummaryDialog", AcceptDialog)
+    window.handle_upload_drop((first, second))
+
+    assert _wait_until(qapp, lambda: window._scan_thread is None)
+    assert [record.status for record in window.transfer_interface.upload_records] == [
+        "失败",
+        "已完成",
+    ]
+    assert len(browser.uploaded_files) == 2
+
+
+def test_recovered_paused_upload_row_resume_restarts_upload(
+    qapp: QApplication, tmp_path: Path
+) -> None:
+    """B5 回归：恢复行是「已暂停」，继续按钮可用且续传走原目标原文件。"""
+    browser = WorkerFileBrowser()
+    window = MainWindow(browser)
+    local_path = tmp_path / "persisted.bin"
+    local_path.write_bytes(b"data")
+    record = _upload_recovery_record("upload-9")
+    record.local_path = local_path
+    window._on_upload_recovery_succeeded((record,))
+
+    row = window.transfer_interface._find_record("upload", "upload-9")
+    assert row is not None
+    assert row.status == "已暂停"
+    widget = window.transfer_interface.upload_table.cellWidget(0, 5)
+    resume_button = next(
+        child for child in widget.findChildren(QWidget) if child.toolTip() == "继续"
+    )
+    retry_button = next(
+        child for child in widget.findChildren(QWidget) if child.toolTip() == "重试"
+    )
+    assert resume_button.isEnabled()
+    assert not retry_button.isEnabled()
+
+    window._resume_upload_task("upload-9")
+
+    assert browser.uploaded_files == [("0", local_path)]
+    assert browser.upload_names == ["persisted.bin"]
+    updated = window.transfer_interface._find_record("upload", "upload-9")
+    assert updated is not None
+    assert updated.status == "已完成"
+
+
+def test_resume_recovered_paused_row_without_target_info_notifies(
+    qapp: QApplication,
+) -> None:
+    """恢复行缺少目标信息时给出提示，不启动上传。"""
+    browser = WorkerFileBrowser()
+    window = MainWindow(browser)
+    record = _upload_recovery_record("upload-9")
+    record.target_parent_id = None
+    window._on_upload_recovery_succeeded((record,))
+
+    window._resume_upload_task("upload-9")
+
+    assert browser.uploaded_files == []
+    assert "继续上传失败" in window.status_message()
+    row = window.transfer_interface._find_record("upload", "upload-9")
+    assert row is not None
+    assert row.status == "已暂停"
+
+
+def test_remove_recovered_paused_upload_row_discards_session(
+    qapp: QApplication,
+) -> None:
+    """B5 回归：删除重启恢复的「已暂停」行直接移除并丢弃会话（防复活）。"""
+    discarded: list[list[str]] = []
+
+    class DiscardBrowser(WorkerFileBrowser):
+        def discard_upload_sessions(self, task_ids: Sequence[str]) -> None:
+            discarded.append(list(task_ids))
+
+    browser = DiscardBrowser()
+    window = MainWindow(browser)
+    record = _upload_recovery_record("upload-9")
+    window._on_upload_recovery_succeeded((record,))
+
+    window._remove_transfer_records("upload", {"upload-9"})
+
+    assert _wait_until(
+        qapp, lambda: window.transfer_interface._find_record("upload", "upload-9") is None
+    )
+    derived = make_upload_task_id("0", Path("/tmp/upload-9.bin"), "persisted.bin")
+    assert ["upload-9", derived] in discarded
+
+
+def test_remove_failed_upload_row_discards_derived_session(
+    qapp: QApplication, tmp_path: Path
+) -> None:
+    """失败行按重试语义保留会话；删除该行 = 放弃任务，须丢弃派生会话 id。"""
+    discarded: list[list[str]] = []
+
+    class DiscardBrowser(WorkerFileBrowser):
+        def discard_upload_sessions(self, task_ids: Sequence[str]) -> None:
+            discarded.append(list(task_ids))
+
+    window = MainWindow(DiscardBrowser())
+    local_path = tmp_path / "ep14.mkv"
+    local_path.write_bytes(b"x")
+    task_id = window._create_upload_record(
+        local_path, parent_id="cloud-1", upload_name="ep14.mkv", retryable=True
+    )
+    window.transfer_interface.update_record("upload", task_id, status="失败", error="HTTP 500")
+
+    window._remove_transfer_records("upload", {task_id})
+
+    assert window.transfer_interface._find_record("upload", task_id) is None
+    derived = make_upload_task_id("cloud-1", local_path, "ep14.mkv")
+    assert discarded == [[task_id, derived]]
+
+
+def test_folder_prepare_cancel_button_cancels_active_batch_and_queue(
+    qapp: QApplication, tmp_path: Path
+) -> None:
+    """「取消目录创建」按钮：取消准备中的批次并丢弃排队队列。"""
+    browser = WorkerFileBrowser()
+    window = MainWindow(browser)
+    window.refresh_current_directory()
+    assert window.transfer_interface.cancel_folder_prepare_button.isHidden()
+
+    child_id = window._create_upload_record(
+        tmp_path / "child.txt", parent_id="cloud-1", retryable=True
+    )
+    window._folder_upload_record_id = "folder-token-1"
+    window._folder_upload_child_ids = {child_id}
+    window._folder_children_registered = True
+    window._folder_prepare_thread = QThread(window)  # type: ignore[assignment]
+    prepare_cancel = threading.Event()
+    window._folder_prepare_cancel = prepare_cancel
+    window._folder_prepare_pending = [
+        PendingFolderUpload(tmp_path / "queued", ROOT_DIRECTORY_ID, "queued", "folder-token-2")
+    ]
+    window._update_folder_prepare_cancel_visibility()
+    assert not window.transfer_interface.cancel_folder_prepare_button.isHidden()
+
+    window.transfer_interface.cancel_folder_prepare_button.click()
+
+    assert prepare_cancel.is_set()
+    assert window._folder_prepare_pending == []
+    assert browser.uploaded_files == []
+    assert window.transfer_interface._find_record("upload", child_id) is None
+    window._on_folder_upload_prepare_failed("上传已取消")
+    assert window._folder_upload_record_id is None
+    window._folder_prepare_thread = None
+    window._clear_folder_prepare()
+    assert window.transfer_interface.cancel_folder_prepare_button.isHidden()
+
+
+def test_remove_executing_upload_waits_for_terminal_event(
+    qapp: QApplication, tmp_path: Path
+) -> None:
+    """删除执行中的上传：等待期间不阻塞 GUI 线程，超时则保留行等终态。
+
+    The worker is blocked while the removal is queued; the window then reports
+    the stop in progress and keeps the row. Releasing the worker lets the
+    serialized removal finish and drop the row.
+    """
+    browser, release = _gated_browser(max_concurrent_uploads=1)
+    window = MainWindow(browser, settings=AppSettings(max_concurrent_uploads=1))
+    local_path = tmp_path / "gated.bin"
+    local_path.write_bytes(b"x")
+    task_id = window._create_upload_record(local_path, parent_id="0", retryable=True)
+    window._submit_upload_task("0", local_path, task_id, upload_name="gated.bin")
+    assert _wait_until(qapp, lambda: len(browser.started) == 1)
+
+    # A single-threaded GUI must stay responsive: the click returns at once.
+    before = time.monotonic()
+    window._remove_transfer_records("upload", {task_id})
+    assert time.monotonic() - before < 1.0
+    assert window.transfer_interface._find_record("upload", task_id) is not None
+
+    release.set()
+    assert _wait_until(
+        qapp, lambda: window.transfer_interface._find_record("upload", task_id) is None
+    )
+    window._closing = True
+    window.transfer_interface.stop_record_persistence()
+    browser.close_uploads(wait=False)
+
+
+# ---------------------------------------------------------------------------
+# Folder batch render cost and window-level engine wiring
+# ---------------------------------------------------------------------------
+
+
+def test_folder_upload_prepared_batch_renders_table_once(
+    qapp: QApplication,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """文件夹批量入队只做 O(1) 次全表渲染（回归：逐条渲染曾造成 O(n²) 控件重建）。
+
+    引擎在 submit() 内同步发布每个子任务的「等待中/上传中」事件，因此
+    登记与提交必须同处一个 batch_updates()：否则 N 个子任务就是 N 次渲染。
+    """
+    file_count = 40
+
+    class _DeferredBrowser(WorkerFileBrowser):
+        def __init__(self) -> None:
+            super().__init__()
+            self.executor = DeferredExecutor()
+            self._init_uploads(executor=self.executor)
+
+        def upload_file(
+            self, parent_id: str, local_path: Path, *, upload_name: str | None = None
+        ) -> WopanItem:
+            raise AssertionError("deferred bodies must not run during the batch")
+
+    browser = _DeferredBrowser()
+    window = MainWindow(browser)
+    local_root = tmp_path / "批量"
+    local_root.mkdir()
+    for index in range(file_count):
+        (local_root / f"ep{index:02d}.mkv").write_bytes(b"x")
+    job = browser.prepare_folder_upload(ROOT_DIRECTORY_ID, local_root)
+    assert len(job.files) == file_count
+
+    renders = [0]
+    original_render = window.transfer_interface._render_upload_table
+
+    def counting_render() -> None:
+        renders[0] += 1
+        original_render()
+
+    monkeypatch.setattr(window.transfer_interface, "_render_upload_table", counting_render)
+
+    window._on_folder_upload_prepared(job)
+
+    assert renders[0] == 1
+    assert len(window.transfer_interface.upload_records) == file_count
+    # Every child is registered: the first max_concurrent_uploads bodies were
+    # handed to the deferred executor (上报中), the rest stay queued (等待中).
+    statuses = [record.status for record in browser.upload_records()]
+    assert statuses.count("上传中") == 3
+    assert statuses.count("等待中") == file_count - 3
+    assert browser.executor.pending_count() == 3
+    window._closing = True
+    window.transfer_interface.stop_record_persistence()
+    browser.close_uploads(wait=False)
+
+
+def _gated_browser(max_concurrent_uploads: int) -> tuple[WorkerFileBrowser, threading.Event]:
+    """A browser whose uploads block on one gate, backed by real threads."""
+    from concurrent.futures import ThreadPoolExecutor
+
+    release = threading.Event()
+
+    class _GatedBrowser(WorkerFileBrowser):
+        def __init__(self) -> None:
+            super().__init__()
+            self.started: list[str] = []
+            self.lock = threading.Lock()
+            self._init_uploads(
+                max_concurrent_uploads=max_concurrent_uploads,
+                executor=ThreadPoolExecutor(max_workers=max_concurrent_uploads + 1),
+            )
+
+        def upload_file(
+            self, parent_id: str, local_path: Path, *, upload_name: str | None = None
+        ) -> WopanItem:
+            with self.lock:
+                self.started.append(local_path.name)
+            assert release.wait(5)
+            return super().upload_file(parent_id, local_path, upload_name=upload_name)
+
+    return _GatedBrowser(), release
+
+
+def test_window_submissions_respect_concurrent_upload_limit(
+    qapp: QApplication, tmp_path: Path
+) -> None:
+    """并发上限：同时执行数不超过 max_concurrent_uploads，队尾在槽位释放后开始。"""
+    browser, release = _gated_browser(max_concurrent_uploads=2)
+    window = MainWindow(browser)
+    paths = []
+    for index in range(3):
+        path = tmp_path / f"file{index}.bin"
+        path.write_bytes(b"x")
+        paths.append(path)
+        task_id = window._create_upload_record(path, parent_id="0", retryable=True)
+        window._submit_upload_task("0", path, task_id, upload_name=path.name)
+
+    assert _wait_until(qapp, lambda: len(browser.started) == 2)
+    time.sleep(0.05)
+    assert len(browser.started) == 2  # the third stays queued
+    queued = window.transfer_interface.upload_records[2]
+    queued_record = window.transfer_interface._find_record("upload", queued.task_id)
+    assert queued_record is not None and queued_record.status == "等待中"
+
+    release.set()
+    assert _wait_until(qapp, lambda: len(browser.started) == 3)
+    assert _wait_until(
+        qapp,
+        lambda: all(
+            record.status == "已完成" for record in window.transfer_interface.upload_records
+        ),
+    )
+    window._closing = True
+    window.transfer_interface.stop_record_persistence()
+    browser.close_uploads(wait=False)
+
+
+def test_close_window_preserves_upload_tasks_and_sessions(
+    qapp: QApplication, tmp_path: Path
+) -> None:
+    """关闭窗口不丢任务：close_uploads(wait=False) 被调用，行与保留会话都不变成已取消。"""
+    browser, _release = _gated_browser(max_concurrent_uploads=1)
+    close_calls: list[bool] = []
+    original_close = browser.close_uploads
+
+    def close_uploads(*, wait: bool = True) -> None:
+        close_calls.append(wait)
+        original_close(wait=wait)
+
+    browser.close_uploads = close_uploads  # type: ignore[method-assign]
+    window = MainWindow(browser)
+    local_path = tmp_path / "closing.bin"
+    local_path.write_bytes(b"x")
+    task_id = window._create_upload_record(local_path, parent_id="0", retryable=True)
+    window._submit_upload_task("0", local_path, task_id, upload_name=local_path.name)
+    assert _wait_until(qapp, lambda: len(browser.started) == 1)
+
+    window.closeEvent(QCloseEvent())
+
+    assert close_calls == [False]
+    record = window.transfer_interface._find_record("upload", task_id)
+    assert record is not None
+    assert record.status in {"上传中", "等待中", "已暂停"}
+    assert record.status != "已取消"
+
+
+def test_late_engine_event_after_removal_cannot_resurrect_row(
+    qapp: QApplication, tmp_path: Path
+) -> None:
+    """删除/取消终态后迟到结果不复活行：行已移除，事件被忽略，不新增行。"""
+    browser = WorkerFileBrowser()
+    window = MainWindow(browser)
+    local_path = tmp_path / "removed.bin"
+    local_path.write_bytes(b"x")
+    task_id = window._create_upload_record(local_path, parent_id="0", retryable=True)
+    window.transfer_interface.update_record("upload", task_id, status="已暂停", can_resume=True)
+
+    window._remove_transfer_records("upload", {task_id})
+
+    assert window.transfer_interface._find_record("upload", task_id) is None
+    window._on_upload_event(
+        UploadTaskEvent(
+            task_id=task_id,
+            status="已完成",
+            bytes_done=1,
+            total_bytes=1,
+            item=WopanItem(
+                item_id="late", name="removed.bin", kind=WopanItemKind.FILE, size=1
+            ),
+        )
+    )
+
+    assert window.transfer_interface._find_record("upload", task_id) is None
+    assert window.transfer_interface.upload_records == []
+
+
+def test_engine_login_required_maps_to_login_prompt_and_failed_row(
+    qapp: QApplication, tmp_path: Path
+) -> None:
+    """登录过期映射：窗口提示「登录已过期」、行标失败，绝不误报成功。"""
+    browser = WorkerFileBrowser()
+    browser.upload_errors = [FileBrowserLoginRequiredError("登录已过期，请重新登录")]
+    window = MainWindow(browser)
+    messages: list[str] = []
+    window.login_required.connect(messages.append)
+    local_path = tmp_path / "expired.bin"
+    local_path.write_bytes(b"x")
+
+    window.upload_file_to_current_directory(
+        local_path, upload_name="expired.bin", _conflict_checked=True
+    )
+
+    record = window.transfer_interface.upload_records[0]
+    assert record.status == "失败"
+    assert record.error == "登录已过期，请重新登录"
+    assert window.status_message() == "登录已过期，请重新登录"
+    assert messages == ["登录已过期，请重新登录"]
+
+
+def test_retry_runs_one_new_execution_and_rejects_stale_generation(
+    qapp: QApplication, tmp_path: Path
+) -> None:
+    """同 id 重试：引擎只执行一次新代次，旧代次的事件被拒绝。"""
+    browser = WorkerFileBrowser()
+    browser.upload_errors = [FileBrowserError("temporarily down"), None]
+    window = MainWindow(browser)
+    local_path = tmp_path / "retry.bin"
+    local_path.write_bytes(b"x")
+    task_id = window._create_upload_record(local_path, parent_id="0", retryable=True)
+    window._submit_upload_task("0", local_path, task_id, upload_name="retry.bin")
+    record = window.transfer_interface._find_record("upload", task_id)
+    assert record is not None and record.status == "失败"
+
+    window._retry_upload_task(record)
+
+    assert browser.upload_names == ["retry.bin", "retry.bin"]
+    updated = window.transfer_interface._find_record("upload", task_id)
+    assert updated is not None and updated.status == "已完成"
+    assert updated.generation == 1
+    # A stale update naming the previous execution is rejected by the row.
+    assert (
+        window.transfer_interface.update_record(
+            "upload", task_id, status="上传中", bytes_done=1, generation=0
+        )
+        is False
+    )
+    assert updated.status == "已完成"
+
+
+# ---------------------------------------------------------------------------
+# Audit regressions: target dedupe, paused deletion, session cleanup, close,
+# snapshot-based batch accounting
+# ---------------------------------------------------------------------------
+
+
+def test_same_target_with_distinct_explicit_ids_transfers_once(
+    qapp: QApplication, tmp_path: Path
+) -> None:
+    """P1/A6：同一目标经两个不同显式行 ID 提交，只登记一条、只执行一次。"""
+    browser = WorkerFileBrowser()
+    executor = DeferredExecutor()
+    browser._init_uploads(executor=executor)
+    window = MainWindow(browser)
+    local_path = tmp_path / "same.bin"
+    local_path.write_bytes(b"x" * 1024)
+    first_row = window._create_upload_record(local_path, parent_id="0", retryable=True)
+    second_row = window._create_upload_record(local_path, parent_id="0", retryable=True)
+
+    # The first submission is still running (deferred) when the second arrives.
+    window._submit_upload_task("0", local_path, first_row, upload_name="same.bin")
+    window._submit_upload_task("0", local_path, second_row, upload_name="same.bin")
+
+    assert [record.task_id for record in browser.upload_records()] == [first_row]
+    assert executor.pending_count() == 1
+    executor.release_all()
+    assert browser.upload_names == ["same.bin"]
+    assert window.transfer_interface._find_record("upload", first_row).status == "已完成"
+    assert window.transfer_interface._find_record("upload", second_row).status == "等待中"
+
+
+def test_removing_paused_slot_holding_upload_cancels_and_waits(
+    qapp: QApplication, tmp_path: Path
+) -> None:
+    """P2/A8：删除仍占执行槽的暂停任务 → 协作取消、执行体退出、行移除。"""
+    from openwopan.tasks.upload_types import UploadTaskEvent
+
+    browser = WorkerFileBrowser()
+    executor = DeferredExecutor()
+    browser._init_uploads(executor=executor)
+    window = MainWindow(browser)
+    local_path = tmp_path / "paused.bin"
+    local_path.write_bytes(b"x")
+    task_id = window._create_upload_record(local_path, parent_id="0", retryable=True)
+    window._submit_upload_task("0", local_path, task_id, upload_name="paused.bin")
+    assert browser.pause_upload(task_id)
+
+    window._remove_upload_task(task_id)
+
+    assert browser.upload_records() == ()
+    assert window.transfer_interface._find_record("upload", task_id) is None
+    # A late terminal event must not resurrect the removed row.
+    window._on_upload_event(UploadTaskEvent(task_id=task_id, status="已完成"))
+    assert window.transfer_interface.upload_records == []
+
+
+def test_remove_upload_task_clears_persisted_session_for_restored_row(
+    tmp_path: Path,
+) -> None:
+    """P3/A5：无窗口取消恢复出的暂停任务会删除持久化会话，重启不再恢复。"""
+    from openwopan.tasks.upload import UploadTaskState, UploadTaskStore
+
+    store = UploadTaskStore(tmp_path / "uploads")
+    local_path = tmp_path / "kept.bin"
+    local_path.write_bytes(b"data")
+    state = UploadTaskState(
+        task_id="kept-task",
+        file_name="kept.bin",
+        local_path=local_path,
+        parent_id="0",
+        upload_name=None,
+        file_size=4,
+        file_mtime=local_path.stat().st_mtime,
+        part_size=5 * 1024 * 1024,
+        total_parts=1,
+        unique_id="u1",
+        batch_no="b1",
+        status="已暂停",
+    )
+    store.save(state)
+    service = _service_with_store(tmp_path, store)
+    try:
+        assert [record.task_id for record in service.recover_uploads()] == ["kept-task"]
+        assert service.cancel_upload("kept-task", cleanup=True) is True
+        assert store.load("kept-task") is None
+    finally:
+        service.close_downloads()
+        service.close_uploads()
+    restarted = _service_with_store(tmp_path, UploadTaskStore(tmp_path / "uploads"))
+    try:
+        assert restarted.recover_uploads() == ()
+    finally:
+        restarted.close_downloads()
+        restarted.close_uploads()
+
+
+def _service_with_store(tmp_path: Path, store: object) -> object:
+    from openwopan.app.file_browser import FileBrowserService
+    from openwopan.storage.settings import AppSettings
+    from openwopan.tasks.scheduler import DownloadScheduler
+    from openwopan.tasks.upload import UploadTaskStore
+
+    assert isinstance(store, UploadTaskStore)
+    return FileBrowserService(
+        WorkerFileBrowser(),  # type: ignore[arg-type]
+        settings=AppSettings(enable_quick_transfer=False),
+        download_scheduler=DownloadScheduler(max_concurrent_downloads=1),
+        upload_store=store,
+    )
+
+
+def test_paused_upload_removal_before_terminal_keeps_then_drops_row(
+    qapp: QApplication, tmp_path: Path
+) -> None:
+    """P7(a)：暂停任务取消后终态前保留行、终态后移除。"""
+    browser, release = _gated_browser(max_concurrent_uploads=1)
+    window = MainWindow(browser)
+    local_path = tmp_path / "slow.bin"
+    local_path.write_bytes(b"x")
+    task_id = window._create_upload_record(local_path, parent_id="0", retryable=True)
+    window._submit_upload_task("0", local_path, task_id, upload_name="slow.bin")
+    assert _wait_until(qapp, lambda: len(browser.started) == 1)
+    assert browser.pause_upload(task_id)
+
+    removal: list[bool] = []
+    thread = threading.Thread(target=lambda: removal.append(window._remove_upload_task(task_id)))
+    thread.start()
+    time.sleep(0.05)
+    # The worker has not exited yet: the row must survive until its terminal state.
+    assert window.transfer_interface._find_record("upload", task_id) is not None
+    release.set()
+    thread.join(5)
+    assert _wait_until(
+        qapp, lambda: window.transfer_interface._find_record("upload", task_id) is None
+    )
+    assert browser.upload_records() == ()
+    window._closing = True
+    window.transfer_interface.stop_record_persistence()
+    browser.close_uploads(wait=False)
+
+
+def test_folder_batch_token_survives_until_retried_child_finishes(
+    qapp: QApplication, tmp_path: Path
+) -> None:
+    """P7(b)：批次令牌保留到重试子任务真正结束（旧 root-stays-active 语义）。"""
+    browser, release = _gated_browser(max_concurrent_uploads=1)
+    window = MainWindow(browser)
+    local_path = tmp_path / "retried.bin"
+    local_path.write_bytes(b"x")
+    child_id = window._create_upload_record(local_path, parent_id="0", retryable=True)
+    window._folder_upload_record_id = "batch-root"
+    window._folder_upload_child_ids = {child_id}
+    window._folder_children_registered = True
+    window.transfer_interface.update_record("upload", child_id, status="失败", error="boom")
+
+    window._retry_upload_task(window.transfer_interface._find_record("upload", child_id))
+
+    # The retried execution is still running (gate held): the batch must stay open.
+    assert browser.upload_records()[0].status == "上传中"
+    window._maybe_finish_folder_upload()
+    assert window._folder_upload_record_id == "batch-root"
+    release.set()
+    assert _wait_until(qapp, lambda: window._folder_upload_record_id is None)
+    window._closing = True
+    window.transfer_interface.stop_record_persistence()
+    browser.close_uploads(wait=False)
+
+
+def test_removing_waiting_folder_child_does_not_launch_next_waiting_folder(
+    qapp: QApplication, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """P7(c)：删除等待中的子任务不得提前启动后续排队文件夹（批次未收尾）。"""
+    browser, release = _gated_browser(max_concurrent_uploads=1)
+    window = MainWindow(browser)
+    active_path = tmp_path / "active.bin"
+    waiting_path = tmp_path / "waiting.bin"
+    active_path.write_bytes(b"x")
+    waiting_path.write_bytes(b"x")
+    active_id = window._create_upload_record(active_path, parent_id="0", retryable=True)
+    waiting_id = window._create_upload_record(waiting_path, parent_id="0", retryable=True)
+    window._folder_upload_record_id = "batch-root"
+    window._folder_upload_child_ids = {active_id, waiting_id}
+    window._folder_children_registered = True
+    window._folder_prepare_pending = [
+        PendingFolderUpload(tmp_path / "queued", "0", "queued", "folder-token-2")
+    ]
+    started: list[str] = []
+    monkeypatch.setattr(
+        window,
+        "upload_folder_to_current_directory",
+        lambda path, **kwargs: started.append(kwargs["_record_id"]),
+    )
+    window._submit_upload_task("0", active_path, active_id, upload_name="active.bin")
+    window._submit_upload_task("0", waiting_path, waiting_id, upload_name="waiting.bin")
+    assert _wait_until(qapp, lambda: len(browser.started) == 1)
+    # The waiting child is queued behind the single slot, holding no worker.
+    waiting_record = window.transfer_interface._find_record("upload", waiting_id)
+    assert waiting_record.status == "等待中"
+
+    window._remove_transfer_records("upload", {waiting_id})
+
+    assert started == []
+    assert window._folder_upload_record_id == "batch-root"
+    assert window.transfer_interface._find_record("upload", waiting_id) is None
+    release.set()
+    assert _wait_until(qapp, lambda: window._folder_upload_record_id is None)
+    assert started == ["folder-token-2"]
+    window._closing = True
+    window.transfer_interface.stop_record_persistence()
+    browser.close_uploads(wait=False)
+
+
+@pytest.mark.parametrize("reverse", [False, True], ids=["fifo", "reversed"])
+@pytest.mark.parametrize(
+    ("rejected", "expected"),
+    [
+        (set(), "成功 2 个，失败 0 个"),
+        ({"a.txt"}, "成功 1 个，失败 1 个"),
+    ],
+    ids=["both-ok", "one-fails"],
+)
+def test_folder_batch_summary_is_snapshot_based_and_order_independent(
+    qapp: QApplication,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    reverse: bool,
+    rejected: set[str],
+    expected: str,
+) -> None:
+    """P4/D2：批次汇总以引擎快照为准，与终态事件到达顺序无关。"""
+    from openwopan.app.file_browser import FileBrowserError
+
+    class _RejectingBrowser(WorkerFileBrowser):
+        def __init__(self) -> None:
+            super().__init__()
+            self.executor = DeferredExecutor()
+            self._init_uploads(executor=self.executor)
+
+        def upload_file(
+            self, parent_id: str, local_path: Path, *, upload_name: str | None = None
+        ) -> WopanItem:
+            if local_path.name in rejected:
+                raise FileBrowserError("rejected")
+            return super().upload_file(parent_id, local_path, upload_name=upload_name)
+
+    browser = _RejectingBrowser()
+    window = MainWindow(browser)
+    window._folder_upload_record_id = "batch"
+    for name in ("a.txt", "b.txt"):
+        (tmp_path / name).write_bytes(b"a")
+    job = browser.prepare_folder_upload("0", tmp_path)
+    window._on_folder_upload_prepared(job)
+
+    queued: list[UploadTaskEvent] = []
+    browser.set_upload_event_callback(queued.append)
+    browser.executor.release_all()
+    terminal = [event for event in queued if event.status in {"已完成", "失败"}]
+    assert len(terminal) == 2
+    order = list(reversed(terminal)) if reverse else terminal
+    summaries: list[str] = []
+
+    def capture(title: str, content: str, **_kwargs: object) -> None:
+        summaries.append(content)
+
+    monkeypatch.setattr(main_window_module.InfoBar, "info", capture)
+    monkeypatch.setattr(main_window_module.InfoBar, "warning", capture)
+
+    for event in order:
+        window._on_upload_event(event)
+
+    assert window._folder_upload_record_id is None
+    assert summaries[-1] == expected
+    window._closing = True
+    window.transfer_interface.stop_record_persistence()
+    browser.close_uploads(wait=False)

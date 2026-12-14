@@ -10,6 +10,7 @@ from PySide6.QtCore import Qt, QThread
 from PySide6.QtGui import QCloseEvent
 from PySide6.QtWidgets import QAbstractItemView, QApplication, QDialog, QFrame
 from qfluentwidgets import TableWidget
+from upload_engine_double import EngineBackedUploads
 
 import openwopan.ui.main_window as main_window_module
 from openwopan.app.file_browser import FileBrowserError, FileBrowserLoginRequiredError
@@ -48,7 +49,7 @@ def _sync_main_window_threads(sync_threads: None) -> None:
     """Keep legacy synchronous MainWindow assertions deterministic."""
 
 
-class FakeFileBrowser:
+class FakeFileBrowser(EngineBackedUploads):
     def __init__(self) -> None:
         self.requested_parent_ids: list[str] = []
         self.created_folders: list[tuple[str, str]] = []
@@ -64,6 +65,7 @@ class FakeFileBrowser:
         self.restored_delete_nos: list[tuple[str, ...]] = []
         self.purged_delete_nos: list[tuple[str, ...]] = []
         self.emptied_recycle_bin = False
+        self._init_uploads()
         self.items_by_parent = {
             ROOT_DIRECTORY_ID: [
                 WopanItem(
@@ -159,6 +161,7 @@ class FakeFileBrowser:
         item: WopanItem,
         local_path: Path,
         progress_callback: object | None = None,
+        **_kwargs: object,
     ) -> None:
         self.downloaded_items.append((item.item_id, local_path))
 
@@ -233,6 +236,7 @@ class LoginExpiredFileBrowser:
         item: WopanItem,
         local_path: Path,
         progress_callback: object | None = None,
+        **_kwargs: object,
     ) -> None:
         raise FileBrowserLoginRequiredError("登录已过期，请重新登录")
 
@@ -302,6 +306,7 @@ class ProgressFileBrowser(FakeFileBrowser):
         item: WopanItem,
         local_path: Path,
         progress_callback: object | None = None,
+        **_kwargs: object,
     ) -> None:
         self.downloaded_items.append((item.item_id, local_path))
         if callable(progress_callback):
@@ -315,6 +320,7 @@ class FailingDownloadFileBrowser(FakeFileBrowser):
         item: WopanItem,
         local_path: Path,
         progress_callback: object | None = None,
+        **_kwargs: object,
     ) -> None:
         self.downloaded_items.append((item.item_id, local_path))
         raise FileBrowserError("network down")
@@ -981,7 +987,7 @@ def test_main_window_direct_upload_delegates_to_browser_and_refreshes(
     local_path.write_bytes(b"upload-content")
 
     window.refresh_current_directory()
-    window.upload_file_to_current_directory(local_path, run_in_background=False)
+    window.upload_file_to_current_directory(local_path)
 
     assert browser.uploaded_files == [(ROOT_DIRECTORY_ID, local_path)]
     assert browser.requested_parent_ids == [ROOT_DIRECTORY_ID, ROOT_DIRECTORY_ID, ROOT_DIRECTORY_ID]
@@ -1004,7 +1010,7 @@ def test_transfer_center_deletes_terminal_records(qapp: QApplication, tmp_path: 
     local_path.write_text("content")
 
     window.refresh_current_directory()
-    window.upload_file_to_current_directory(local_path, run_in_background=False)
+    window.upload_file_to_current_directory(local_path)
     window.transfer_interface.upload_table.selectRow(0)
     window.transfer_interface._request_delete_selected("upload")
 
@@ -1023,7 +1029,7 @@ def test_transfer_record_removal_clears_stale_selection(
     for index in range(3):
         local_path = tmp_path / f"upload-{index}.txt"
         local_path.write_text("content")
-        window.upload_file_to_current_directory(local_path, run_in_background=False)
+        window.upload_file_to_current_directory(local_path)
 
     interface = window.transfer_interface
     table = interface.upload_table
@@ -1230,7 +1236,7 @@ def test_main_window_upload_login_required_emits_signal(
     window = MainWindow(LoginExpiredFileBrowser())
     window.login_required.connect(messages.append)
 
-    window.upload_file_to_current_directory(local_path, run_in_background=False)
+    window.upload_file_to_current_directory(local_path)
 
     assert window.status_message() == "登录已过期，请重新登录"
     assert messages == ["登录已过期，请重新登录"]
@@ -1259,7 +1265,7 @@ def test_main_window_upload_reports_when_refresh_does_not_show_item(
     local_path.write_text("content")
 
     window.refresh_current_directory()
-    window.upload_file_to_current_directory(local_path, run_in_background=False)
+    window.upload_file_to_current_directory(local_path)
 
     assert browser.uploaded_files == [(ROOT_DIRECTORY_ID, local_path)]
     assert "刷新后未在当前目录看到" in window.status_message()

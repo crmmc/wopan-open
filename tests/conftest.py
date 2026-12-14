@@ -54,11 +54,6 @@ def sync_threads(monkeypatch: pytest.MonkeyPatch) -> None:
         "moveToThread",
         lambda self, thread: None,
     )
-    monkeypatch.setattr(
-        main_window_module.UploadWorker,
-        "moveToThread",
-        lambda self, thread: None,
-    )
 
 
 @pytest.fixture

@@ -42,6 +42,13 @@ from openwopan.tasks.upload import (
     scan_folder_tree,
     server_file_name,
 )
+from openwopan.tasks.upload_engine import UploadControl, UploadEngine
+from openwopan.tasks.upload_types import (
+    UploadLoginRequiredError,
+    UploadTaskEvent,
+    UploadTaskSnapshot,
+    UploadTaskSpec,
+)
 from openwopan.wopan.client import (
     ORIGIN,
     REFERER,
@@ -262,6 +269,8 @@ class FileBrowserService:
         download_event_callback: DownloadEventCallback | None = None,
         download_scheduler: DownloadScheduler | None = None,
         upload_store: UploadTaskStore | None = None,
+        upload_event_callback: Callable[[UploadTaskEvent], None] | None = None,
+        upload_engine: UploadEngine | None = None,
     ) -> None:
         self._client = client
         self._settings = settings or AppSettings()
@@ -273,6 +282,11 @@ class FileBrowserService:
         # None (legacy callers / tests) disables upload persistence;
         # the production factory injects a real store so uploads resume.
         self._upload_store = upload_store
+        self._upload_engine = upload_engine or UploadEngine(
+            execute=self._execute_upload,
+            max_concurrent_uploads=self._settings.max_concurrent_uploads,
+            on_event=upload_event_callback,
+        )
         self._http_client = http_client or httpx.Client(
             headers={"Origin": ORIGIN, "Referer": REFERER},
             follow_redirects=True,
@@ -310,6 +324,133 @@ class FileBrowserService:
     def set_download_event_callback(self, callback: DownloadEventCallback | None) -> None:
         """Attach the UI observer without exposing scheduler internals."""
         self._download_scheduler.set_event_callback(callback)
+
+    def set_upload_event_callback(self, callback: Callable[[UploadTaskEvent], None] | None) -> None:
+        """Attach the upload observer without exposing engine internals."""
+        self._upload_engine.set_event_callback(callback)
+
+    def submit_upload(
+        self,
+        parent_id: str,
+        local_path: Path,
+        upload_name: str | None = None,
+        *,
+        task_id: str | None = None,
+    ) -> str:
+        """Register one upload task and return its id.
+
+        Submissions are deduplicated by upload target, not by task id: the
+        window hands out a fresh row id per submission, so id-based dedupe
+        would upload the same file twice. While the target's task is
+        non-terminal its existing id is returned; after a terminal state a new
+        submission is an explicit retry and runs again. ``task_id`` pins an
+        existing row id (restored history rows) so events address that row.
+        """
+        if not parent_id:
+            raise FileBrowserError("目标文件夹不能为空")
+        if not local_path.name:
+            raise FileBrowserError("上传文件名称不能为空")
+        if not local_path.exists():
+            raise FileBrowserError("本地文件不存在")
+        if not local_path.is_file():
+            raise FileBrowserError("只能上传文件")
+        if upload_name is not None and not upload_name:
+            raise FileBrowserError("上传文件名称不能为空")
+        session_id = make_upload_task_id(parent_id, local_path, upload_name)
+        spec = UploadTaskSpec(
+            task_id=task_id or session_id,
+            parent_id=parent_id,
+            local_path=local_path,
+            upload_name=upload_name,
+            upload_task_id=session_id,
+        )
+        return self._upload_engine.submit(spec)
+
+    def pause_upload(self, task_id: str) -> bool:
+        """Pause one queued or executing upload task."""
+        return self._upload_engine.pause(task_id)
+
+    def resume_upload(self, task_id: str) -> bool:
+        """Resume a paused upload task, requeueing failed ones."""
+        return self._upload_engine.resume(task_id)
+
+    def cancel_upload(self, task_id: str, *, cleanup: bool = True) -> bool:
+        """Cancel one upload task; ``cleanup`` also drops its resume session.
+
+        Without a worker (e.g. a paused task restored in a fresh process) the
+        engine only forgets the in-memory registration, so the persisted
+        ``UploadTaskStore`` session must be deleted here as well; otherwise the
+        next start would recover the cancelled upload.
+        """
+        cancelled = self._upload_engine.cancel(task_id, cleanup=cleanup)
+        if cleanup:
+            self._discard_upload_session_for_task(task_id)
+        return cancelled
+
+    def remove_upload_task(self, task_id: str, *, timeout: float = 5.0) -> bool:
+        """Remove one task whether or not it still owns a worker.
+
+        Executing (paused included) tasks are cancelled and awaited before the
+        registration and its resume session are dropped. Returns False when the
+        worker did not exit in time; the registration is then kept so a late
+        terminal event still reaches its row.
+        """
+        session_id = ""
+        record_snapshot = None
+        for snapshot in self._upload_engine.records():
+            if snapshot.task_id == task_id:
+                session_id = snapshot.spec.upload_task_id
+                record_snapshot = snapshot
+                break
+        if self._upload_engine.discard(task_id) is None:
+            self._upload_engine.cancel(task_id, cleanup=True)
+            if self._upload_engine.has_worker(task_id) and not self._upload_engine.wait_worker_exit(
+                task_id, timeout
+            ):
+                return False
+            if self._upload_engine.discard(task_id) is None and self._upload_engine.has_worker(
+                task_id
+            ):
+                return False
+        if self._upload_store is not None:
+            candidates = {session_id, task_id}
+            if record_snapshot is not None:
+                candidates.add(
+                    make_upload_task_id(
+                        record_snapshot.spec.parent_id,
+                        record_snapshot.spec.local_path,
+                        record_snapshot.spec.upload_name,
+                    )
+                )
+            for candidate in candidates:
+                if candidate:
+                    self._upload_store.delete(candidate)
+        return task_id not in {record.task_id for record in self._upload_engine.records()}
+
+    def _discard_upload_session_for_task(self, task_id: str) -> None:
+        """Delete the persisted session belonging to one engine task id."""
+        if self._upload_store is None:
+            return
+        session_id = ""
+        for snapshot in self._upload_engine.records():
+            if snapshot.task_id == task_id:
+                session_id = snapshot.spec.upload_task_id
+                break
+        for candidate in {session_id, task_id}:
+            if candidate:
+                self._upload_store.delete(candidate)
+
+    def discard_upload_task(self, task_id: str) -> bool:
+        """Forget a non-executing upload registration so its id can be reused."""
+        return self._upload_engine.discard(task_id) is not None
+
+    def upload_records(self) -> tuple[UploadTaskSnapshot, ...]:
+        """Return engine-owned upload snapshots in submission order."""
+        return self._upload_engine.records()
+
+    def close_uploads(self, *, wait: bool = True) -> None:
+        """Close the upload engine; executing tasks keep their sessions."""
+        self._upload_engine.close(wait=wait)
 
     def submit_download(self, item: WopanItem, local_path: Path) -> str:
         """Resolve one file's download information and enqueue it."""
@@ -690,7 +831,7 @@ class FileBrowserService:
             )
         except FileBrowserUploadCancelledError:
             # 「暂停中关闭」的退出不丢会话：cancel 回调携带 preserve_session
-            # 标志（见 UploadWorker.request_abandon），分片留给下次启动续传，
+            # 标志（见 UploadControl.request_abandon），分片留给下次启动续传，
             # 会话状态归一为「已暂停」（was_active=False，重启后手动继续）；
             # 普通用户取消仍删除会话。
             if store is not None:
@@ -751,7 +892,7 @@ class FileBrowserService:
         cancel_requested: Callable[[], bool] | None,
         resume: UploadResumeContext | None,
     ) -> WopanItem:
-        """Call the client, degrading kwargs for backends without new parameters."""
+        """Call the protocol client with the one upload signature it exposes."""
         kwargs: dict[str, object] = {
             "upload_part_size_mb": self._settings.upload_part_size_mb,
             "max_upload_threads": self._settings.max_upload_threads,
@@ -765,29 +906,15 @@ class FileBrowserService:
             kwargs["cancel_requested"] = cancel_requested
         if resume is not None:
             kwargs["resume"] = resume
+
         try:
-            while True:
-                try:
-                    return self._call(
-                        lambda: self._client.upload_file(
-                            parent_id,
-                            local_path,
-                            **kwargs,  # type: ignore[arg-type]
-                        )
-                    )
-                except TypeError:
-                    drop_order = (
-                        "quick_transfer",
-                        "resume",
-                        "cancel_requested",
-                        "progress_callback",
-                    )
-                    for key in drop_order:
-                        if key in kwargs:
-                            del kwargs[key]
-                            break
-                    else:
-                        raise
+            return self._call(
+                lambda: self._client.upload_file(
+                    parent_id,
+                    local_path,
+                    **kwargs,  # type: ignore[arg-type]
+                )
+            )
         except httpx.HTTPStatusError as exc:
             status_code = exc.response.status_code
             LOGGER.warning("file_browser.upload_file.http_status_error status=%s", status_code)
@@ -974,6 +1101,24 @@ class FileBrowserService:
 
         return record_part_result
 
+    def _execute_upload(
+        self,
+        spec: UploadTaskSpec,
+        control: UploadControl,
+        progress_callback: UploadProgressCallback,
+    ) -> WopanItem:
+        """Engine executor: run one blocking upload under its control hook."""
+        try:
+            return self.upload_file(
+                spec.parent_id,
+                spec.local_path,
+                upload_name=spec.upload_name,
+                progress_callback=progress_callback,
+                cancel_requested=control.cancel_hook,
+            )
+        except FileBrowserLoginRequiredError as exc:
+            raise UploadLoginRequiredError(str(exc)) from exc
+
     def recover_uploads(self) -> tuple[UploadTaskRecord, ...]:
         """Normalize persisted upload states after an application restart."""
         store = self._upload_store
@@ -998,6 +1143,19 @@ class FileBrowserService:
                 continue
             record = _upload_state_record(updated)
             records.append(replace(record, was_active=was_active))
+        # Register the recovered sessions with the engine as paused rows so
+        # pause/resume/cancel work without a window; nothing runs until the
+        # user resumes (or the window auto-resumes was_active rows).
+        self._upload_engine.recover(
+            UploadTaskSpec(
+                task_id=record.task_id,
+                parent_id=record.target_parent_id,
+                local_path=record.local_path,
+                upload_name=record.upload_name,
+                upload_task_id=record.task_id,
+            )
+            for record in records
+        )
         return tuple(records)
 
     def discard_upload_sessions(self, task_ids: Sequence[str]) -> None:
@@ -1302,6 +1460,7 @@ class FileBrowserService:
     def update_settings(self, settings: AppSettings) -> None:
         """Apply updated transfer settings to future operations."""
         self._download_scheduler.set_max_concurrent_downloads(settings.max_concurrent_downloads)
+        self._upload_engine.set_max_concurrent_uploads(settings.max_concurrent_uploads)
         self._settings = settings
 
     def download_records(self) -> tuple[DownloadTaskRecord, ...]:
