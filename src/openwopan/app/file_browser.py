@@ -1,12 +1,13 @@
 from __future__ import annotations
 
 import logging
+import threading
 import time
 import uuid
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, replace
 from pathlib import Path
-from typing import Protocol
+from typing import Protocol, cast
 
 import httpx
 
@@ -22,13 +23,16 @@ from openwopan.tasks.download import (
     download_url,
     make_download_task_id,
 )
+from openwopan.tasks.progress_hub import ProgressHub, ProgressSnapshot
 from openwopan.tasks.scheduler import (
     DownloadEventCallback as SchedulerEventCallback,
 )
 from openwopan.tasks.scheduler import (
     DownloadScheduler,
+    DownloadTaskEvent,
     DownloadTaskInput,
 )
+from openwopan.tasks.transfer_record import TERMINAL_TRANSFER_STATUSES
 from openwopan.tasks.upload import (
     UPLOAD_SESSION_MAX_AGE_SECONDS,
     FolderUploadJob,
@@ -275,18 +279,31 @@ class FileBrowserService:
         self._client = client
         self._settings = settings or AppSettings()
         self._download_store = download_store or DownloadTaskStore()
+        # Progress/status events are coalesced before they reach the GUI:
+        # one pending progress value per task, one global ~100 ms batch
+        # cadence, status transitions delivered immediately and in order.
+        self._event_lock = threading.Lock()
+        self._download_event_sink: DownloadEventCallback | None = download_event_callback
+        self._upload_event_sink: Callable[[UploadTaskEvent], None] | None = upload_event_callback
+        self._event_versions: dict[tuple[str, str], int] = {}
+        self._event_statuses: dict[tuple[str, str], str] = {}
+        self._closed_directions: set[str] = set()
+        self._progress_hub = ProgressHub(
+            self._deliver_progress_batch,
+            self._deliver_status,
+        )
         self._download_scheduler = download_scheduler or DownloadScheduler(
             max_concurrent_downloads=self._settings.max_concurrent_downloads,
-            on_event=download_event_callback,
         )
+        self._download_scheduler.set_event_callback(self._route_download_event)
         # None (legacy callers / tests) disables upload persistence;
         # the production factory injects a real store so uploads resume.
         self._upload_store = upload_store
         self._upload_engine = upload_engine or UploadEngine(
             execute=self._execute_upload,
             max_concurrent_uploads=self._settings.max_concurrent_uploads,
-            on_event=upload_event_callback,
         )
+        self._upload_engine.set_event_callback(self._route_upload_event)
         self._http_client = http_client or httpx.Client(
             headers={"Origin": ORIGIN, "Referer": REFERER},
             follow_redirects=True,
@@ -323,11 +340,96 @@ class FileBrowserService:
 
     def set_download_event_callback(self, callback: DownloadEventCallback | None) -> None:
         """Attach the UI observer without exposing scheduler internals."""
-        self._download_scheduler.set_event_callback(callback)
+        with self._event_lock:
+            self._download_event_sink = callback
 
     def set_upload_event_callback(self, callback: Callable[[UploadTaskEvent], None] | None) -> None:
         """Attach the upload observer without exposing engine internals."""
-        self._upload_engine.set_event_callback(callback)
+        with self._event_lock:
+            self._upload_event_sink = callback
+
+    def _record_event_position(self, direction: str, task_id: str, status: str) -> tuple[int, bool]:
+        """Stamp one event with its per-task version and detect a status change."""
+        key = (direction, task_id)
+        with self._event_lock:
+            changed = self._event_statuses.get(key) != status
+            self._event_statuses[key] = status
+            version = self._event_versions.get(key, 0) + 1
+            self._event_versions[key] = version
+        return version, changed
+
+    def _route_download_event(self, event: DownloadTaskEvent) -> None:
+        # No observer yet (headless service): skip the hub entirely instead of
+        # starting its worker thread for values nobody will read.
+        with self._event_lock:
+            if self._download_event_sink is None:
+                return
+        version, changed = self._record_event_position(
+            "download", event.task_id, event.status
+        )
+        terminal = event.status in TERMINAL_TRANSFER_STATUSES
+        snapshot = ProgressSnapshot(
+            direction="download",
+            task_id=event.task_id,
+            bytes_done=event.bytes_done,
+            total_bytes=event.total_bytes,
+            active_connections=event.active_connections,
+            version=version,
+            status=event.status,
+            error=event.error,
+            terminal=terminal,
+            payload=event,
+        )
+        if changed:
+            self._progress_hub.submit_status(snapshot)
+        elif not terminal:
+            self._progress_hub.submit_progress(snapshot)
+
+    def _route_upload_event(self, event: UploadTaskEvent) -> None:
+        with self._event_lock:
+            if self._upload_event_sink is None:
+                return
+        version, changed = self._record_event_position(
+            "upload", event.task_id, event.status
+        )
+        terminal = event.status in TERMINAL_TRANSFER_STATUSES
+        snapshot = ProgressSnapshot(
+            direction="upload",
+            task_id=event.task_id,
+            bytes_done=event.bytes_done,
+            total_bytes=event.total_bytes or None,
+            version=version,
+            status=event.status,
+            error=event.error,
+            terminal=terminal,
+            payload=event,
+        )
+        if changed:
+            self._progress_hub.submit_status(snapshot)
+        elif not terminal:
+            self._progress_hub.submit_progress(snapshot)
+
+    def _deliver_progress_batch(self, snapshots: list[ProgressSnapshot]) -> None:
+        for snapshot in snapshots:
+            self._deliver_event(snapshot)
+
+    def _deliver_status(self, snapshot: ProgressSnapshot) -> None:
+        self._deliver_event(snapshot)
+
+    def _deliver_event(self, snapshot: ProgressSnapshot) -> None:
+        payload = snapshot.payload
+        if payload is None:
+            return
+        if snapshot.direction == "download":
+            with self._event_lock:
+                download_sink = self._download_event_sink
+            if download_sink is not None:
+                download_sink(cast(DownloadTaskEvent, payload))
+            return
+        with self._event_lock:
+            upload_sink = self._upload_event_sink
+        if upload_sink is not None:
+            upload_sink(cast(UploadTaskEvent, payload))
 
     def submit_upload(
         self,
@@ -449,6 +551,15 @@ class FileBrowserService:
     def close_uploads(self, *, wait: bool = True) -> None:
         """Close the upload engine; executing tasks keep their sessions."""
         self._upload_engine.close(wait=wait)
+        self._close_hub_when_idle("upload", wait=wait)
+
+    def _close_hub_when_idle(self, direction: str, *, wait: bool) -> None:
+        """Stop the hub only once both transfer directions are closed."""
+        with self._event_lock:
+            self._closed_directions.add(direction)
+            if len(self._closed_directions) < 2:
+                return
+        self._progress_hub.close(wait=wait)
 
     def submit_download(self, item: WopanItem, local_path: Path) -> str:
         """Resolve one file's download information and enqueue it."""
@@ -525,6 +636,7 @@ class FileBrowserService:
     def close_downloads(self, *, wait: bool = True) -> None:
         """Close the download scheduler and its worker pool."""
         self._download_scheduler.close(wait=wait)
+        self._close_hub_when_idle("download", wait=wait)
 
     def _resolve_download_info(self, download_id: str) -> DownloadInfo:
         return self._call(lambda: self._client.get_download_info(download_id))

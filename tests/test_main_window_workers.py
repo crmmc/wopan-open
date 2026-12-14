@@ -9125,3 +9125,126 @@ def test_folder_batch_summary_is_snapshot_based_and_order_independent(
     window._closing = True
     window.transfer_interface.stop_record_persistence()
     browser.close_uploads(wait=False)
+
+
+def test_close_event_drops_pending_hub_batch_before_window_sink(
+    qapp: QApplication, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """关窗先同步摘 sink：hub 在途批次不得再调用窗口事件入口（T06/N2）。"""
+    import httpx
+
+    from openwopan.app import file_browser as file_browser_module
+    from openwopan.app.file_browser import FileBrowserService
+    from openwopan.tasks.download import DownloadResult
+    from openwopan.tasks.progress_hub import ProgressHub
+    from openwopan.tasks.scheduler import DownloadScheduler, DownloadTaskInput
+
+    class SlowHub(ProgressHub):
+        def __init__(self, on_progress_batch, on_status):
+            super().__init__(on_progress_batch, on_status, interval_seconds=30.0)
+
+    monkeypatch.setattr(file_browser_module, "ProgressHub", SlowHub)
+    release = threading.Event()
+    store = DownloadTaskStore(tmp_path / "downloads")
+
+    def executor(task, control, callbacks):
+        callbacks.progress(10, 100)
+        callbacks.progress(20, 100)
+        release.wait(5)
+        return DownloadResult("已完成", task.task_id, task.local_path)
+
+    scheduler = DownloadScheduler(max_concurrent_downloads=1, executor=executor)
+    service = FileBrowserService(
+        object(),  # type: ignore[arg-type]
+        download_store=store,
+        download_scheduler=scheduler,
+    )
+    window = MainWindow(service)
+    received: list[object] = []
+
+    def sink(event: object) -> None:
+        received.append(event)
+        window._receive_download_event(event)
+
+    service.set_download_event_callback(sink)
+    task = DownloadTaskInput(
+        task_id="n2-download",
+        file_name="n2.bin",
+        local_path=tmp_path / "n2.bin",
+        url="https://download.example.test/file",
+        download_id="fid-n2",
+        settings=AppSettings(enable_quick_transfer=False),
+        store=store,
+        http_client=httpx.Client(),
+    )
+    try:
+        scheduler.submit(task)
+        deadline = time.monotonic() + 5.0
+        while time.monotonic() < deadline:
+            if service._progress_hub.pending_count() >= 1:  # type: ignore[attr-defined]
+                break
+            time.sleep(0.002)
+        assert service._progress_hub.pending_count() >= 1  # type: ignore[attr-defined]
+        delivered_before_close = len(received)
+        assert delivered_before_close >= 2  # 等待中 + 下载中（状态立即送达）
+
+        event = QCloseEvent()
+        window.closeEvent(event)
+
+        # closeEvent 返回时 sink 已同步清空；30 秒节拍保证批次仍在途。
+        assert service._download_event_sink is None  # type: ignore[attr-defined]
+        assert service._upload_event_sink is None  # type: ignore[attr-defined]
+        time.sleep(0.2)
+        assert len(received) == delivered_before_close
+    finally:
+        release.set()
+        deadline = time.monotonic() + 5.0
+        while time.monotonic() < deadline:
+            qapp.processEvents()
+            if window._download_close_thread is None:
+                break
+            time.sleep(0.005)
+        qapp.processEvents()
+
+    assert event.isAccepted()
+    assert service._closed_directions == {"download", "upload"}  # type: ignore[attr-defined]
+
+
+def test_detach_file_browser_clears_event_sinks_before_closing_backend(
+    qapp: QApplication,
+) -> None:
+    """登出先摘 sink 再关旧后端：旧 hub 不得触碰已解绑的窗口（T06/N2）。"""
+
+    class _SinkRecordingBrowser(WorkerFileBrowser):
+        def __init__(self) -> None:
+            super().__init__()
+            self.download_sink: object | None = object()
+            self.upload_sink: object | None = object()
+            self.sinks_at_close: tuple[object | None, object | None] | None = None
+
+        def set_download_event_callback(self, callback: object) -> None:
+            self.download_sink = callback
+
+        def set_upload_event_callback(self, callback: object) -> None:
+            self.upload_sink = callback
+
+        def close_downloads(self, *, wait: bool = True) -> None:
+            self.sinks_at_close = (self.download_sink, self.upload_sink)
+
+        def close_uploads(self, *, wait: bool = True) -> None:
+            self.sinks_at_close = (self.download_sink, self.upload_sink)
+
+    browser = _SinkRecordingBrowser()
+    window = MainWindow(browser)
+    browser.set_download_event_callback(window._receive_download_event)
+
+    window.detach_file_browser()
+
+    deadline = time.monotonic() + 5.0
+    while time.monotonic() < deadline:
+        qapp.processEvents()
+        if browser.sinks_at_close is not None:
+            break
+        time.sleep(0.005)
+    assert browser.sinks_at_close == (None, None)
+    assert window._file_browser is None

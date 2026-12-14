@@ -970,11 +970,17 @@ def _download_with_ranges(
         if part.index in reusable or part.index in records_by_index
     }
     progress_lock = threading.Lock()
+    total_done = sum(part_progress.values())
 
     def report_part_progress(index: int, value: int) -> None:
+        # Running difference instead of summing every part per chunk: one
+        # report is O(1) even with the full part count in flight. The lock
+        # also serializes emission so totals cannot be reordered/regress.
+        nonlocal total_done
         with progress_lock:
+            total_done += value - part_progress.get(index, 0)
             part_progress[index] = value
-            _emit_progress(callbacks, sum(part_progress.values()), total_size)
+            _emit_progress(callbacks, total_done, total_size)
 
     executor = ThreadPoolExecutor(max_workers=max_workers)
     in_flight: dict[Future[PartResult], DownloadPart] = {}

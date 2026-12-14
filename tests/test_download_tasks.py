@@ -2359,3 +2359,101 @@ def test_download_url_persists_expected_sha256_from_caller(tmp_path: Path) -> No
     failed = store.load("t1")
     assert failed is not None
     assert failed.expected_sha256 == "0" * 64
+
+
+def test_part_retry_rewinds_total_while_another_part_resumes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """T06/N3：失败分片从片内 0 重下时回退其已报字节，另一分片按已存部分续传。
+
+    组合场景：part 0 第一次尝试读到 8 字节后连接中断（retry 从 0 重下该片）；
+    part 1 预置 8/16 字节的续传检查点，只请求剩余后缀。断言累计总量只回退
+    失败片已报的字节、随后重新增长到文件大小，且不出现负值或超过总量。
+    """
+    monkeypatch.setattr(download, "BYTES_PER_MB", 4)
+    monkeypatch.setattr(download, "DOWNLOAD_CHUNK_SIZE", 4)
+    monkeypatch.setattr(download.time, "sleep", lambda _seconds: None)
+    content = bytes(range(64))  # 4 个 16 字节分片
+    local_path = tmp_path / "retry-resume.bin"
+    store = DownloadTaskStore(tmp_path / "store")
+    state = DownloadTaskState(
+        task_id="t1", file_name=local_path.name, save_path=local_path, download_id="fid-1"
+    )
+    state.total_bytes = len(content)
+    state.part_size = 16
+    store.save(state)
+    partial = store.part_downloading_path("t1", 1)
+    partial.parent.mkdir(parents=True, exist_ok=True)
+    partial.write_bytes(content[16:24])
+    store.record_part(
+        "t1",
+        DownloadPartRecord(
+            index=1,
+            start=16,
+            end=31,
+            expected_size=16,
+            actual_size=8,
+            md5=hashlib.md5(content[16:24]).hexdigest(),
+            mtime_ns=partial.stat().st_mtime_ns,
+        ),
+    )
+    ranges: list[str] = []
+    part_zero_attempts = 0
+
+    class _InterruptedAfterEightBytes(httpx.SyncByteStream):
+        def __iter__(self):
+            yield content[0:4]
+            yield content[4:8]
+            raise httpx.ReadError("connection dropped")
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal part_zero_attempts
+        if request.method == "HEAD":
+            return httpx.Response(200, headers={"Content-Length": str(len(content))})
+        range_header = request.headers["Range"]
+        ranges.append(range_header)
+        start, end = _parse_range(range_header)
+        headers = {"Content-Range": f"bytes {start}-{end}/{len(content)}"}
+        if start == 0:
+            part_zero_attempts += 1
+            if part_zero_attempts == 1:
+                return httpx.Response(
+                    206, headers=headers, stream=_InterruptedAfterEightBytes()
+                )
+        return httpx.Response(206, headers=headers, content=content[start : end + 1])
+
+    values: list[int] = []
+    result = download_url(
+        httpx.Client(transport=httpx.MockTransport(handler)),
+        "https://download.example.test/file",
+        local_path,
+        settings=_range_settings(retries=1),
+        store=store,
+        task_id="t1",
+        file_name=local_path.name,
+        download_id="fid-1",
+        callbacks=DownloadCallbacks(
+            progress=lambda done, total: values.append(done)
+        ),
+        control=DownloadTaskControl(),
+    )
+
+    assert result.status == "已完成"
+    assert local_path.read_bytes() == content
+    assert _sha256_hex(local_path.read_bytes()) == _sha256_hex(content)
+    # 失败分片从片内 0 重下（同一 Range 请求两次）；续传分片只请求后缀。
+    assert part_zero_attempts == 2
+    assert ranges.count("bytes=0-15") == 2
+    assert "bytes=24-31" in ranges
+    assert "bytes=16-31" not in ranges
+    # 累计总量：初始 8（续传检查点）→ 16 后回退到 8 → 重新增长到 64。
+    assert values[-1] == len(content)
+    assert max(values) == len(content)
+    assert all(0 <= value <= len(content) for value in values)
+    drops = [
+        (previous, current)
+        for previous, current in zip(values, values[1:], strict=False)
+        if current < previous
+    ]
+    assert drops == [(16, 8)]
+    assert sorted(values[3:]) == values[3:]

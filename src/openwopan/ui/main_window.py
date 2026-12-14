@@ -3080,6 +3080,24 @@ class MainWindow(_MainWindowBase):
 
         self._render_items()
 
+    def _detach_event_sinks(self) -> None:
+        """Synchronously stop backend transfer events from reaching this window.
+
+        The service reads its sink under a lock at delivery time, so clearing
+        it here guarantees a still-pending hub batch is dropped instead of
+        emitting a Qt signal after the window starts tearing down. Called
+        before any close thread starts (window close, logout, re-login).
+        """
+        file_browser = self._file_browser
+        if file_browser is None:
+            return
+        set_download = getattr(file_browser, "set_download_event_callback", None)
+        if callable(set_download):
+            set_download(None)
+        set_upload = getattr(file_browser, "set_upload_event_callback", None)
+        if callable(set_upload):
+            set_upload(None)
+
     def closeEvent(self, event: QCloseEvent) -> None:
         """Stop active background work before the window destroys its threads."""
         # Cooperative-stop and quit every running thread first, then wait for
@@ -3087,6 +3105,10 @@ class MainWindow(_MainWindowBase):
         # would stack each THREAD_JOIN_TIMEOUT_MS on a pathological close.
         running: list[tuple[QThread, str, str | None]] = []
         self._closing = True
+        # 先同步摘掉事件 sink 再启动任何关闭线程：后台 hub 可能仍有一批待交付，
+        # 一旦在窗口销毁后调用 sink，`_receive_*_event` 仍会 emit Qt 信号。
+        # sink 在交付时读取且服务层加锁，清空后 hub 直接丢弃在途批次。
+        self._detach_event_sinks()
         self.transfer_interface.stop_speed_sampler()
         self.transfer_interface.stop_record_persistence()
         if self._folder_prepare_cancel is not None:
@@ -3329,6 +3351,8 @@ class MainWindow(_MainWindowBase):
             # 若继续运行，会与新调度器并发写同一批分片文件和 sqlite 行
             # （两者共享磁盘下载存储）。协作暂停并关闭旧调度器，未完成
             # 任务由新 backend 的恢复流程按持久化状态重新入队。
+            # 先同步摘 sink，旧 hub 的待交付批次不得再触碰本窗口。
+            self._detach_event_sinks()
             close_downloads = getattr(self._file_browser, "close_downloads", None)
             if callable(close_downloads):
                 try:
@@ -3608,6 +3632,8 @@ class MainWindow(_MainWindowBase):
         file_browser = self._file_browser
         LOGGER.info("main_window.detach.start has_backend=%s", file_browser is not None)
         if file_browser is not None:
+            # 先同步摘 sink：旧 hub 的待交付批次不得再触碰已解绑的窗口。
+            self._detach_event_sinks()
             close_downloads = getattr(file_browser, "close_downloads", None)
             close_uploads = getattr(file_browser, "close_uploads", None)
             if callable(close_downloads) or callable(close_uploads):
