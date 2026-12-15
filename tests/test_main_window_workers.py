@@ -1863,6 +1863,35 @@ def test_move_displayed_items_skips_while_busy(qapp: QApplication) -> None:
     _clear_task_busy(window, "move")
 
 
+def test_move_displayed_items_reports_batch_failure(qapp: QApplication) -> None:
+    class _MoveErrorBrowser(WorkerFileBrowser):
+        def move_items(self, items: Sequence[WopanItem], target_parent_id: str) -> None:
+            raise FileBrowserError("网络错误")
+
+    window = MainWindow(_MoveErrorBrowser())
+    window.refresh_current_directory()
+
+    window.move_displayed_items([0, 1], "target-folder")
+
+    assert window.status_message() == "移动失败：网络错误"
+    assert [item.name for item in window.displayed_items()] == ["Folder", "report.txt"]
+
+
+def test_move_displayed_items_maps_login_required(qapp: QApplication) -> None:
+    class _MoveLoginBrowser(WorkerFileBrowser):
+        def move_items(self, items: Sequence[WopanItem], target_parent_id: str) -> None:
+            raise FileBrowserLoginRequiredError("登录已过期，请重新登录")
+
+    messages: list[str] = []
+    window = MainWindow(_MoveLoginBrowser())
+    window.refresh_current_directory()
+    window.login_required.connect(messages.append)
+
+    window.move_displayed_items([0, 1], "target-folder")
+
+    assert messages == ["登录已过期，请重新登录"]
+
+
 def test_prompt_delete_items_previews_first_three_names(
     qapp: QApplication, stub_message_box
 ) -> None:
