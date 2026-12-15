@@ -7,6 +7,7 @@ import json
 import logging
 import mimetypes
 import time
+from collections import OrderedDict
 from collections.abc import Callable, Iterable, Sequence
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass
@@ -77,13 +78,17 @@ DEFAULT_UPLOAD_ZONE_URL = "https://tjupload.pan.wo.cn"
 BYTES_PER_MB = 1024 * 1024
 TOKEN_COOKIE_NAME = "WoCloud-Web-Token"
 PERSONAL_SPACE_TYPE = "0"
-PERSONAL_SEARCH_TYPE = "2"
+# Windows 客户端 SearchFileV3 个人空间 searchType（与个人空间类型同为 "0"）。
+PERSONAL_SEARCH_TYPE = "0"
 SEARCH_DEFAULT_PAGE_SIZE = 50
+SEARCH_CURSOR_CACHE_LIMIT = 32
 PERSONAL_FAMILY_ID = "0"
 DEFAULT_VIP_LEVEL = "0"
 BFF_STORAGE_PATH = "/api/bff/member/info/card/storage"
 WINDOWS_CLIENT_VERSION = "2.8.13"
 WINDOWS_PC_OS = "win"
+# Windows 渲染层请求拦截器固定携带 platform="4"；SearchFileV3 缺此头返回 1000。
+WINDOWS_PLATFORM = "4"
 QUICK_TRANSFER_API = "https://b.smartont.net:443/openapi/transfer/quickTransfer"
 # 官方客户端阈值：小于 3MB 的文件不做秒传探测，直接分片上传。
 QUICK_TRANSFER_MIN_FILE_SIZE = 3 * 1024 * 1024
@@ -116,6 +121,7 @@ class WopanClient:
             raise ValueError("cookie_header must not be empty")
         self._cookie_header = cookie_header
         self._access_token = _extract_token_from_cookie_header(cookie_header)
+        self._search_cursors: OrderedDict[tuple[str, int], tuple[int, int]] = OrderedDict()
         self._http_client = http_client or httpx.Client(
             headers={"Origin": ORIGIN, "Referer": REFERER},
             follow_redirects=True,
@@ -248,9 +254,14 @@ class WopanClient:
         *,
         body_extra: dict[str, Any] | None = None,
         accepted_codes: tuple[str, ...] = (),
+        extra_headers: dict[str, str] | None = None,
     ) -> dict[str, Any]:
         data = self._dispatch_wohome_payload(
-            key, param, body_extra=body_extra, accepted_codes=accepted_codes
+            key,
+            param,
+            body_extra=body_extra,
+            accepted_codes=accepted_codes,
+            extra_headers=extra_headers,
         )
         if not isinstance(data, dict):
             raise WopanResponseError("WoPan response DATA is not an object")
@@ -263,6 +274,7 @@ class WopanClient:
         *,
         body_extra: dict[str, Any] | None = None,
         accepted_codes: tuple[str, ...] = (),
+        extra_headers: dict[str, str] | None = None,
     ) -> Any:
         token_key = _wohome_crypto_key(self._access_token)
         now = int(time.time() * 1000)
@@ -284,11 +296,17 @@ class WopanClient:
             },
             "body": body,
         }
+        headers = {"Content-Type": "application/json", "Accesstoken": self._access_token}
+        if extra_headers is not None:
+            for name, value in extra_headers.items():
+                if name.lower() in ("content-type", "accesstoken"):
+                    continue
+                headers[name] = value
         return self._post_dispatch_payload(
             channel=CHANNEL_WOHOME,
             key=key,
             payload=payload,
-            headers={"Content-Type": "application/json", "Accesstoken": self._access_token},
+            headers=headers,
             decrypt_key=token_key,
             accepted_codes=accepted_codes,
         )
@@ -423,30 +441,60 @@ class WopanClient:
             page_no,
             page_size,
         )
+        dir_number = self._search_page_dir_number(keyword, page_size, page_no)
         data = self._dispatch_wohome(
-            "SearchFile",
+            "SearchFileV3",
             {
                 "searchType": PERSONAL_SEARCH_TYPE,
                 "keyWord": keyword,
                 "pageNo": page_no,
                 "pageSize": page_size,
+                "sortRule": 0,
+                "dirNumber": dir_number,
                 "clientId": CLIENT_ID,
             },
+            extra_headers={"platform": WINDOWS_PLATFORM},
         )
-        raw_items = data.get("personalResult") or []
+        raw_items = data.get("result") or []
         if not isinstance(raw_items, list):
-            raise WopanResponseError("SearchFile personalResult is not a list")
+            raise WopanResponseError("SearchFileV3 result is not a list")
         items: list[WopanItem] = []
         for raw_item in raw_items:
             if not isinstance(raw_item, dict):
-                raise WopanResponseError("SearchFile item is not an object")
+                raise WopanResponseError("SearchFileV3 item is not an object")
             items.append(_read_search_item(raw_item))
+        self._record_search_cursor(
+            keyword,
+            page_size,
+            page_no,
+            _read_search_dir_number(data.get("dirNumber")),
+        )
         LOGGER.info(
             "wopan.search_files.success keyword_length=%s item_count=%s",
             len(keyword),
             len(items),
         )
         return items
+
+    def _search_page_dir_number(self, keyword: str, page_size: int, page_no: int) -> int:
+        # Windows search sends the previous RSP.DATA.dirNumber for the next page.
+        cache_key = (keyword, page_size)
+        if page_no == 1:
+            self._search_cursors.pop(cache_key, None)
+            return 0
+        cursor = self._search_cursors.get(cache_key)
+        if cursor is None or cursor[0] != page_no - 1:
+            return 0
+        return cursor[1]
+
+    def _record_search_cursor(
+        self, keyword: str, page_size: int, page_no: int, dir_number: int
+    ) -> None:
+        cache_key = (keyword, page_size)
+        self._search_cursors.pop(cache_key, None)
+        self._search_cursors[cache_key] = (page_no, dir_number)
+        while len(self._search_cursors) > SEARCH_CURSOR_CACHE_LIMIT:
+            self._search_cursors.popitem(last=False)
 
     def get_directory_path(self, directory_id: str) -> list[tuple[str, str]]:
         """Resolve a directory id to its root-relative id/name path in one call."""
@@ -1639,24 +1687,30 @@ def _read_wopan_item(raw: dict[str, Any], fallback_parent_id: str) -> WopanItem:
     )
 
 
+def _read_search_dir_number(value: Any) -> int:
+    """Read the SearchFileV3 pagination cursor; malformed values fall back to 0."""
+    if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+        return 0
+    return value
+
+
 def _read_search_item(raw: dict[str, Any]) -> WopanItem:
     item_id = str(raw.get("id") or "")
     name = str(raw.get("fileName") or raw.get("name") or "")
     if not item_id:
-        raise WopanResponseError("SearchFile item missing id")
+        raise WopanResponseError("SearchFileV3 item missing id")
     if not name:
-        raise WopanResponseError("SearchFile item missing fileName")
-    # Live-verified (2026-09-29): SearchFile results carry an EMPTY `type` and
-    # only ever match files, so empty/absent type maps to FILE; "0" stays a
-    # folder for forward compatibility.
+        raise WopanResponseError("SearchFileV3 item missing fileName")
+    # SearchFileV3 items reuse the shared item fields; empty/absent `type`
+    # maps to FILE, while "0" stays a folder for forward compatibility.
     raw_type = _read_wopan_item_type(raw)
     if raw_type == "0":
         kind = WopanItemKind.FOLDER
     else:
         kind = WopanItemKind.FILE
-    size = _read_optional_int(raw.get("fileSize"))
+    size = _read_optional_int(raw.get("fileSize"), "SearchFileV3 item fileSize")
     if size is None:
-        size = _read_optional_int(raw.get("size"))
+        size = _read_optional_int(raw.get("size"), "SearchFileV3 item size")
     parent_id_value = raw.get("directoryId")
     return WopanItem(
         item_id=item_id,

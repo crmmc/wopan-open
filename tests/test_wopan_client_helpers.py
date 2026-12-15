@@ -583,6 +583,38 @@ def test_read_search_item_parses_sha256(
 
 
 @pytest.mark.parametrize(
+    ("raw_type", "expected_kind"),
+    [
+        ("", WopanItemKind.FILE),
+        ("1", WopanItemKind.FILE),
+        ("0", WopanItemKind.FOLDER),
+        (0, WopanItemKind.FOLDER),
+        (1, WopanItemKind.FILE),
+    ],
+)
+def test_read_search_item_maps_v3_fields(
+    raw_type: object, expected_kind: WopanItemKind
+) -> None:
+    raw: dict[str, object] = {
+        "id": "1",
+        "fileName": "n",
+        "fileSize": "2048",
+        "type": raw_type,
+        "fid": "fid-1",
+        "directoryId": "dir-1",
+        "createTime": "20261216010203",
+    }
+
+    item = client_module._read_search_item(raw)
+
+    assert item.kind is expected_kind
+    assert item.size == 2048
+    assert item.download_id == "fid-1"
+    assert item.parent_id == "dir-1"
+    assert item.updated_at == datetime(2026, 12, 16, 1, 2, 3)
+
+
+@pytest.mark.parametrize(
     ("value", "expected"),
     [
         (None, None),

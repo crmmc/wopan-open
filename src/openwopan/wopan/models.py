@@ -24,7 +24,7 @@ class WopanItem:
     download_id: str | None = None
     size: int | None = None
     updated_at: datetime | None = None
-    # Whole-file SHA256 advertised by QueryAllFiles/SearchFile; None when the
+    # Whole-file SHA256 advertised by QueryAllFiles/SearchFileV3; None when the
     # upstream response omits it (or carries an empty string).
     sha256: str | None = None
 

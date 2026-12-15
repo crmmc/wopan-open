@@ -96,6 +96,7 @@ def _success_response(data: object) -> httpx.Response:
 
 def _client_and_captured_params(
     responses: list[httpx.Response],
+    captured_headers: list[httpx.Headers] | None = None,
 ) -> tuple[WopanClient, list[tuple[str, dict[str, object]]]]:
     captured: list[tuple[str, dict[str, object]]] = []
     response_iter: Iterator[httpx.Response] = iter(responses)
@@ -104,6 +105,8 @@ def _client_and_captured_params(
         body = json.loads(request.content)
         assert body["header"]["channel"] == "wohome"
         assert request.headers["Accesstoken"] == TOKEN
+        if captured_headers is not None:
+            captured_headers.append(request.headers)
         key = str(body["header"]["key"])
         param = _decrypt_wohome_payload(body["body"]["param"])
         captured.append((key, param))
@@ -557,11 +560,12 @@ def test_copy_many_sends_one_request_with_dir_and_file_lists() -> None:
 
 
 def test_search_files_sends_request_and_maps_items() -> None:
+    captured_headers: list[httpx.Headers] = []
     client, captured = _client_and_captured_params(
         [
             _success_response(
                 {
-                    "personalResult": [
+                    "result": [
                         {
                             "id": "file-1",
                             "fileName": "report.txt",
@@ -578,26 +582,31 @@ def test_search_files_sends_request_and_maps_items() -> None:
                             "type": "0",
                         },
                     ],
-                    "familyResult": [],
+                    "dirNumber": 0,
+                    "total": 2,
                 }
             )
-        ]
+        ],
+        captured_headers=captured_headers,
     )
 
     items = client.search_files("report", page_no=2, page_size=10)
 
     assert captured == [
         (
-            "SearchFile",
+            "SearchFileV3",
             {
-                "searchType": "2",
+                "searchType": "0",
                 "keyWord": "report",
                 "pageNo": 2,
                 "pageSize": 10,
+                "sortRule": 0,
+                "dirNumber": 0,
                 "clientId": "1001000021",
             },
         )
     ]
+    assert captured_headers[0]["platform"] == "4"
     assert [item.name for item in items] == ["report.txt", "docs"]
     assert [item.kind for item in items] == [
         WopanItemKind.FILE,
@@ -610,19 +619,26 @@ def test_search_files_sends_request_and_maps_items() -> None:
     assert items[0].updated_at is None
 
 
-def test_search_files_returns_empty_list_without_personal_result() -> None:
-    client, captured = _client_and_captured_params([_success_response({})])
+@pytest.mark.parametrize(
+    "data",
+    [
+        {},
+        {"result": [], "dirNumber": 0, "total": 0},
+    ],
+)
+def test_search_files_returns_empty_list_without_results(data: dict[str, object]) -> None:
+    client, captured = _client_and_captured_params([_success_response(data)])
 
     items = client.search_files("nothing")
 
     assert items == []
-    assert captured[0][0] == "SearchFile"
+    assert captured[0][0] == "SearchFileV3"
 
 
-def test_search_files_rejects_non_list_personal_result() -> None:
-    client, _captured = _client_and_captured_params([_success_response({"personalResult": "nope"})])
+def test_search_files_rejects_non_list_result() -> None:
+    client, _captured = _client_and_captured_params([_success_response({"result": "nope"})])
 
-    with pytest.raises(WopanResponseError, match="personalResult is not a list"):
+    with pytest.raises(WopanResponseError, match="result is not a list"):
         client.search_files("kw")
 
 
@@ -631,12 +647,14 @@ def test_search_files_rejects_non_list_personal_result() -> None:
     [
         ({"fileName": "a.txt", "type": "1"}, "missing id"),
         ({"id": "file-1", "type": "1"}, "missing fileName"),
+        (
+            {"id": "file-1", "fileName": "a.txt", "type": "1", "fileSize": "bad"},
+            "fileSize is not an integer",
+        ),
     ],
 )
 def test_search_files_rejects_malformed_items(raw_item: dict[str, object], match: str) -> None:
-    client, _captured = _client_and_captured_params(
-        [_success_response({"personalResult": [raw_item]})]
-    )
+    client, _captured = _client_and_captured_params([_success_response({"result": [raw_item]})])
 
     with pytest.raises(WopanResponseError, match=match):
         client.search_files("kw")
@@ -644,7 +662,7 @@ def test_search_files_rejects_malformed_items(raw_item: dict[str, object], match
 
 def test_search_files_rejects_non_dict_item() -> None:
     client, _captured = _client_and_captured_params(
-        [_success_response({"personalResult": ["str-item"]})]
+        [_success_response({"result": ["str-item"]})]
     )
 
     with pytest.raises(WopanResponseError, match="item is not an object"):
@@ -656,7 +674,7 @@ def test_search_files_falls_back_to_size_field() -> None:
         [
             _success_response(
                 {
-                    "personalResult": [
+                    "result": [
                         {"id": "file-1", "fileName": "a.txt", "type": "1", "size": 4096}
                     ]
                 }
@@ -667,6 +685,190 @@ def test_search_files_falls_back_to_size_field() -> None:
     items = client.search_files("a")
 
     assert items[0].size == 4096
+
+
+def test_search_files_maps_business_error() -> None:
+    client, _captured = _client_and_captured_params([_rsp_code_response("1000", {})])
+
+    with pytest.raises(WopanBusinessError) as exc_info:
+        client.search_files("kw")
+
+    assert exc_info.value.code == "1000"
+
+
+def test_search_files_maps_login_expired() -> None:
+    client, _captured = _client_and_captured_params([_rsp_code_response("1001", {})])
+
+    with pytest.raises(WopanAuthenticationError):
+        client.search_files("kw")
+
+
+@pytest.mark.parametrize("status", [401, 500])
+def test_search_files_reraises_http_error(status: int) -> None:
+    client, _captured = _client_and_captured_params([httpx.Response(status)])
+
+    with pytest.raises(httpx.HTTPStatusError):
+        client.search_files("kw")
+
+
+def test_dispatch_wohome_extra_headers_preserve_reserved_headers() -> None:
+    captured_headers: list[httpx.Headers] = []
+    client, _captured = _client_and_captured_params(
+        [_success_response({"result": []})], captured_headers=captured_headers
+    )
+
+    data = client._dispatch_wohome(
+        "SearchFileV3",
+        {"searchType": "0"},
+        extra_headers={
+            "Content-Type": "text/plain",
+            "content-type": "application/x-www-form-urlencoded",
+            "Accesstoken": "bad-token",
+            "accesstoken": "bad-token-2",
+            "platform": "4",
+            "X-Trace": "kept",
+        },
+    )
+
+    assert data == {"result": []}
+    assert captured_headers[0]["Content-Type"] == "application/json"
+    assert captured_headers[0]["Accesstoken"] == TOKEN
+    assert captured_headers[0]["platform"] == "4"
+    assert captured_headers[0]["X-Trace"] == "kept"
+
+
+def test_search_files_reuses_dir_number_cursor_for_next_page() -> None:
+    client, captured = _client_and_captured_params(
+        [
+            _success_response(
+                {"result": [{"id": "file-1", "fileName": "a.txt"}], "dirNumber": 7}
+            ),
+            _success_response(
+                {"result": [{"id": "file-2", "fileName": "b.txt"}], "dirNumber": 9}
+            ),
+            _success_response(
+                {"result": [{"id": "file-3", "fileName": "c.txt"}], "dirNumber": 11}
+            ),
+        ]
+    )
+
+    first = client.search_files("kw")
+    second = client.search_files("kw", page_no=2)
+    third = client.search_files("kw", page_no=3)
+
+    assert [param["dirNumber"] for _, param in captured] == [0, 7, 9]
+    assert [param["pageNo"] for _, param in captured] == [1, 2, 3]
+    assert [item.item_id for item in first + second + third] == [
+        "file-1",
+        "file-2",
+        "file-3",
+    ]
+
+
+def test_search_files_resets_and_isolates_dir_number_cursors() -> None:
+    client, captured = _client_and_captured_params(
+        [
+            _success_response({"result": [], "dirNumber": 10}),
+            _success_response({"result": [], "dirNumber": 20}),
+            _success_response({"result": [], "dirNumber": 30}),
+            _success_response({"result": [], "dirNumber": 40}),
+            _success_response({"result": [], "dirNumber": 50}),
+            _success_response({"result": [], "dirNumber": 60}),
+        ]
+    )
+
+    client.search_files("alpha")
+    client.search_files("beta")
+    client.search_files("alpha", page_no=2)
+    client.search_files("beta", page_no=2)
+    client.search_files("alpha")
+    client.search_files("alpha", page_no=2)
+
+    assert [param["dirNumber"] for _, param in captured] == [0, 0, 10, 20, 0, 50]
+
+
+def test_search_files_isolation_by_page_size() -> None:
+    client, captured = _client_and_captured_params(
+        [
+            _success_response({"result": [], "dirNumber": 7}),
+            _success_response({"result": [], "dirNumber": 9}),
+            _success_response({"result": [], "dirNumber": 11}),
+        ]
+    )
+
+    client.search_files("kw")
+    client.search_files("kw", page_no=2, page_size=25)
+    client.search_files("kw", page_no=2)
+
+    assert [param["dirNumber"] for _, param in captured] == [0, 0, 7]
+
+
+def test_search_files_defaults_dir_number_for_non_consecutive_page() -> None:
+    client, captured = _client_and_captured_params(
+        [
+            _success_response({"result": [], "dirNumber": 7}),
+            _success_response({"result": [], "dirNumber": 9}),
+            _success_response({"result": [], "dirNumber": 11}),
+        ]
+    )
+
+    client.search_files("kw", page_no=2)
+    client.search_files("kw", page_no=4)
+    client.search_files("kw", page_no=5)
+
+    assert [param["dirNumber"] for _, param in captured] == [0, 0, 9]
+
+
+@pytest.mark.parametrize(
+    "data",
+    [
+        {"result": []},
+        {"result": [], "dirNumber": "7"},
+        {"result": [], "dirNumber": None},
+        {"result": [], "dirNumber": -1},
+        {"result": [], "dirNumber": True},
+        {"result": [], "dirNumber": 1.5},
+    ],
+)
+def test_search_files_handles_invalid_dir_number(data: dict[str, object]) -> None:
+    client, captured = _client_and_captured_params(
+        [
+            _success_response(data),
+            _success_response(
+                {"result": [{"id": "file-1", "fileName": "a.txt"}], "dirNumber": 0}
+            ),
+        ]
+    )
+
+    assert client.search_files("kw") == []
+    items = client.search_files("kw", page_no=2)
+
+    assert [item.item_id for item in items] == ["file-1"]
+    assert captured[0][1]["dirNumber"] == 0
+    assert captured[1][1]["dirNumber"] == 0
+
+
+def test_search_files_cursor_cache_evicts_oldest_entry() -> None:
+    limit = client_module.SEARCH_CURSOR_CACHE_LIMIT
+    responses = [
+        _success_response({"result": [], "dirNumber": index + 1})
+        for index in range(limit + 1)
+    ]
+    responses.extend(
+        [
+            _success_response({"result": []}),
+            _success_response({"result": []}),
+        ]
+    )
+    client, captured = _client_and_captured_params(responses)
+
+    for index in range(limit + 1):
+        client.search_files(f"kw-{index}")
+    client.search_files("kw-0", page_no=2)
+    client.search_files(f"kw-{limit}", page_no=2)
+
+    assert captured[limit + 1][1]["dirNumber"] == 0
+    assert captured[limit + 2][1]["dirNumber"] == limit + 1
 
 
 def test_get_directory_path_sends_request_and_orders_root_first() -> None:
