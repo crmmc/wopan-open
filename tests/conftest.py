@@ -22,6 +22,7 @@ from PySide6.QtCore import QEvent, QThread
 from PySide6.QtWidgets import QApplication, QWidget
 
 import openwopan.app.controller as controller_module
+import openwopan.app.directory_requests as directory_requests_module
 import openwopan.ui.main_window as main_window_module
 
 
@@ -53,6 +54,11 @@ def sync_threads(monkeypatch: pytest.MonkeyPatch) -> None:
         main_window_module.DownloadWorker,
         "moveToThread",
         lambda self, thread: None,
+    )
+    monkeypatch.setattr(
+        directory_requests_module,
+        "_start_background_thread",
+        lambda target: target(),
     )
 
 

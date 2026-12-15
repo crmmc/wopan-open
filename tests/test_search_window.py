@@ -8,6 +8,7 @@ import pytest
 from conftest import SyncQThread
 from PySide6.QtWidgets import QApplication
 
+import openwopan.app.directory_requests as directory_requests_module
 import openwopan.ui.main_window as main_window_module
 import openwopan.ui.search_window as search_window_module
 from openwopan.ui.main_window import MainWindow
@@ -35,6 +36,9 @@ def _sync_search_threads(monkeypatch: pytest.MonkeyPatch) -> None:
     # 页/解析 worker 是 QObject 子类，同步线程下无需跨线程投递
     for worker_cls in (search_window_module._PageWorker, search_window_module._ResolveWorker):
         monkeypatch.setattr(worker_cls, "moveToThread", lambda self, t: None)
+    monkeypatch.setattr(
+        directory_requests_module, "_start_background_thread", lambda target: target()
+    )
 
 
 class _MainBrowser:

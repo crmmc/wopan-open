@@ -510,12 +510,14 @@ def test_recycle_restore_clears_visited_directory_cache(qapp: QApplication) -> N
 
     window.refresh_current_directory()
     window.enter_displayed_folder(0)
-    assert window._directory_cache  # 已访问目录进入缓存
+    coordinator = window._directory_requests
+    assert coordinator is not None
+    assert coordinator.cached_directories()  # 已访问目录进入缓存
 
     window._on_recycle_restore_succeeded(None)
 
     assert window._recycle_dirty is True
-    assert window._directory_cache == {}
+    assert coordinator.cached_directories() == ()
 
 
 def test_switch_back_to_file_page_consumes_dirty_flag(qapp: QApplication) -> None:
@@ -634,8 +636,8 @@ def test_detach_file_browser_clears_ui_state(
     assert window._file_browser is None
     assert window.displayed_items() == ()
     assert window.breadcrumb_names() == (ROOT_DISPLAY_NAME,)
-    assert window._directory_cache == {}
-    assert window._after_refresh is None
+    assert window._directory_requests is None
+    assert window._pending_refresh_callbacks == {}
 
 
 def test_detach_file_browser_resets_download_recovery(

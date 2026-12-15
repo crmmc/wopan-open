@@ -256,7 +256,7 @@ class TransferTableRenderer:
             return
         if widget is not None:
             self._remove_widget(row)
-        widget = self._action_widget_factory(record, self.direction, self.table)
+        widget = self._action_widget_factory(record, self.direction, self.table.viewport())
         widget.setProperty("action_key", action_key)
         self.table.setCellWidget(row, TRANSFER_COL_ACTION, widget)
         self._widget_rows.add(row)
@@ -266,7 +266,6 @@ class TransferTableRenderer:
         if widget is not None:
             widget.hide()
             self.table.removeCellWidget(row, TRANSFER_COL_ACTION)
-            widget.setParent(None)
             widget.deleteLater()
         self._widget_rows.discard(row)
 

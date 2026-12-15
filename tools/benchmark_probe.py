@@ -2,7 +2,7 @@
 surface. Every function states why it exists; anything reachable through a
 public API stays out of this file.
 
-F7 boundary: ``rg "_render_items|window\\._items|_directory_thread|
+F7 boundary: ``rg "_render_items|window\\._items|
 _find_record|_on_table_header_clicked" tools/`` must only match this file.
 R5 boundary: ``rg '\\._[a-zA-Z]|_decrypt_data' tools -g 'benchmark_*.py'`` must
 only match this file.
@@ -21,9 +21,9 @@ def search_window(window: Any) -> Any:
 
 
 def directory_busy(window: Any) -> bool:
-    """Whether a directory refresh worker is in flight: the window publishes no
-    loading flag, only the transient '正在加载...' status text."""
-    return window._directory_thread is not None
+    """Public ``MainWindow.directory_busy()``: a listing or pending GUI apply
+    is in flight (wrapped here so T11 diffs one adaptation surface)."""
+    return bool(window.directory_busy())
 
 
 def cancel_upload_workers(window: Any) -> None:

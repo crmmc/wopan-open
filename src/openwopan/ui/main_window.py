@@ -6,8 +6,7 @@ import os
 import re
 import threading
 import time
-from collections import OrderedDict
-from collections.abc import Callable, Iterable, Sequence
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass, replace
 from functools import partial
 from pathlib import Path
@@ -77,6 +76,7 @@ from qfluentwidgets import (
 )
 
 from openwopan import __version__
+from openwopan.app.directory_requests import DirectoryCoordinator, DirectoryResponse
 from openwopan.app.file_browser import (
     FileBrowserBackend,
     FileBrowserError,
@@ -166,7 +166,6 @@ __all__ = [
     "AccountInterface",
     "BrowserOperationWorker",
     "BreadcrumbEntry",
-    "DIRECTORY_CACHE_MAX_ENTRIES",
     "DOWNLOAD_STATUS_FILTERS",
     "DownloadConflictDialog",
     "DownloadWorker",
@@ -232,8 +231,6 @@ FILE_TYPE_FILTER_FOLDERS = "仅文件夹"
 FILE_TYPE_FILTER_FILES = "仅文件"
 FILE_TYPE_FILTERS = (FILE_TYPE_FILTER_ALL, FILE_TYPE_FILTER_FOLDERS, FILE_TYPE_FILTER_FILES)
 THREAD_JOIN_TIMEOUT_MS = 3000
-# B24：已访问目录 LRU 缓存上限（目录数）；写操作成功后整体失效。
-DIRECTORY_CACHE_MAX_ENTRIES = 128
 DownloadConflictResolution = Literal["skip", "copy"]
 LOGGER = logging.getLogger(__name__)
 # Keep abandoned (unjoinable) worker threads alive: dropping the last Python
@@ -1563,6 +1560,49 @@ class FileInterface(QWidget):
         self._window.open_tree_path(ids, names)
 
 
+class _DirectoryResponseBridge(QObject):
+    """Thread-safe hop from directory daemon reads to GUI-thread window slots."""
+
+    response = Signal(object)
+
+    def __init__(self, receiver: Callable[[object], None]) -> None:
+        super().__init__()
+        self._lock = threading.Lock()
+        self._active = True
+        self._receiver: Callable[[object], None] | None = receiver
+        self._receiver_thread = threading.get_ident()
+        self.response.connect(receiver, Qt.ConnectionType.QueuedConnection)
+
+    @property
+    def active(self) -> bool:
+        with self._lock:
+            return self._active
+
+    def forward(self, response: object) -> None:
+        """Deliver on the GUI thread; same-thread cache hits stay synchronous."""
+        with self._lock:
+            if not self._active:
+                return
+            if threading.get_ident() != self._receiver_thread:
+                self.response.emit(response)
+                return
+            receiver = self._receiver
+        if receiver is not None:
+            receiver(response)
+
+    def disconnect_all(self) -> None:
+        """Mark inactive and drop the queued connection (idempotent, thread-safe)."""
+        with self._lock:
+            if not self._active:
+                return
+            self._active = False
+            self._receiver = None
+            try:
+                self.response.disconnect()
+            except (RuntimeError, TypeError):  # pragma: no cover - already gone
+                pass
+
+
 class MainWindow(_MainWindowBase):
     """Main OpenWoPan window aligned with the sibling Fluent desktop client."""
 
@@ -1607,32 +1647,44 @@ class MainWindow(_MainWindowBase):
         ]
         self._items: list[WopanItem] = []
         self._status_message = "请先登录"
-        self._directory_thread: QThread | None = None
-        self._directory_worker: BrowserOperationWorker | None = None
-        self._directory_parent_id: str | None = None
-        self._directory_refresh_pending = False
-        # B24：已访问目录缓存（LRU）。键为目录 item_id，值为该目录的文件夹+文件
-        # 完整列表（服务端原始顺序）。仅 GUI 线程读写；写操作成功后整体失效。
-        self._directory_cache: OrderedDict[str, tuple[WopanItem, ...]] = OrderedDict()
-        self._after_refresh: tuple[str, Callable[[list[WopanItem], bool], None]] | None = None
+        self._directory_requests: DirectoryCoordinator | None = None
+        self._directory_bridge: _DirectoryResponseBridge | None = None
+        self._directory_session = 0
+        self._nav_seq = 0
+        self._pending_refresh_callbacks: dict[
+            int, tuple[str, Callable[[list[WopanItem], bool], None]]
+        ] = {}
+        self._pending_directory_responses: set[tuple[int, int]] = set()
         self._create_thread: QThread | None = None
         self._create_worker: BrowserOperationWorker | None = None
         self._create_parent_id: str | None = None
         self._create_folder_name: str | None = None
         self._rename_thread: QThread | None = None
         self._rename_worker: BrowserOperationWorker | None = None
+        self._rename_parent_id: str | None = None
         self._delete_thread: QThread | None = None
         self._delete_worker: BrowserOperationWorker | None = None
+        self._delete_parent_ids: tuple[str, ...] = ()
         self._move_thread: QThread | None = None
         self._move_worker: BrowserOperationWorker | None = None
+        self._move_parent_ids: tuple[str, ...] = ()
         self._search_window: SearchResultsWindow | None = None
         self._tree_sync_thread: QThread | None = None
         self._tree_sync_worker: BrowserOperationWorker | None = None
         self._tree_sync_pending = False
         # 当前树同步缺失层的 (levels 下标, 目录 item_id) 列表；成功落地时据此写缓存。
         self._tree_sync_missing: tuple[tuple[int, str], ...] = ()
+        self._tree_sync_versions: dict[str, int] = {}
+        self._tree_sync_session = 0
         self._copy_thread: QThread | None = None
         self._copy_worker: BrowserOperationWorker | None = None
+        self._copy_target_id: str | None = None
+        if file_browser is not None:
+            self._directory_requests = DirectoryCoordinator(
+                lambda parent_id: file_browser.list_directory(parent_id)
+            )
+            self._directory_session = self._directory_requests.session
+            self._directory_bridge = _DirectoryResponseBridge(self._on_directory_response)
         self._recycle_list_thread: QThread | None = None
         self._recycle_list_worker: BrowserOperationWorker | None = None
         self._recycle_action_thread: QThread | None = None
@@ -1822,6 +1874,7 @@ class MainWindow(_MainWindowBase):
         # would stack each THREAD_JOIN_TIMEOUT_MS on a pathological close.
         running: list[tuple[QThread, str, str | None]] = []
         self._closing = True
+        self._end_directory_session()
         # 先同步摘掉事件 sink 再启动任何关闭线程：后台 hub 可能仍有一批待交付，
         # 一旦在窗口销毁后调用 sink，`_receive_*_event` 仍会 emit Qt 信号。
         # sink 在交付时读取且服务层加锁，清空后 hub 直接丢弃在途批次。
@@ -1866,7 +1919,6 @@ class MainWindow(_MainWindowBase):
             # 会话断点续传。关闭不应把用户暂停/排队的任务变成已取消。
             self._folder_prepare_pending.clear()
         thread_entries: list[tuple[QThread | None, str, str | None]] = [
-            (self._directory_thread, "directory", None),
             (self._create_thread, "create", None),
             (self._rename_thread, "rename", None),
             (self._delete_thread, "delete", None),
@@ -2068,6 +2120,7 @@ class MainWindow(_MainWindowBase):
 
     def set_file_browser(self, file_browser: FileBrowserBackend) -> None:
         """Attach a UI-safe file browser backend and load the root directory."""
+        self._disconnect_directory_bridge()
         if self._file_browser is not None and self._file_browser is not file_browser:
             # 重新登录会带着新 backend 再次进入：旧 backend 的下载调度器
             # 若继续运行，会与新调度器并发写同一批分片文件和 sqlite 行
@@ -2105,7 +2158,7 @@ class MainWindow(_MainWindowBase):
         if callable(set_upload_callback):
             set_upload_callback(self._receive_upload_event)
         self._recover_uploads()
-        self._invalidate_directory_cache()
+        self._begin_directory_session(file_browser)
         self.refresh_root()
         self.refresh_cloud_usage()
 
@@ -2354,6 +2407,7 @@ class MainWindow(_MainWindowBase):
         """
         file_browser = self._file_browser
         LOGGER.info("main_window.detach.start has_backend=%s", file_browser is not None)
+        self._disconnect_directory_bridge()
         if file_browser is not None:
             # 先同步摘 sink：旧 hub 的待交付批次不得再触碰已解绑的窗口。
             self._detach_event_sinks()
@@ -2381,11 +2435,10 @@ class MainWindow(_MainWindowBase):
 
             self._file_browser = None
             self._items = []
-            self._after_refresh = None
             self._breadcrumb = [
                 BreadcrumbEntry(item_id=ROOT_DIRECTORY_ID, name=ROOT_DISPLAY_NAME)
             ]
-            self._invalidate_directory_cache()
+            self._end_directory_session()
             self._folder_prepare_pending.clear()
             self._download_target_pending.clear()
             self._download_operations.clear()
@@ -2499,108 +2552,177 @@ class MainWindow(_MainWindowBase):
         *,
         force: bool = False,
     ) -> None:
-        """Load the current directory from the application file browser service.
+        """Load the current directory through the session directory coordinator.
 
         ``after`` runs on the GUI thread with the fresh item list once the
-        refresh lands (including a trailing refresh after a busy skip); it is
-        dropped when the refresh fails. The callback also receives
-        ``still_current`` — False when the user navigated away after the
-        refresh was requested, so directory-dependent checks must be skipped.
-        Use this instead of reading ``_items`` right after this call — the
-        refresh is asynchronous.
+        refresh lands; it is dropped when the refresh fails. The callback also
+        receives ``still_current`` — False when the user navigated away after
+        the refresh was requested, so directory-dependent checks must be
+        skipped. Use this instead of reading ``_items`` right after this call —
+        the refresh is asynchronous.
 
-        Pure navigation calls may be served from the visited-directory cache
-        (B24); ``force=True`` or an ``after`` callback always fetches fresh
-        data from the network.
+        Pure navigation calls may be served synchronously from the
+        visited-directory cache; ``force=True`` or an ``after`` callback always
+        fetches fresh data from the network.
         """
-        if self._file_browser is None:
+        coordinator = self._directory_requests
+        bridge = self._directory_bridge
+        if self._file_browser is None or coordinator is None or bridge is None:
             self._items = []
             self._set_status("请先登录")
             self._render_items()
             return
-        if after is not None:
-            self._after_refresh = (self.current_directory_id(), after)
-        if self._directory_thread is not None:
-            # A refresh is in flight; remember the latest intent so navigation
-            # during loading still lands on the current breadcrumb target.
-            self._directory_refresh_pending = True
-            LOGGER.debug("main_window.refresh.skipped_busy")
-            return
-
         parent_id = self.current_directory_id()
-        cached = self._directory_cache.get(parent_id)
-        if cached is not None and not force and after is None and self._after_refresh is None:
-            # Cache hit (B24): serve the listing synchronously on the GUI
-            # thread — no worker thread, no network request, no loading status.
-            self._directory_cache.move_to_end(parent_id)
+        self._nav_seq += 1
+        seq = self._nav_seq
+        if after is not None:
+            self._pending_refresh_callbacks[seq] = (parent_id, after)
+        fresh = force or after is not None
+        if fresh or coordinator.peek(parent_id) is None:
+            LOGGER.info(
+                "main_window.refresh.start parent_id=%s seq=%s force=%s",
+                parent_id,
+                seq,
+                fresh,
+            )
+            self._set_status("正在加载...")
+        else:
             LOGGER.debug("main_window.refresh.cache_hit parent_id=%s", parent_id)
-            self._items = list(cached)
-            self._render_items()
-            self._consume_after_refresh()
-            self._sync_folder_tree()
+        self._pending_directory_responses.add((self._directory_session, seq))
+        coordinator.request(
+            parent_id,
+            seq=seq,
+            force=fresh,
+            on_done=bridge.forward,
+        )
+
+    def _disconnect_directory_bridge(self) -> None:
+        bridge = self._directory_bridge
+        if bridge is not None:
+            bridge.disconnect_all()
+        self._directory_bridge = None
+
+    def _begin_directory_session(self, file_browser: FileBrowserBackend) -> None:
+        self._disconnect_directory_bridge()
+        old = self._directory_requests
+        if old is not None:
+            old.begin_session()
+        coordinator = DirectoryCoordinator(
+            lambda parent_id: file_browser.list_directory(parent_id)
+        )
+        bridge = _DirectoryResponseBridge(self._on_directory_response)
+        self._directory_requests = coordinator
+        self._directory_session = coordinator.session
+        self._directory_bridge = bridge
+        self._pending_refresh_callbacks.clear()
+        self._pending_directory_responses.clear()
+
+    def _end_directory_session(self) -> None:
+        self._disconnect_directory_bridge()
+        old = self._directory_requests
+        self._directory_requests = None
+        self._directory_session = 0
+        self._pending_refresh_callbacks.clear()
+        self._pending_directory_responses.clear()
+        self._upload_refresh_pending = False
+        if old is not None:
+            old.begin_session()
+
+    def _invalidate_directories(self, parent_ids: Sequence[str | None]) -> None:
+        """Invalidate the affected parent listings after a server mutation."""
+        coordinator = self._directory_requests
+        if coordinator is None:
             return
+        valid = [parent_id for parent_id in parent_ids if parent_id]
+        if valid:
+            coordinator.invalidate_for_mutation(valid)
+        else:
+            coordinator.invalidate_all()
 
-        LOGGER.info("main_window.refresh.start parent_id=%s", parent_id)
-        self._set_status("正在加载...")
+    def _invalidate_all_directories(self) -> None:
+        coordinator = self._directory_requests
+        if coordinator is not None:
+            coordinator.invalidate_all()
 
-        file_browser = self._file_browser
-        thread = QThread(self)
-        worker = BrowserOperationWorker(lambda: file_browser.list_directory(parent_id))
-        worker.moveToThread(thread)
+    def directory_busy(self) -> bool:
+        """Whether a directory listing or its pending GUI apply is in flight."""
+        if self._pending_directory_responses:
+            return True
+        coordinator = self._directory_requests
+        return coordinator is not None and coordinator.busy()
 
-        thread.started.connect(worker.run)
-        worker.succeeded.connect(self._on_directory_refresh_succeeded)
-        worker.failed.connect(self._on_directory_refresh_failed)
-        worker.login_required.connect(self._on_directory_refresh_login_required)
-        worker.succeeded.connect(thread.quit)
-        worker.failed.connect(thread.quit)
-        worker.login_required.connect(thread.quit)
-        thread.finished.connect(self._clear_directory_refresh)
-
-        self._directory_thread = thread
-        self._directory_worker = worker
-        self._directory_parent_id = parent_id
-        thread.start()
-
-    def _cache_directory(self, item_id: str, items: Iterable[WopanItem]) -> None:
-        """Store a directory listing in the LRU cache (GUI thread only)."""
-        self._directory_cache[item_id] = tuple(items)
-        self._directory_cache.move_to_end(item_id)
-        while len(self._directory_cache) > DIRECTORY_CACHE_MAX_ENTRIES:
-            self._directory_cache.popitem(last=False)
-
-    def _invalidate_directory_cache(self) -> None:
-        """Drop every cached listing (after a server-side mutation)."""
-        if not self._directory_cache:
+    def _on_directory_response(self, response: object) -> None:
+        if not isinstance(response, DirectoryResponse):
             return
-        LOGGER.debug("main_window.directory_cache.invalidated size=%s", len(self._directory_cache))
-        self._directory_cache.clear()
-
-    def _consume_after_refresh(self) -> None:
-        """Deliver a stored ``after`` callback now that ``_items`` is fresh."""
-        entry = self._after_refresh
-        self._after_refresh = None
-        if entry is not None:
-            requested_parent_id, after = entry
-            after(self._items, self.current_directory_id() == requested_parent_id)
-
-    def _on_directory_refresh_succeeded(self, result: object) -> None:
-        self._items = cast(list[WopanItem], result)
+        self._pending_directory_responses.discard((response.session, response.seq))
+        coordinator = self._directory_requests
+        if (
+            self._closing
+            or coordinator is None
+            or not coordinator.is_current_session(response.session)
+        ):
+            return
+        entry = self._pending_refresh_callbacks.get(response.seq)
+        if response.stale or response.seq != self._nav_seq:
+            if entry is not None:
+                self._pending_refresh_callbacks.pop(response.seq, None)
+                if response.ok:
+                    entry[1](list(response.items), False)
+            self._maybe_replay_upload_refresh()
+            return
+        if not response.ok:
+            self._pending_refresh_callbacks.pop(response.seq, None)
+            self._handle_directory_failure(response)
+            self._maybe_replay_upload_refresh()
+            return
+        self._items = list(response.items)
         LOGGER.info(
             "main_window.refresh.success parent_id=%s item_count=%s",
-            self._directory_parent_id,
+            response.parent_id,
             len(self._items),
         )
-        if isinstance(self._directory_parent_id, str):
-            self._cache_directory(self._directory_parent_id, self._items)
         self._render_items()
-        self._consume_after_refresh()
+        if entry is not None:
+            self._pending_refresh_callbacks.pop(response.seq, None)
+            requested_parent_id, after = entry
+            after(self._items, self.current_directory_id() == requested_parent_id)
         self._sync_folder_tree()
+        self._maybe_replay_upload_refresh()
+
+    def _handle_directory_failure(self, response: DirectoryResponse) -> None:
+        error = response.error
+        message = str(error) if error is not None else "加载失败"
+        if isinstance(error, FileBrowserLoginRequiredError):
+            self._discard_pending_upload_reports("login_required")
+            LOGGER.info(
+                "main_window.refresh.login_required parent_id=%s", response.parent_id
+            )
+            self._set_status(message)
+            self.login_required.emit(message)
+            return
+        self._discard_pending_upload_reports("refresh_failed")
+        LOGGER.warning(
+            "main_window.refresh.failed parent_id=%s error=%s",
+            response.parent_id,
+            message,
+        )
+        self._set_status(f"加载失败：{message}")
+        InfoBar.error(title="加载失败", content=message, parent=self)
+
+    def _maybe_replay_upload_refresh(self) -> None:
+        if self._closing or not self._upload_refresh_pending:
+            return
+        if self.directory_busy():
+            return
+        self._upload_refresh_pending = False
+        if self._pending_upload_visibility:
+            QTimer.singleShot(0, self._run_upload_refresh_now)
 
     def _sync_folder_tree(self) -> None:
         """Rebuild the navigation tree expanded along the current path."""
         file_browser = self._file_browser
-        if file_browser is None:
+        coordinator = self._directory_requests
+        if file_browser is None or coordinator is None:
             return
         if self._tree_sync_thread is not None:
             # A tree sync is in flight; remember the latest intent so the
@@ -2616,18 +2738,22 @@ class MainWindow(_MainWindowBase):
         # captured here (qt-threading contract: no cache access in workers).
         cached_levels: list[tuple[WopanItem, ...] | None] = []
         missing: list[tuple[int, str]] = []
+        versions: dict[str, int] = {}
         for index, entry in enumerate(breadcrumb[:-1]):
-            cached = self._directory_cache.get(entry.item_id)
+            cached = coordinator.peek(entry.item_id)
             if cached is None:
                 missing.append((index, entry.item_id))
+                versions[entry.item_id] = coordinator.version_of(entry.item_id)
                 cached_levels.append(None)
             else:
-                self._directory_cache.move_to_end(entry.item_id)
                 cached_levels.append(cached)
         if not missing:
             # Every ancestor level is cached: render directly on the GUI
             # thread without spawning a worker or issuing any request.
             LOGGER.debug("main_window.tree_sync.cache_hit depth=%s", len(breadcrumb))
+            self._tree_sync_session = self._directory_session
+            self._tree_sync_missing = ()
+            self._tree_sync_versions = {}
             self._on_tree_sync_succeeded([*cached_levels, current_folders])
             return
         LOGGER.info(
@@ -2659,12 +2785,16 @@ class MainWindow(_MainWindowBase):
         worker.login_required.connect(thread.quit)
         thread.finished.connect(self._clear_tree_sync)
         self._tree_sync_missing = missing_levels
+        self._tree_sync_versions = versions
+        self._tree_sync_session = self._directory_session
         self._tree_sync_thread = thread
         self._tree_sync_worker = worker
         thread.start()
 
     def _on_tree_sync_succeeded(self, result: object) -> None:
         if self._closing:
+            return
+        if self._tree_sync_session != self._directory_session:
             return
         if not isinstance(result, list) or not all(
             isinstance(level, (list, tuple)) for level in result
@@ -2674,8 +2804,14 @@ class MainWindow(_MainWindowBase):
         # The worker returns FULL listings (folders + files, server order) so
         # the freshly fetched ancestor levels can be cached (B24); the tree
         # render consumes the folder subset of each level.
-        for index, item_id in self._tree_sync_missing:
-            self._cache_directory(item_id, cast(Sequence[WopanItem], result[index]))
+        coordinator = self._directory_requests
+        if coordinator is not None:
+            for index, item_id in self._tree_sync_missing:
+                coordinator.remember(
+                    item_id,
+                    cast(Sequence[WopanItem], result[index]),
+                    version=self._tree_sync_versions.get(item_id),
+                )
         self.file_interface.render_folder_tree(
             tuple(self._breadcrumb),
             tuple(
@@ -2697,6 +2833,8 @@ class MainWindow(_MainWindowBase):
         self._tree_sync_thread = None
         self._tree_sync_worker = None
         self._tree_sync_missing = ()
+        self._tree_sync_versions = {}
+        self._tree_sync_session = 0
         if self._tree_sync_pending:
             self._tree_sync_pending = False
             self._sync_folder_tree()
@@ -2717,7 +2855,7 @@ class MainWindow(_MainWindowBase):
                 for item_id, name in zip(path_ids, path_names, strict=True)
             ]
         if select_item_id is not None:
-            # 刷新落地后在 GUI 线程选中目标行（_after_refresh 契约：不读旧列表）；
+            # 刷新落地后在 GUI 线程选中目标行（带 after 的刷新一律等待新列表）；
             # 已在目标目录时同样等待刷新，避免选中跑在列表更新前。
             self.refresh_current_directory(
                 after=lambda items, still_current: (
@@ -2752,45 +2890,6 @@ class MainWindow(_MainWindowBase):
             for item_id, name in zip(path_ids, path_names, strict=True)
         ]
         self.refresh_current_directory()
-
-    def _on_directory_refresh_failed(self, message: str) -> None:
-        self._items = []
-        self._after_refresh = None
-        self._discard_pending_upload_reports("refresh_failed")
-        LOGGER.warning(
-            "main_window.refresh.failed parent_id=%s error=%s",
-            self._directory_parent_id,
-            message,
-        )
-        self._set_status(f"加载失败：{message}")
-        InfoBar.error(title="加载失败", content=message, parent=self)
-        self._render_items()
-
-    def _on_directory_refresh_login_required(self, message: str) -> None:
-        self._items = []
-        self._after_refresh = None
-        self._discard_pending_upload_reports("login_required")
-        LOGGER.info(
-            "main_window.refresh.login_required parent_id=%s",
-            self._directory_parent_id,
-        )
-        self._set_status(message)
-        self.login_required.emit(message)
-        self._render_items()
-
-    def _clear_directory_refresh(self) -> None:
-        self._delete_finished_thread()
-        self._directory_thread = None
-        self._directory_worker = None
-        self._directory_parent_id = None
-        if self._directory_refresh_pending:
-            self._directory_refresh_pending = False
-            self.refresh_current_directory()
-        if self._upload_refresh_pending and not self._closing:
-            # A success arrived while this refresh was in flight: run once more.
-            self._upload_refresh_pending = False
-            if self._pending_upload_visibility:
-                QTimer.singleShot(0, self._run_upload_refresh_now)
 
     def request_search(self) -> None:
         """Run a global search with the keyword from the top search bar."""
@@ -2900,7 +2999,7 @@ class MainWindow(_MainWindowBase):
         created_item = cast(WopanItem, result)
         folder_name = self._create_folder_name or created_item.name
         LOGGER.info("main_window.create_folder.success item_id=%s", created_item.item_id)
-        self._invalidate_directory_cache()
+        self._invalidate_directories([self._create_parent_id, created_item.parent_id])
         self.refresh_current_directory(
             after=lambda items, still_current: self._report_create_visibility(
                 created_item, folder_name, still_current
@@ -2966,10 +3065,11 @@ class MainWindow(_MainWindowBase):
         thread.finished.connect(self._clear_rename)
         self._rename_thread = thread
         self._rename_worker = worker
+        self._rename_parent_id = item.parent_id or self.current_directory_id()
         thread.start()
 
     def _on_rename_succeeded(self, result: object) -> None:
-        self._invalidate_directory_cache()
+        self._invalidate_directories([self._rename_parent_id])
         self.refresh_current_directory()
 
     def _on_rename_failed(self, message: str) -> None:
@@ -2983,6 +3083,7 @@ class MainWindow(_MainWindowBase):
         self._delete_finished_thread()
         self._rename_thread = None
         self._rename_worker = None
+        self._rename_parent_id = None
 
     def delete_displayed_item(self, row: int) -> None:
         """Delete a displayed file or folder row."""
@@ -3017,10 +3118,13 @@ class MainWindow(_MainWindowBase):
         thread.finished.connect(self._clear_delete)
         self._delete_thread = thread
         self._delete_worker = worker
+        self._delete_parent_ids = tuple(
+            sorted({item.parent_id or self.current_directory_id() for item in items})
+        )
         thread.start()
 
     def _on_delete_succeeded(self, result: object) -> None:
-        self._invalidate_directory_cache()
+        self._invalidate_directories(list(self._delete_parent_ids))
         self.refresh_current_directory()
 
     def _on_delete_failed(self, message: str) -> None:
@@ -3035,6 +3139,7 @@ class MainWindow(_MainWindowBase):
         self._delete_finished_thread()
         self._delete_thread = None
         self._delete_worker = None
+        self._delete_parent_ids = ()
 
     def move_displayed_item(self, row: int, target_parent_id: str) -> None:
         """Move a displayed file or folder row to another directory."""
@@ -3089,6 +3194,14 @@ class MainWindow(_MainWindowBase):
         thread.finished.connect(self._clear_move)
         self._move_thread = thread
         self._move_worker = worker
+        self._move_parent_ids = tuple(
+            sorted(
+                {
+                    *(item.parent_id or self.current_directory_id() for item in items),
+                    target_id,
+                }
+            )
+        )
         thread.start()
 
     def _start_copy_batch(self, items: tuple[WopanItem, ...], target_id: str) -> None:
@@ -3116,10 +3229,11 @@ class MainWindow(_MainWindowBase):
         thread.finished.connect(self._clear_copy)
         self._copy_thread = thread
         self._copy_worker = worker
+        self._copy_target_id = target_id
         thread.start()
 
     def _on_move_succeeded(self, result: object) -> None:
-        self._invalidate_directory_cache()
+        self._invalidate_directories(list(self._move_parent_ids))
         self.refresh_current_directory()
 
     def _on_move_failed(self, message: str) -> None:
@@ -3134,9 +3248,10 @@ class MainWindow(_MainWindowBase):
         self._delete_finished_thread()
         self._move_thread = None
         self._move_worker = None
+        self._move_parent_ids = ()
 
     def _on_copy_succeeded(self, result: object) -> None:
-        self._invalidate_directory_cache()
+        self._invalidate_directories([self._copy_target_id])
         self.refresh_current_directory()
         InfoBar.success(title="复制", content="复制完成", parent=self)
 
@@ -3152,6 +3267,7 @@ class MainWindow(_MainWindowBase):
         self._delete_finished_thread()
         self._copy_thread = None
         self._copy_worker = None
+        self._copy_target_id = None
 
     def refresh_recycle_items(self) -> None:
         """Load recycle-bin entries on a worker thread."""
@@ -3264,7 +3380,7 @@ class MainWindow(_MainWindowBase):
     def _on_recycle_restore_succeeded(self, result: object) -> None:
         # 恢复的目标目录不一定是当前目录；脏标记消费只强制刷新当前目录，
         # 其他目录的缓存必须整体失效，否则导航过去会看到缺少恢复文件的旧列表。
-        self._invalidate_directory_cache()
+        self._invalidate_all_directories()
         self._recycle_dirty = True
         self._set_status("恢复成功，已回到原位置")
         self.refresh_recycle_items()
@@ -4335,8 +4451,8 @@ class MainWindow(_MainWindowBase):
         self._folder_upload_target_dir_id = None
         self._folder_upload_record_id = None
         # The batch is final: files (or partial uploads, for cancels) may have
-        # landed on the server, so every cached listing is stale (B24).
-        self._invalidate_directory_cache()
+        # landed in the target directory, so its cached listing is stale (B24).
+        self._invalidate_directories([target_dir_id])
         if root_id in self._upload_removal_requested:
             self._upload_removal_requested.discard(root_id)
             if target_dir_id is not None and self.current_directory_id() == target_dir_id:
@@ -5198,6 +5314,8 @@ class MainWindow(_MainWindowBase):
 
     def _on_upload_cancelled(self, task_id: str, generation: int | None = None) -> None:
         folder_child = task_id in self._folder_upload_child_ids
+        record = self.transfer_interface._find_record("upload", task_id)
+        parent_id = record.upload_parent_id if record is not None else None
         self._apply_record_update(
             "upload",
             task_id,
@@ -5213,7 +5331,7 @@ class MainWindow(_MainWindowBase):
         if not self._closing and not folder_child:
             # A cancelled upload may have landed partially on the server; the
             # refresh below must see fresh data (B24).
-            self._invalidate_directory_cache()
+            self._invalidate_directories([parent_id])
             self.refresh_current_directory()
         self._maybe_finish_folder_upload()
 
@@ -5253,7 +5371,7 @@ class MainWindow(_MainWindowBase):
             # Batch counts come from engine snapshots at finish time.
             self._update_folder_prepare_cancel_visibility()
             return
-        self._invalidate_directory_cache()
+        self._invalidate_directories([item.parent_id])
         # 批量上传时每次成功都刷新文件页会在千文件场景产生几十次全表重建
         # （单次约 0.2–0.5 s）。改为置脏 + 250 ms 节流；本次入队的所有上传
         # 都结束时立即刷新一次。可见性提示按每个成功项在刷新后判定。
@@ -5281,7 +5399,7 @@ class MainWindow(_MainWindowBase):
            also covers the last success of a batch that never fully drains
            (e.g. a queued/paused task keeps the snapshot busy);
         3. a refresh is already in flight -> mark pending and run once more
-           after it lands (see ``_clear_directory_refresh``).
+           after it lands (see ``_on_directory_response``).
         """
         if not self._uploads_still_running():
             self._run_upload_refresh_now()
@@ -5375,7 +5493,7 @@ class MainWindow(_MainWindowBase):
         if self._closing or not self._pending_upload_visibility:
             self._pending_upload_visibility.clear()
             return
-        if self._directory_thread is not None:
+        if self.directory_busy():
             # A refresh is already in flight; run once more after it lands
             # (refresh_current_directory would overwrite the stored callback).
             self._upload_refresh_pending = True

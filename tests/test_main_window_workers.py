@@ -30,6 +30,7 @@ from PySide6.QtWidgets import (
 )
 from upload_engine_double import DeferredExecutor, EngineBackedUploads
 
+import openwopan.app.directory_requests as directory_requests_module
 import openwopan.ui.main_window as main_window_module
 from openwopan.app.file_browser import (
     FileBrowserError,
@@ -104,6 +105,8 @@ def _sync_worker_tests(request: pytest.FixtureRequest) -> None:
         "test_background_download_updates_ui_on_gui_thread",
         "test_refresh_directory_updates_ui_on_gui_thread",
         "test_refresh_directory_ignores_in_flight_request",
+        "test_navigation_during_in_flight_request_lands_and_late_response_is_ignored",
+        "test_close_window_accepts_with_in_flight_directory_request",
         "test_create_folder_updates_ui_on_gui_thread",
         "test_target_create_folder_updates_ui_on_gui_thread",
         "test_upload_drop_scans_off_gui_thread",
@@ -650,8 +653,8 @@ class _ThreadRecordingMainWindow(MainWindow):
         super().__init__(*args, **kwargs)
         self.refresh_handler_thread_id: int | None = None
 
-    def _on_directory_refresh_succeeded(self, result: object) -> None:
-        super()._on_directory_refresh_succeeded(result)
+    def _on_directory_response(self, response: object) -> None:
+        super()._on_directory_response(response)
         self.refresh_handler_thread_id = threading.get_ident()
 
 
@@ -672,7 +675,8 @@ def test_refresh_directory_updates_ui_on_gui_thread(qapp: QApplication) -> None:
     assert _wait_until(
         qapp,
         lambda: (
-            window._directory_thread is None
+            not window.directory_busy()
+            and window.refresh_handler_thread_id is not None
             and not any(isinstance(child, QThread) for child in window.children())
         ),
     )
@@ -709,7 +713,7 @@ def test_visibility_check_waits_for_refresh_completion(
     browser = WorkerFileBrowser()
     window = MainWindow(browser)
     window.refresh_current_directory()
-    assert _wait_until(qapp, lambda: window._directory_thread is None)
+    assert _wait_until(qapp, lambda: not window.directory_busy())
 
     if direction == "upload":
         local_path = tmp_path / "upload.txt"
@@ -720,7 +724,7 @@ def test_visibility_check_waits_for_refresh_completion(
             lambda: (
                 window.status_message() == "上传完成：upload.txt"
                 and None is None
-                and window._directory_thread is None
+                and not window.directory_busy()
             ),
         )
     else:
@@ -730,7 +734,7 @@ def test_visibility_check_waits_for_refresh_completion(
             lambda: (
                 "未在当前目录看到" not in window.status_message()
                 and window._create_thread is None
-                and window._directory_thread is None
+                and not window.directory_busy()
             ),
         )
 
@@ -759,7 +763,7 @@ def test_create_folder_updates_ui_on_gui_thread(qapp: QApplication) -> None:
     window.create_folder_with_name("Reports")
 
     assert _wait_until(
-        qapp, lambda: window._create_thread is None and window._directory_thread is None
+        qapp, lambda: window._create_thread is None and not window.directory_busy()
     )
     assert window.create_handler_thread_id == gui_thread_id
     assert create_thread_ids and create_thread_ids[0] != gui_thread_id
@@ -850,35 +854,46 @@ def test_refresh_directory_ignores_in_flight_request(
     window.refresh_current_directory()
     assert _wait_until(qapp, started.is_set)
 
-    with caplog.at_level("DEBUG", logger=main_window_module.LOGGER.name):
+    with caplog.at_level("DEBUG", logger=directory_requests_module.LOGGER.name):
         window.refresh_current_directory()
-    assert window._directory_thread is not None
+    assert window.directory_busy()
     assert call_count == 1
-    assert "main_window.refresh.skipped_busy" in caplog.text
+    assert "directory_requests.in_flight_shared" in caplog.text
 
     release.set()
-    assert _wait_until(qapp, lambda: window._directory_thread is None)
+    assert _wait_until(qapp, lambda: not window.directory_busy())
+    assert [item.name for item in window.displayed_items()] == ["Folder", "report.txt"]
 
 
-def test_refresh_directory_runs_pending_refresh_after_in_flight_finishes(
+def test_navigation_during_in_flight_request_lands_and_late_response_is_ignored(
     qapp: QApplication,
 ) -> None:
     browser = WorkerFileBrowser()
+    started = threading.Event()
+    release = threading.Event()
+
+    def blocking_list_directory(parent_id: str = ROOT_DIRECTORY_ID) -> list[WopanItem]:
+        if parent_id == ROOT_DIRECTORY_ID:
+            started.set()
+            release.wait(5)
+        return list(browser.items_by_parent[parent_id])
+
+    browser.list_directory = blocking_list_directory  # type: ignore[method-assign]
     window = MainWindow(browser)
     window.refresh_current_directory()
-    assert [item.name for item in window.displayed_items()] == ["Folder", "report.txt"]
+    assert _wait_until(qapp, started.is_set)
 
-    # Simulate an in-flight refresh; navigation during loading marks the intent.
-    window._directory_thread = object()  # type: ignore[assignment]
-    window.enter_displayed_folder(0)
-    assert window._directory_refresh_pending is True
+    # Navigation during loading starts the new target without waiting for the
+    # old listing; the late old response must never overwrite the new target.
+    window.open_tree_path((ROOT_DIRECTORY_ID, "folder-1"), ("/", "Folder"))
+    assert _wait_until(
+        qapp,
+        lambda: [item.name for item in window.displayed_items()] == ["child.txt"],
+    )
     assert window.current_directory_id() == "folder-1"
 
-    # The in-flight refresh finishing replays the latest navigation intent.
-    window._clear_directory_refresh()
-
-    assert window._directory_refresh_pending is False
-    assert window._directory_thread is None
+    release.set()
+    assert _wait_until(qapp, lambda: not window.directory_busy())
     assert window.current_directory_id() == "folder-1"
     assert [item.name for item in window.displayed_items()] == ["child.txt"]
 
@@ -972,7 +987,7 @@ def test_close_window_without_active_transfer_is_noop(qapp: QApplication) -> Non
     assert event.isAccepted()
     assert window._download_thread is None
     assert None is None
-    assert window._directory_thread is None
+    assert not window.directory_busy()
     assert window._folder_prepare_thread is None
 
 
@@ -1004,11 +1019,14 @@ def test_finished_thread_is_deleted_by_gui_cleanup(
     window.enter_displayed_folder(0)
     # B24 后祖先层命中缓存的树同步不再建线程；丢弃根目录缓存后手动触发一次
     # 树同步，确保树同步线程路径同样被 GUI 清理回收。
-    window._directory_cache.pop(ROOT_DIRECTORY_ID, None)
+    coordinator = window._directory_requests
+    assert coordinator is not None
+    coordinator.invalidate([ROOT_DIRECTORY_ID])
     window._sync_folder_tree()
 
-    # 两次目录刷新 + 一次树同步，三个线程结束后都被 GUI 清理回收
-    assert delete_later_calls == [True, True, True]
+    # 目录读取改由应用的守护线程执行，不再建 QThread；树同步线程结束后
+    # 由 GUI 清理方法回收。
+    assert delete_later_calls == [True]
     assert worker_delete_later_calls == []
 
 
@@ -1016,7 +1034,6 @@ def test_finished_thread_is_deleted_by_gui_cleanup(
     "direction",
     [
         "download",
-        "directory",
         "create",
         "rename",
         "delete",
@@ -1043,8 +1060,6 @@ def test_close_window_logs_timeout_and_accepts_close(
         window._download_controls[task_id] = control
     elif direction == "folder_upload":
         window._folder_prepare_thread = thread  # type: ignore[assignment]
-    elif direction == "directory":
-        window._directory_thread = thread  # type: ignore[assignment]
     else:
         field = f"_{direction}_thread"
         setattr(window, field, thread)
@@ -1062,6 +1077,31 @@ def test_close_window_logs_timeout_and_accepts_close(
     if direction == "download":
         assert control is not None
         assert control.stop_result() == "cancelled"
+
+
+def test_close_window_accepts_with_in_flight_directory_request(qapp: QApplication) -> None:
+    browser = WorkerFileBrowser()
+    started = threading.Event()
+    release = threading.Event()
+
+    def blocking_list_directory(parent_id: str = ROOT_DIRECTORY_ID) -> list[WopanItem]:
+        started.set()
+        release.wait(5)
+        return list(browser.items_by_parent[parent_id])
+
+    browser.list_directory = blocking_list_directory  # type: ignore[method-assign]
+    window = MainWindow(browser)
+    window.refresh_current_directory()
+    assert _wait_until(qapp, started.is_set)
+
+    event = QCloseEvent()
+    window.closeEvent(event)
+
+    assert event.isAccepted()
+    assert not window.directory_busy()
+    release.set()
+    qapp.processEvents()
+    assert window.displayed_items() == ()
 
 
 def test_abandoned_thread_leaves_keep_alive_when_finished(qapp: QApplication) -> None:
@@ -1186,7 +1226,7 @@ def test_background_download_unexpected_failure_clears_real_thread(
     window = MainWindow(browser)
 
     window.refresh_current_directory()
-    assert _wait_until(qapp, lambda: window._directory_thread is None)
+    assert _wait_until(qapp, lambda: not window.directory_busy())
     window.download_displayed_item(1, tmp_path / "report.txt")
 
     assert _wait_until(
@@ -1319,7 +1359,7 @@ def test_background_download_updates_ui_on_gui_thread(qapp: QApplication, tmp_pa
     browser = WorkerFileBrowser()
     window = MainWindow(browser)
     window.refresh_current_directory()
-    assert _wait_until(qapp, lambda: window._directory_thread is None)
+    assert _wait_until(qapp, lambda: not window.directory_busy())
     observed, gui_thread_id = _record_update_thread_ids(window)
 
     window.download_displayed_item(1, tmp_path / "report.txt")
@@ -5500,7 +5540,9 @@ def test_tree_sync_busy_request_sets_pending_and_replays_on_clear(
     assert len(browser.requested_parent_ids) == calls_before  # skipped, not run
 
     # B24：祖先层（根目录）已进缓存；先丢弃它，重放的树同步必须重新发列表请求。
-    window._directory_cache.pop(ROOT_DIRECTORY_ID, None)
+    coordinator = window._directory_requests
+    assert coordinator is not None
+    coordinator.invalidate([ROOT_DIRECTORY_ID])
     window._clear_tree_sync()  # the in-flight sync finishes and clears
 
     # The pending request must be replayed, not dropped silently: a fresh sync
@@ -5704,7 +5746,7 @@ def test_after_callback_forces_network_fetch_even_when_cached(
     # 带 after 的调用一律强制拉取，不能被缓存路径吞掉
     assert len(browser.requested_parent_ids) == calls_after_warm + 1
     assert seen == [(["Folder"], True)]
-    assert window._after_refresh is None
+    assert window._pending_refresh_callbacks == {}
 
 
 def test_refresh_all_information_refetches_when_directory_cached(
@@ -5744,7 +5786,9 @@ def test_write_success_invalidates_cache_so_later_navigation_refetches(
     window.refresh_current_directory()
     window.enter_displayed_folder(0)
     window.open_breadcrumb_index(0)
-    assert set(window._directory_cache) == {ROOT_DIRECTORY_ID, "folder-1"}
+    coordinator = window._directory_requests
+    assert coordinator is not None
+    assert set(coordinator.cached_directories()) == {ROOT_DIRECTORY_ID, "folder-1"}
     assert browser.requested_parent_ids.count("folder-1") == 1
 
     succeed_handler(window)
@@ -5760,23 +5804,25 @@ def test_directory_cache_lru_cap_evicts_oldest_and_hit_refreshes_recency(
 ) -> None:
     browser = _deep_tree_browser()
     window = MainWindow(browser)
+    coordinator = window._directory_requests
+    assert coordinator is not None
     items = browser.items_by_parent[ROOT_DIRECTORY_ID]
-    cap = main_window_module.DIRECTORY_CACHE_MAX_ENTRIES
+    cap = directory_requests_module.DIRECTORY_CACHE_MAX_ENTRIES
 
     for index in range(cap):
-        window._cache_directory(f"dir-{index:03}", items)
-    assert len(window._directory_cache) == cap
+        coordinator.remember(f"dir-{index:03}", items)
+    assert len(coordinator.cached_directories()) == cap
 
     # 对最旧条目的导航命中（缓存命中路径 move_to_end）刷新其新鲜度
     window.open_tree_path(("dir-000",), ("d0",))
     assert browser.requested_parent_ids == []  # 全程未发请求
 
-    window._cache_directory("dir-new", items)  # 第 cap+1 个目录
+    coordinator.remember("dir-new", items)  # 第 cap+1 个目录
 
-    assert len(window._directory_cache) == cap
-    assert "dir-001" not in window._directory_cache  # 新的最旧者被淘汰
-    assert "dir-000" in window._directory_cache  # 命中救回了原最旧条目
-    assert "dir-new" in window._directory_cache
+    assert len(coordinator.cached_directories()) == cap
+    assert coordinator.peek("dir-001") is None  # 新的最旧者被淘汰
+    assert coordinator.peek("dir-000") is not None  # 命中救回了原最旧条目
+    assert coordinator.peek("dir-new") is not None
 
 
 def test_set_file_browser_clears_cached_directories_from_previous_session(
@@ -5786,13 +5832,17 @@ def test_set_file_browser_clears_cached_directories_from_previous_session(
     window = MainWindow(browser)
     window.refresh_current_directory()
     window.enter_displayed_folder(0)
-    assert set(window._directory_cache) == {ROOT_DIRECTORY_ID, "folder-1"}
+    old_coordinator = window._directory_requests
+    assert old_coordinator is not None
+    assert set(old_coordinator.cached_directories()) == {ROOT_DIRECTORY_ID, "folder-1"}
 
     window.set_file_browser(_deep_tree_browser())
 
     # 旧会话的目录条目全部丢弃；新会话只回填当前刷新到的根目录
-    assert "folder-1" not in window._directory_cache
-    assert set(window._directory_cache) == {ROOT_DIRECTORY_ID}
+    coordinator = window._directory_requests
+    assert coordinator is not None
+    assert coordinator.peek("folder-1") is None
+    assert set(coordinator.cached_directories()) == {ROOT_DIRECTORY_ID}
 
 
 def test_render_folder_tree_sorts_siblings_casefold_and_keeps_path_order(
@@ -6729,7 +6779,7 @@ def test_refresh_button_does_not_pass_clicked_bool_as_callback(qapp: QApplicatio
     window.file_interface.refresh_button.click()
 
     assert len(browser.requested_parent_ids) == before + 1
-    assert window._after_refresh is None
+    assert window._pending_refresh_callbacks == {}
     assert [item.name for item in window.displayed_items()] == ["Folder", "report.txt"]
 
 

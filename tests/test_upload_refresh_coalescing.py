@@ -14,8 +14,11 @@ from pathlib import Path
 import pytest
 from PySide6.QtWidgets import QApplication
 
+from openwopan.app.directory_requests import DirectoryResponse
+from openwopan.app.file_browser import FileBrowserError
 from openwopan.tasks.transfer_record import TransferRecord
 from openwopan.ui.main_window import MainWindow
+from openwopan.wopan.client import ROOT_DIRECTORY_ID
 from openwopan.wopan.models import WopanItem, WopanItemKind
 
 
@@ -121,16 +124,17 @@ def test_success_during_inflight_refresh_runs_once_more(
         _upload_record(window, path)
         _publish(browser, _uploaded_item(name))
 
-    # Pretend a refresh is in flight: the success must be deferred, then run
-    # once when that refresh lands.
-    window._directory_thread = object()  # type: ignore[assignment]
+    # Mark one directory response as outstanding: the success must be
+    # deferred, then run once when that response finishes.
+    outstanding = (window._directory_session, window._nav_seq + 1)
+    window._pending_directory_responses.add(outstanding)
     window._on_upload_succeeded(_uploaded_item("first.txt"), task_id="up-first.txt")
     window._on_upload_succeeded(_uploaded_item("second.txt"), task_id="up-second.txt")
     assert calls == []
     assert window._upload_refresh_pending is True
 
-    window._directory_thread = None
-    window._clear_directory_refresh()
+    window._pending_directory_responses.discard(outstanding)
+    window._maybe_replay_upload_refresh()
     qapp.processEvents()
 
     assert len(calls) == 1
@@ -162,14 +166,23 @@ def test_refresh_failure_drops_pending_reports_without_retry(
     path.write_bytes(b"x")
     task_id = _upload_record(window, path)
 
-    window._directory_thread = object()  # type: ignore[assignment]
+    outstanding = (window._directory_session, window._nav_seq)
+    window._pending_directory_responses.add(outstanding)
     window._on_upload_succeeded(_uploaded_item("lost.txt"), task_id=task_id)
     assert window._pending_upload_visibility
+    assert window._upload_refresh_pending is True
 
-    window._on_directory_refresh_failed("boom")
-    window._directory_thread = None
-    window._clear_directory_refresh()
+    window._on_directory_response(
+        DirectoryResponse(
+            session=window._directory_session,
+            parent_id=ROOT_DIRECTORY_ID,
+            seq=window._nav_seq,
+            ok=False,
+            error=FileBrowserError("boom"),
+        )
+    )
     qapp.processEvents()
 
     assert window._pending_upload_visibility == []
+    assert window._upload_refresh_pending is False
     assert calls == []

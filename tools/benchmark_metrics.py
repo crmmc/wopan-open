@@ -51,6 +51,7 @@ ADAPTATION_POINTS = (
     "current_directory_id",
     "delete_displayed_items",
     "detach_file_browser",
+    "directory_busy",
     "displayed_items",
     "download_displayed_item",
     "handle_upload_drop",
