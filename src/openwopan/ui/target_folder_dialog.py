@@ -15,6 +15,8 @@ from PySide6.QtWidgets import (
 )
 from qfluentwidgets import BodyLabel, FluentIcon, PrimaryPushButton, PushButton, ToolButton
 
+from openwopan.ui.table_cells import make_list_item
+
 TransferMode = Literal["move", "copy"]
 
 
@@ -120,6 +122,7 @@ class TargetFolderDialog(QDialog):
     def show_entries(self, entries: Sequence[TargetEntry]) -> None:
         """Display one browsed level, dropping excluded folders."""
         usable = [entry for entry in entries if entry.item_id not in self._excluded_ids]
+        previous_selection = self._selected_target
         self._show_entries(usable)
         if self._pending_appends and self._pending_entry is not None:
             self._path.append(self._pending_entry)
@@ -130,6 +133,11 @@ class TargetFolderDialog(QDialog):
         self._ok_button.setText(self._format_ok_text())
         selected = self._pending_selection
         self._pending_selection = None
+        if selected is None:
+            selected = next(
+                (entry for entry in usable if entry.item_id == previous_selection.item_id),
+                None,
+            )
         if selected is not None:
             matched = self._find_list_item(selected.item_id)
             if matched is not None:
@@ -170,9 +178,9 @@ class TargetFolderDialog(QDialog):
     def _show_entries(self, entries: Sequence[TargetEntry]) -> None:
         self._folder_list.clear()
         for entry in entries:
-            list_item = QListWidgetItem(FluentIcon.FOLDER.icon(), entry.name)
-            list_item.setData(Qt.ItemDataRole.UserRole, entry)
-            self._folder_list.addItem(list_item)
+            self._folder_list.addItem(
+                make_list_item(entry.name, icon=FluentIcon.FOLDER.icon(), data=entry)
+            )
 
     def _on_item_clicked(self, item: QListWidgetItem) -> None:
         entry = item.data(Qt.ItemDataRole.UserRole)

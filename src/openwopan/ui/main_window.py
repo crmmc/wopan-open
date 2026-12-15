@@ -36,7 +36,6 @@ from PySide6.QtWidgets import (
     QRadioButton,
     QSplitter,
     QStackedWidget,
-    QTableWidgetItem,
     QTreeWidgetItem,
     QVBoxLayout,
     QWidget,
@@ -118,6 +117,7 @@ from openwopan.ui.formatting import format_kind as _format_kind
 from openwopan.ui.formatting import format_size as _format_size
 from openwopan.ui.recycle_interface import RecycleInterface
 from openwopan.ui.search_window import SearchResultsWindow
+from openwopan.ui.table_cells import FixedColumnWidths, set_row_cells
 from openwopan.ui.table_view import (
     FRAME_STYLE,
     NO_MATCH_TEXT,
@@ -226,6 +226,8 @@ ROOT_DISPLAY_NAME = "/"
 FILE_COL_NAME = 0
 FILE_COL_KIND = 1
 FILE_COL_SIZE = 2
+_FILE_RIGHT_COLUMNS = frozenset({FILE_COL_KIND, FILE_COL_SIZE})
+_MISSING_ITEM_STATUS = "目标对象不在当前列表中（可能已被移动或删除）"
 FILE_TYPE_FILTER_ALL = "全部"
 FILE_TYPE_FILTER_FOLDERS = "仅文件夹"
 FILE_TYPE_FILTER_FILES = "仅文件"
@@ -1109,8 +1111,8 @@ class FileInterface(QWidget):
         # rendered sequence is type-filter + sort applied to the backing list.
         self._sort_state = TableSortState()
         self._type_filter = FILE_TYPE_FILTER_ALL
-        # 类型/大小列的实测最宽文本（字体度量），用于跳过列宽重算。
-        self._file_column_text_width: dict[int, int] = {}
+        # 类型/大小列的实测最宽文本（字体度量）与列宽缓存。
+        self._column_widths = FixedColumnWidths((FILE_COL_KIND, FILE_COL_SIZE))
         # 上次渲染的行身份与文本快照；追加式刷新只重建新增行。
         self._rendered_ids: list[str] = []
         self._rendered_values: list[tuple[str, str, str]] = []
@@ -1483,7 +1485,7 @@ class FileInterface(QWidget):
             self._rebuild_rows(len(self._rendered_ids), values, ids)
         self._rendered_ids = ids
         self._rendered_values = values
-        self._sync_column_widths(items)
+        self._sync_column_widths(values)
 
     def _rebuild_rows(
         self, start: int, values: list[tuple[str, str, str]], ids: list[str]
@@ -1501,46 +1503,12 @@ class FileInterface(QWidget):
     def _set_row_values(
         self, row: int, values: tuple[str, str, str], item_id: str
     ) -> None:
-        for column, value in enumerate(values):
-            table_item = QTableWidgetItem(value)
-            table_item.setData(Qt.ItemDataRole.UserRole, item_id)
-            if column in (1, 2):
-                table_item.setTextAlignment(
-                    Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignRight
-                )
-            self.file_table.setItem(row, column, table_item)
+        set_row_cells(
+            self.file_table, row, values, identity=item_id, right_columns=_FILE_RIGHT_COLUMNS
+        )
 
-    def _sync_column_widths(self, items: tuple[WopanItem, ...]) -> None:
-        """Fit the type/size columns without a layout-time rescan.
-
-        ``ResizeToContents`` re-measures the whole column after each refill;
-        measured on this host the second refill of a 40-row listing costs
-        ~148 ms and a 1000-row listing ~2 minutes, freezing the GUI whenever
-        an upload success refreshes the file page (T07 enqueue-1000). The
-        columns are pinned to ``Fixed`` and sized from
-        ``sizeHintForColumn`` — verified equal to the ``ResizeToContents``
-        widths on every probed data set — but only when the widest text may
-        have grown: a cheap font-metrics scan (linear, same font) decides,
-        and an unchanged maximum reuses the cached width.
-        """
-        header = self.file_table.horizontalHeader()
-        if header is None:  # pragma: no cover - docs/testing-exemptions.md
-            return
-        metrics = self.file_table.fontMetrics()
-        texts = {
-            1: [_format_kind(item.kind) for item in items],
-            2: [_format_size(item.size, item.kind) for item in items],
-        }
-        for column in (1, 2):
-            if header.sectionResizeMode(column) != QHeaderView.ResizeMode.Fixed:
-                header.setSectionResizeMode(column, QHeaderView.ResizeMode.Fixed)
-            widest = max((metrics.horizontalAdvance(text) for text in texts[column]), default=0)
-            if widest <= self._file_column_text_width.get(column, -1):
-                continue
-            self._file_column_text_width[column] = widest
-            width = self.file_table.sizeHintForColumn(column)
-            if header.sectionSize(column) != width:
-                header.resizeSection(column, width)
+    def _sync_column_widths(self, values: list[tuple[str, str, str]]) -> None:
+        self._column_widths.sync(self.file_table, values)
 
     def _delete_selected_row(self) -> None:
         rows = self._window.selected_rows()
@@ -2865,19 +2833,32 @@ class MainWindow(_MainWindowBase):
         else:
             self.refresh_current_directory()
 
-    def _select_item_row(self, item_id: str) -> None:
-        """Select and scroll to the row whose item id matches."""
+    def _row_for_item_id(self, item_id: str) -> int | None:
         for row, item in enumerate(self._visible_items()):
             if item.item_id == item_id:
-                table = self.file_interface.file_table
-                table.selectRow(row)
-                table.scrollToItem(
-                    table.item(row, 0),
-                    QAbstractItemView.ScrollHint.PositionAtCenter,
-                )
-                self.update_operation_controls()
+                return row
+        return None
+
+    def _row_action(self, item_id: str, action: Callable[[int], None]) -> Callable[[], None]:
+        def trigger() -> None:
+            row = self._row_for_item_id(item_id)
+            if row is None:
+                self._set_status(_MISSING_ITEM_STATUS)
                 return
-        self._set_status("目标对象不在当前列表中（可能已被移动或删除）")
+            action(row)
+
+        return trigger
+
+    def _select_item_row(self, item_id: str) -> None:
+        """Select and scroll to the row whose item id matches."""
+        row = self._row_for_item_id(item_id)
+        if row is None:
+            self._set_status(_MISSING_ITEM_STATUS)
+            return
+        table = self.file_interface.file_table
+        table.selectRow(row)
+        table.scrollToItem(table.item(row, 0), QAbstractItemView.ScrollHint.PositionAtCenter)
+        self.update_operation_controls()
 
     def open_tree_path(self, path_ids: tuple[str, ...], path_names: tuple[str, ...]) -> None:
         """Navigate to the folder identified by a folder-tree node path."""
@@ -3094,6 +3075,9 @@ class MainWindow(_MainWindowBase):
         items = self._items_at_rows(rows)
         if not items:
             return
+        self._start_delete_items(tuple(items))
+
+    def _start_delete_items(self, items: tuple[WopanItem, ...]) -> None:
         if self._file_browser is None:
             self._set_status("请先登录")
             return
@@ -3103,10 +3087,9 @@ class MainWindow(_MainWindowBase):
             InfoBar.warning(title="删除", content="已有删除任务进行中，请稍候", parent=self)
             return
         file_browser = self._file_browser
-        batch = tuple(items)
         self.file_interface.set_operation_busy(True)
         thread = QThread(self)
-        worker = BrowserOperationWorker(lambda: file_browser.delete_items(batch))
+        worker = BrowserOperationWorker(lambda: file_browser.delete_items(items))
         worker.moveToThread(thread)
         thread.started.connect(worker.run)
         worker.succeeded.connect(self._on_delete_succeeded)
@@ -4492,19 +4475,27 @@ class MainWindow(_MainWindowBase):
         dialog.deleteLater()
 
     def prompt_rename_item(self, row: int) -> None:
-        """Prompt for a new name and rename a row."""
+        """Prompt for a new name and rename the confirmed item identity."""
         item = self._item_at_row(row)
         if item is None:
             return
+        item_id = item.item_id
         dialog = NameInputDialog(
             title="重命名",
             hint="请输入新的名称",
             default_text=item.name,
             parent=self,
         )
-        if dialog.exec() == QDialog.DialogCode.Accepted:
-            self.rename_displayed_item(row, dialog.name_text())
+        accepted = dialog.exec() == QDialog.DialogCode.Accepted
+        new_name = dialog.name_text() if accepted else ""
         dialog.deleteLater()
+        if not accepted:
+            return
+        current_row = self._row_for_item_id(item_id)
+        if current_row is None:
+            self._set_status(_MISSING_ITEM_STATUS)
+            return
+        self.rename_displayed_item(current_row, new_name)
 
     def prompt_delete_item(self, row: int) -> None:
         """Confirm and delete a row, batching the full selection when included."""
@@ -4527,7 +4518,7 @@ class MainWindow(_MainWindowBase):
         accepted = message.exec()
         message.deleteLater()
         if accepted:
-            self.delete_displayed_items(rows)
+            self._start_delete_items(tuple(items))
 
     def prompt_move_item(self, row: int) -> None:
         """Prompt for a target directory and move a row (or the full selection)."""
@@ -4780,8 +4771,8 @@ class MainWindow(_MainWindowBase):
             self._set_status("请先登录")
             return
         files = [
-            (index, item)
-            for index, item in zip(rows, items, strict=True)
+            item
+            for item in items
             if item.kind is WopanItemKind.FILE and item.download_id
         ]
         if not files:
@@ -4789,10 +4780,10 @@ class MainWindow(_MainWindowBase):
             InfoBar.warning(title="下载", content="只能下载文件", parent=self)
             return
         if len(files) == 1 and self._settings.ask_download_location:
-            index, item = files[0]
+            item = files[0]
             path_text, _selected_filter = QFileDialog.getSaveFileName(self, "保存文件", item.name)
             if path_text:
-                self.download_displayed_item(index, Path(path_text))
+                self._submit_download_items([(item, Path(path_text))])
             return
         if self._settings.ask_download_location:
             folder_text = QFileDialog.getExistingDirectory(self, "选择下载目录")
@@ -4801,7 +4792,7 @@ class MainWindow(_MainWindowBase):
             folder = Path(folder_text)
         else:
             folder = self._settings.default_download_path
-        paths = [(item, folder / _safe_local_file_name(item.name)) for _, item in files]
+        paths = [(item, folder / _safe_local_file_name(item.name)) for item in files]
         self._submit_download_items(paths, automatic=not self._settings.ask_download_location)
 
     def _resolve_automatic_download_path(self, remote_name: str) -> Path | None:
@@ -4879,16 +4870,19 @@ class MainWindow(_MainWindowBase):
             menu.addAction("上传文件", self.prompt_upload_file)
             menu.addAction("上传文件夹", self.prompt_upload_folder)
         else:
+            item_id = item.item_id
             if item.kind is WopanItemKind.FOLDER:
-                menu.addAction("打开", lambda: self.enter_displayed_folder(row))
+                menu.addAction("打开", self._row_action(item_id, self.enter_displayed_folder))
             else:
                 download_action = QAction("下载", self)
-                download_action.triggered.connect(lambda: self.prompt_download_item(row))
+                download_action.triggered.connect(
+                    self._row_action(item_id, self.prompt_download_item)
+                )
                 menu.addAction(download_action)
-            menu.addAction("重命名", lambda: self.prompt_rename_item(row))
-            menu.addAction("移动", lambda: self.prompt_move_item(row))
-            menu.addAction("复制", lambda: self.prompt_copy_item(row))
-            menu.addAction("删除", lambda: self.prompt_delete_item(row))
+            menu.addAction("重命名", self._row_action(item_id, self.prompt_rename_item))
+            menu.addAction("移动", self._row_action(item_id, self.prompt_move_item))
+            menu.addAction("复制", self._row_action(item_id, self.prompt_copy_item))
+            menu.addAction("删除", self._row_action(item_id, self.prompt_delete_item))
         viewport = table.viewport()
         if viewport is None:  # pragma: no cover - docs/testing-exemptions.md
             return

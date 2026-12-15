@@ -10,7 +10,6 @@ from PySide6.QtWidgets import (
     QAbstractItemView,
     QHBoxLayout,
     QHeaderView,
-    QTableWidgetItem,
     QVBoxLayout,
     QWidget,
 )
@@ -18,6 +17,7 @@ from qfluentwidgets import BodyLabel, MessageBox, PushButton, SearchLineEdit, Ta
 from qfluentwidgets import FluentIcon as FIF
 
 from openwopan.ui.formatting import format_items_summary, format_kind, format_size
+from openwopan.ui.table_cells import IDENTITY_ROLE, set_row_cells
 from openwopan.ui.table_view import (
     NO_MATCH_TEXT,
     TableSortState,
@@ -33,6 +33,7 @@ COL_KIND = 1
 COL_SIZE = 2
 COL_DELETED_AT = 3
 COL_KEEP_DAYS = 4
+_RIGHT_COLUMNS = frozenset({COL_KIND, COL_SIZE, COL_DELETED_AT, COL_KEEP_DAYS})
 EMPTY_STATE_TEXT = "回收站是空的"
 UNKNOWN_VALUE = "--"
 DELETE_TIME_FORMAT = "%Y-%m-%d %H:%M:%S"
@@ -161,14 +162,13 @@ class RecycleInterface(QWidget):
                 _format_deleted_at(item.deleted_at),
                 _format_keep_days(item.keep_days),
             )
-            for column, value in enumerate(values):
-                table_item = QTableWidgetItem(value)
-                table_item.setData(Qt.ItemDataRole.UserRole, item.delete_no)
-                if column in (COL_KIND, COL_SIZE, COL_DELETED_AT, COL_KEEP_DAYS):
-                    table_item.setTextAlignment(
-                        Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignRight
-                    )
-                self.item_table.setItem(row, column, table_item)
+            set_row_cells(
+                self.item_table,
+                row,
+                values,
+                identity=item.delete_no,
+                right_columns=_RIGHT_COLUMNS,
+            )
         has_items = bool(self._items)
         has_visible = bool(visible)
         self.item_table.setVisible(has_visible)
@@ -201,7 +201,18 @@ class RecycleInterface(QWidget):
         if selection_model is None:  # pragma: no cover - docs/testing-exemptions.md
             return ()
         rows = sorted(index.row() for index in selection_model.selectedRows())
-        return tuple(self._visible[row] for row in rows)
+        by_delete_no = {item.delete_no: item for item in self._visible}
+        selected: list[WopanRecycleItem] = []
+        for row in rows:
+            cell = self.item_table.item(row, COL_NAME)
+            if cell is None:
+                if 0 <= row < len(self._visible):
+                    selected.append(self._visible[row])
+                continue
+            item = by_delete_no.get(cell.data(IDENTITY_ROLE))
+            if item is not None:
+                selected.append(item)
+        return tuple(selected)
 
     def _update_action_buttons(self) -> None:
         has_selection = bool(self.selected_items())

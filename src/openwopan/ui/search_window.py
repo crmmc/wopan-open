@@ -16,6 +16,7 @@ from PySide6.QtWidgets import (
 from qfluentwidgets import BodyLabel, TableWidget
 
 from openwopan.ui.formatting import format_size as _format_item_size
+from openwopan.ui.table_cells import IDENTITY_ROLE, make_table_item
 from openwopan.wopan.client import SEARCH_DEFAULT_PAGE_SIZE
 from openwopan.wopan.models import WopanItem, WopanItemKind
 
@@ -190,15 +191,21 @@ class SearchResultsWindow(QDialog):
         for offset, item in enumerate(items):
             row = previous + offset
             self._items.append(item)
-            self.result_table.setItem(row, COL_SEARCH_NAME, QTableWidgetItem(item.name))
+            self.result_table.setItem(
+                row,
+                COL_SEARCH_NAME,
+                make_table_item(item.name, identity=item.item_id),
+            )
             self.result_table.setItem(
                 row,
                 COL_SEARCH_SIZE,
-                QTableWidgetItem(_format_item_size(item.size, item.kind)),
+                make_table_item(_format_item_size(item.size, item.kind)),
             )
-            location_item = QTableWidgetItem(UNRESOLVED_LOCATION)
-            location_item.setData(Qt.ItemDataRole.UserRole, item.parent_id)
-            self.result_table.setItem(row, COL_SEARCH_LOCATION, location_item)
+            self.result_table.setItem(
+                row,
+                COL_SEARCH_LOCATION,
+                make_table_item(UNRESOLVED_LOCATION, identity=item.parent_id),
+            )
         self._has_more = len(items) >= SEARCH_DEFAULT_PAGE_SIZE
         if not self._items:
             self._set_status("未找到匹配文件")
@@ -286,7 +293,15 @@ class SearchResultsWindow(QDialog):
                 location_item.setText(_format_path(path))
 
     def _result_item_at_row(self, row: int) -> WopanItem | None:
-        return self._items[row] if 0 <= row < len(self._items) else None
+        if row < 0 or row >= self.result_table.rowCount():
+            return None
+        cell = self.result_table.item(row, COL_SEARCH_NAME)
+        identity = cell.data(IDENTITY_ROLE) if cell is not None else None
+        if identity is not None:
+            return next((item for item in self._items if item.item_id == identity), None)
+        if row < len(self._items):
+            return self._items[row]
+        return None
 
     def _on_item_double_clicked(self, item: QTableWidgetItem) -> None:
         row = item.row()

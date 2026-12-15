@@ -18,6 +18,7 @@ from qfluentwidgets import TableWidget
 
 from openwopan.tasks.transfer_record import TransferKey, TransferRecord
 from openwopan.ui.formatting import format_bytes, format_optional_bytes
+from openwopan.ui.table_cells import set_row_cells
 
 TRANSFER_TABLE_HEADERS = ("名称", "大小", "进度", "速度", "状态", "操作")
 TRANSFER_COL_NAME = 0
@@ -43,7 +44,6 @@ _FIXED_COLUMN_WIDTHS = {
 _TRANSFER_RIGHT_COLUMNS = frozenset(
     {TRANSFER_COL_SIZE, TRANSFER_COL_PROGRESS, TRANSFER_COL_SPEED, TRANSFER_COL_STATUS}
 )
-_TRANSFER_RIGHT_ALIGNMENT = Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignRight
 
 
 def format_speed(speed_bps: float) -> str:
@@ -220,14 +220,15 @@ class TransferTableRenderer:
                 format_speed(record.speed_bps),
                 record.status,
             )
-            for column, value in enumerate(values):
-                item = QTableWidgetItem(value)
-                item.setData(Qt.ItemDataRole.UserRole, record.task_id)
-                if column == TRANSFER_COL_NAME:
-                    item.setToolTip(record.name)
-                if column in _TRANSFER_RIGHT_COLUMNS:
-                    item.setTextAlignment(_TRANSFER_RIGHT_ALIGNMENT)
-                self.table.setItem(row, column, item)
+            set_row_cells(
+                self.table,
+                row,
+                values,
+                identity=record.task_id,
+                right_columns=_TRANSFER_RIGHT_COLUMNS,
+                tooltips={TRANSFER_COL_NAME: record.name},
+                item_factory=QTableWidgetItem,
+            )
             self._item_rows.add(row)
             return
         self._set_text(row, TRANSFER_COL_NAME, record.name)
