@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Callable, Sequence
 from datetime import datetime
+from types import SimpleNamespace
 
 import pytest
 from PySide6.QtCore import Qt
@@ -34,6 +35,14 @@ EMPTY_STATUS = "回收站已清空"
 @pytest.fixture(autouse=True)
 def _sync_recycle_threads(sync_threads: None) -> None:
     """Run main-window workers synchronously via the shared sync fixture."""
+
+
+def _set_task_busy(window: MainWindow, tag: str) -> None:
+    window._tasks._entries[(tag, None)] = SimpleNamespace(tag=tag, key=None)
+
+
+def _clear_task_busy(window: MainWindow, tag: str) -> None:
+    window._tasks._entries.pop((tag, None), None)
 
 
 def _accept_result_exec() -> Callable[..., object]:
@@ -492,23 +501,23 @@ def test_recycle_actions_ignore_empty_batch(qapp: QApplication) -> None:
 def test_recycle_list_skips_while_busy(qapp: QApplication) -> None:
     browser = _RecycleBrowser()
     window = MainWindow(browser)
-    window._recycle_list_thread = object()  # type: ignore[assignment]
+    _set_task_busy(window, "recycle_list")
 
     window.refresh_recycle_items()
 
     assert browser.list_calls == 0
-    window._recycle_list_thread = None
+    _clear_task_busy(window, "recycle_list")
 
 
 def test_recycle_action_skips_while_busy(qapp: QApplication) -> None:
     browser = _RecycleBrowser()
     window = MainWindow(browser)
-    window._recycle_action_thread = object()  # type: ignore[assignment]
+    _set_task_busy(window, "recycle_action")
 
     window._restore_recycle_items(("d-1",))
 
     assert browser.restored_delete_nos == []
-    window._recycle_action_thread = None
+    _clear_task_busy(window, "recycle_action")
 
 
 # ---------------------------------------------------------------------------

@@ -125,7 +125,11 @@ def test_main_handles_session_marker_and_crash_dialogs(
     monkeypatch.setattr(main_module, "setTheme", lambda _theme: None)
     monkeypatch.setattr(main_module, "build_dependencies", lambda: dependencies)
     monkeypatch.setattr(main_module, "AppDependencies", lambda **kwargs: SimpleNamespace(**kwargs))
-    monkeypatch.setattr(main_module, "MainWindow", lambda **_kwargs: object())
+    monkeypatch.setattr(
+        main_module,
+        "MainWindow",
+        lambda **_kwargs: SimpleNamespace(show=lambda: None),
+    )
     monkeypatch.setattr(
         main_module,
         "ApplicationController",

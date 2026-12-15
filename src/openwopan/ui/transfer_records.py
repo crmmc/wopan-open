@@ -114,6 +114,22 @@ class TransferRecordCollection:
         self.records[:] = kept
         self._reindex()
 
+    def retain_account(self, account_id: str | None) -> list[TransferRecord]:
+        """Keep only rows of ``account_id`` (None clears all); return dropped rows."""
+        if account_id is None:
+            dropped = list(self.records)
+            if dropped:
+                self.records.clear()
+                self._reindex()
+            return dropped
+        dropped = [record for record in self.records if record.account_id != account_id]
+        if dropped:
+            self.records[:] = [
+                record for record in self.records if record.account_id == account_id
+            ]
+            self._reindex()
+        return dropped
+
     def _reindex(self) -> None:
         self._positions = {
             (record.task_id, record.account_id): row

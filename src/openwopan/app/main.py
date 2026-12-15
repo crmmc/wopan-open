@@ -114,6 +114,9 @@ def main(argv: Sequence[str] | None = None) -> int:
     if is_smoke_test:
         QTimer.singleShot(0, app.quit)
     else:
+        # First window paints in the login placeholder state before any
+        # remote validation result is required.
+        window.show()
         QTimer.singleShot(0, controller.start)
         if unclean_previous_session:
             # 注册顺序即触发顺序：主窗口先显示，提示随后非阻塞浮出——

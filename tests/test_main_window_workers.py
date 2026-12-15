@@ -12,7 +12,7 @@ import time
 from collections.abc import Callable, Sequence
 from pathlib import Path
 from types import SimpleNamespace
-from typing import Any, cast
+from typing import Any
 
 import pytest
 from PySide6.QtCore import QItemSelectionModel, QMimeData, QPoint, Qt, QThread, QTimer, QUrl
@@ -116,6 +116,8 @@ def _sync_worker_tests(request: pytest.FixtureRequest) -> None:
         "test_upload_conflict_check_runs_off_gui_thread",
         "test_close_ignores_late_upload_check_result",
         "test_transfer_purge_runs_off_gui_thread",
+        "test_close_window_logs_timeout_and_accepts_close",
+        "test_abandoned_thread_leaves_keep_alive_when_finished",
     }
     if request.node.name.split("[", 1)[0] not in real_thread_tests:
         request.getfixturevalue("sync_threads")
@@ -379,6 +381,19 @@ def _wait_until(qapp: QApplication, predicate, timeout: float = 5.0) -> bool:
             return True
         time.sleep(0.01)
     return predicate()
+
+
+def _set_task_busy(window: MainWindow, tag: str) -> None:
+    window._tasks._entries[(tag, None)] = SimpleNamespace(tag=tag, key=None)
+
+
+def _clear_task_busy(window: MainWindow, tag: str) -> None:
+    window._tasks._entries.pop((tag, None), None)
+
+
+def _close_window_and_wait(qapp: QApplication, window: MainWindow) -> None:
+    window.close()
+    assert _wait_until(qapp, lambda: window._shutdown_complete)
 
 
 class _CloseBlockingDownloadBrowser(WorkerFileBrowser):
@@ -733,7 +748,7 @@ def test_visibility_check_waits_for_refresh_completion(
             qapp,
             lambda: (
                 "未在当前目录看到" not in window.status_message()
-                and window._create_thread is None
+                and not window._tasks.busy("create")
                 and not window.directory_busy()
             ),
         )
@@ -763,7 +778,7 @@ def test_create_folder_updates_ui_on_gui_thread(qapp: QApplication) -> None:
     window.create_folder_with_name("Reports")
 
     assert _wait_until(
-        qapp, lambda: window._create_thread is None and not window.directory_busy()
+        qapp, lambda: not window._tasks.busy("create") and not window.directory_busy()
     )
     assert window.create_handler_thread_id == gui_thread_id
     assert create_thread_ids and create_thread_ids[0] != gui_thread_id
@@ -806,7 +821,8 @@ def test_target_create_folder_updates_ui_on_gui_thread(qapp: QApplication) -> No
 
     assert _wait_until(
         qapp,
-        lambda: window._target_create_thread is None and window._target_load_thread is None,
+        lambda: not window._tasks.busy("target_create")
+        and not window._tasks.busy("target_load"),
     )
     assert window.create_handler_thread_id == gui_thread_id
     assert create_thread_ids and create_thread_ids[0] != gui_thread_id
@@ -828,8 +844,7 @@ def test_create_folder_failure_clears_thread_and_reports_status(
     window = MainWindow(FailingCreateBrowser())
     window.create_folder_with_name("name")
 
-    assert window._create_thread is None
-    assert window._create_worker is None
+    assert not window._tasks.busy("create")
     assert window.status_message() == "新建文件夹失败：create down"
 
 
@@ -905,21 +920,22 @@ def test_close_window_cancels_and_joins_running_download(
     window = MainWindow(browser)
     task_id = "download-close"
     window._start_download_task(_file_item(), tmp_path / "report.txt", task_id)
-    thread = window._download_thread
-    assert thread is not None
 
     try:
         assert _wait_until(qapp, browser.started.is_set)
 
         window.close()
+        assert _wait_until(qapp, lambda: window._shutdown_complete)
 
         assert browser.cancelled.is_set()
-        assert thread.wait(500)
-        assert not thread.isRunning()
+        assert window._tasks.active_count() == 0
+        assert all(
+            not child.isRunning()
+            for child in window.findChildren(QThread)
+        )
     finally:
         browser.release.set()
-        thread.quit()
-        thread.wait(3000)
+        qapp.processEvents()
 
 
 def test_close_window_does_not_finish_folder_batch_midway(
@@ -969,13 +985,12 @@ def test_close_window_closes_scheduler_without_waiting_on_gui_thread(
     event = QCloseEvent()
     window.closeEvent(event)
 
-    assert event.isAccepted()
+    assert not event.isAccepted()
+    assert _wait_until(qapp, lambda: window._shutdown_complete)
     assert len(close_calls) == 1
     assert close_calls[0][0] is False
     assert close_calls[0][1] != gui_thread_id
-    qapp.processEvents()
-    assert window._download_close_thread is None
-    assert window._download_close_worker is None
+    assert window._tasks.active_count() == 0
 
 
 def test_close_window_without_active_transfer_is_noop(qapp: QApplication) -> None:
@@ -984,16 +999,18 @@ def test_close_window_without_active_transfer_is_noop(qapp: QApplication) -> Non
 
     window.closeEvent(event)
 
-    assert event.isAccepted()
-    assert window._download_thread is None
-    assert None is None
+    assert not event.isAccepted()
+    assert _wait_until(qapp, lambda: window._shutdown_complete)
+    assert not window._tasks.busy("download")
     assert not window.directory_busy()
-    assert window._folder_prepare_thread is None
+    assert not window._tasks.busy("folder_upload")
 
 
 def test_finished_thread_is_deleted_by_gui_cleanup(
     qapp: QApplication, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    import openwopan.app.window_tasks as window_tasks_module
+
     delete_later_calls: list[bool] = []
     worker_delete_later_calls: list[bool] = []
 
@@ -1007,7 +1024,7 @@ def test_finished_thread_is_deleted_by_gui_cleanup(
         def deleteLater(self) -> None:
             delete_later_calls.append(True)
 
-    monkeypatch.setattr(main_window_module, "QThread", TrackingThread)
+    monkeypatch.setattr(window_tasks_module, "QThread", TrackingThread)
     monkeypatch.setattr(
         main_window_module.BrowserOperationWorker,
         "deleteLater",
@@ -1047,36 +1064,56 @@ def test_finished_thread_is_deleted_by_gui_cleanup(
 def test_close_window_logs_timeout_and_accepts_close(
     qapp: QApplication,
     caplog: pytest.LogCaptureFixture,
+    monkeypatch: pytest.MonkeyPatch,
     direction: str,
 ) -> None:
+    import openwopan.app.window_tasks as window_tasks_module
+
     window = MainWindow()
-    thread = _RefusingThread()
-    task_id = f"{direction}-close"
-    control: DownloadTaskControl | None = None
-    if direction == "download":
-        window._download_thread = thread  # type: ignore[assignment]
-        window._download_task_id = task_id
-        control = DownloadTaskControl()
-        window._download_controls[task_id] = control
-    elif direction == "folder_upload":
-        window._folder_prepare_thread = thread  # type: ignore[assignment]
-    else:
-        field = f"_{direction}_thread"
-        setattr(window, field, thread)
+    monkeypatch.setattr(main_window_module, "SHUTDOWN_TIMEOUT_MS", 50)
+    gate = threading.Event()
+    started = threading.Event()
+    stop_called = threading.Event()
+    control = DownloadTaskControl() if direction == "download" else None
+    request_stop = control.request_cancel if control is not None else stop_called.set
+
+    def block() -> None:
+        started.set()
+        gate.wait(5)
+
+    assert window._tasks.run(
+        direction,
+        block,
+        on_succeeded=lambda _result: None,
+        on_failed=lambda _message: None,
+        on_login_required=lambda _message: None,
+        request_stop=request_stop,
+    )
+    assert _wait_until(qapp, started.is_set)
+    thread = next(child for child in window.findChildren(QThread) if child.isRunning())
 
     event = QCloseEvent()
-    with caplog.at_level("WARNING", logger=main_window_module.LOGGER.name):
+    with caplog.at_level("WARNING", logger=window_tasks_module.LOGGER.name):
         window.closeEvent(event)
+        assert not event.isAccepted()
+        assert _wait_until(qapp, lambda: window._shutdown_complete)
 
-    assert event.isAccepted()
-    assert thread.quit_called
-    assert thread.set_parent_values == [None]
-    assert thread.wait_timeouts == [main_window_module.THREAD_JOIN_TIMEOUT_MS]
-    assert "main_window.close.thread_abandoned" in caplog.text
-    assert f"direction={direction}" in caplog.text
-    if direction == "download":
-        assert control is not None
+    assert thread.parent() is None
+    assert any(kept is thread for kept, _w in window_tasks_module._THREAD_KEEP_ALIVE)
+    assert "window_tasks.task_abandoned" in caplog.text
+    assert f"tag={direction}" in caplog.text
+    assert window._tasks.active_count() == 0
+    if control is not None:
         assert control.stop_result() == "cancelled"
+    else:
+        assert stop_called.is_set()
+    gate.set()
+    assert _wait_until(
+        qapp,
+        lambda: not any(
+            kept is thread for kept, _w in window_tasks_module._THREAD_KEEP_ALIVE
+        ),
+    )
 
 
 def test_close_window_accepts_with_in_flight_directory_request(qapp: QApplication) -> None:
@@ -1097,27 +1134,51 @@ def test_close_window_accepts_with_in_flight_directory_request(qapp: QApplicatio
     event = QCloseEvent()
     window.closeEvent(event)
 
-    assert event.isAccepted()
+    assert not event.isAccepted()
     assert not window.directory_busy()
+    assert _wait_until(qapp, lambda: window._shutdown_complete)
     release.set()
     qapp.processEvents()
     assert window.displayed_items() == ()
 
 
 def test_abandoned_thread_leaves_keep_alive_when_finished(qapp: QApplication) -> None:
-    window = MainWindow()
-    thread = _RefusingThread()
-    window._download_thread = thread  # type: ignore[assignment]
+    import openwopan.app.window_tasks as window_tasks_module
 
-    event = QCloseEvent()
-    window.closeEvent(event)
+    runner = window_tasks_module.WindowTaskRunner()
+    gate = threading.Event()
+    started = threading.Event()
 
-    assert event.isAccepted()
-    assert thread in main_window_module._THREAD_KEEP_ALIVE
+    def block() -> None:
+        started.set()
+        gate.wait(5)
 
-    thread.finished.emit()
+    assert runner.run(
+        "stuck",
+        block,
+        on_succeeded=lambda _result: None,
+        on_failed=lambda _message: None,
+        on_login_required=lambda _message: None,
+    )
+    assert _wait_until(qapp, started.is_set)
+    thread = next(child for child in runner.findChildren(QThread) if child.isRunning())
+    idle: list[bool] = []
 
-    assert thread not in main_window_module._THREAD_KEEP_ALIVE
+    runner.quiesce(idle.append, timeout_ms=30)
+
+    assert _wait_until(qapp, lambda: bool(idle))
+    assert idle == [True]
+    assert runner.active_count() == 0
+    assert any(kept is thread for kept, _w in window_tasks_module._THREAD_KEEP_ALIVE)
+
+    gate.set()
+
+    assert _wait_until(
+        qapp,
+        lambda: not any(
+            kept is thread for kept, _w in window_tasks_module._THREAD_KEEP_ALIVE
+        ),
+    )
 
 
 def test_close_window_stuck_thread_exits_subprocess() -> None:
@@ -1127,40 +1188,62 @@ def test_close_window_stuck_thread_exits_subprocess() -> None:
     # must let the window close and the process exit with status 0.
     script = r"""
 import os
+import threading
+import time
 os.environ["QT_QPA_PLATFORM"] = "offscreen"
 
-from PySide6.QtCore import QThread, QTimer
+from PySide6.QtCore import QTimer
 from PySide6.QtWidgets import QApplication
+import openwopan.app.window_tasks as window_tasks_module
+import openwopan.ui.main_window as main_window_module
 from openwopan.ui.main_window import MainWindow
 
 
-class StuckThread(QThread):
-    def __init__(self, parent):
-        super().__init__(parent)
-        self.stop_requested = False
-
-    def run(self):
-        while not self.stop_requested:
-            self.msleep(100)
-
-
 app = QApplication([])
+main_window_module.SHUTDOWN_TIMEOUT_MS = 100
 window = MainWindow()
-thread = StuckThread(window)
-window._download_thread = thread
-thread.start()
+gate = threading.Event()
+started = threading.Event()
+
+
+def block():
+    started.set()
+    gate.wait(10)
+
+
+def ignore(_value):
+    pass
+
+
+window._tasks.run(
+    "stuck",
+    block,
+    on_succeeded=ignore,
+    on_failed=ignore,
+    on_login_required=ignore,
+)
 
 
 def shutdown():
-    if not thread.isRunning():
-        raise RuntimeError("stuck thread did not start")
+    if not started.wait(2):
+        raise RuntimeError("stuck task did not start")
     window.close()
+    deadline = time.monotonic() + 5
+    while time.monotonic() < deadline and not window._shutdown_complete:
+        app.processEvents()
+        time.sleep(0.005)
+    if not window._shutdown_complete:
+        raise RuntimeError("close did not complete")
     window.deleteLater()
     app.processEvents()
     print("WINDOW_DESTROYED_WITH_RUNNING_THREAD", flush=True)
-    thread.stop_requested = True
-    if not thread.wait(5000):
-        raise RuntimeError("stuck thread did not stop cooperatively")
+    gate.set()
+    deadline = time.monotonic() + 5
+    while time.monotonic() < deadline and window_tasks_module._THREAD_KEEP_ALIVE:
+        app.processEvents()
+        time.sleep(0.005)
+    if window_tasks_module._THREAD_KEEP_ALIVE:
+        raise RuntimeError("abandoned worker did not finish")
     print("SUBPROCESS_CLOSE_OK", flush=True)
     app.quit()
 
@@ -1195,7 +1278,7 @@ def test_background_download_updates_records_and_clears_task(
     window.refresh_current_directory()
     window.download_displayed_item(1, tmp_path / "report.txt")
 
-    assert window._download_thread is None
+    assert not window._tasks.busy("download")
     records = window.transfer_interface.download_records
     assert [record.status for record in records] == ["已完成"]
     assert browser.download_calls and browser.download_calls[0]["task_id"].startswith("download-")
@@ -1212,7 +1295,7 @@ def test_background_download_failure_marks_record_failed(
     window.refresh_current_directory()
     window.download_displayed_item(1, tmp_path / "report.txt")
 
-    assert window._download_thread is None
+    assert not window._tasks.busy("download")
     records = window.transfer_interface.download_records
     assert records[0].status == "失败"
     assert records[0].error == "network down"
@@ -1236,7 +1319,7 @@ def test_background_download_unexpected_failure_clears_real_thread(
             and window.transfer_interface.download_records[0].status == "失败"
         ),
     )
-    assert _wait_until(qapp, lambda: window._download_thread is None)
+    assert _wait_until(qapp, lambda: not window._tasks.busy("download"))
     assert window.transfer_interface.download_records[0].error == "disk full"
     assert window.status_message() == "下载失败：disk full"
 
@@ -1254,7 +1337,7 @@ def test_background_download_login_required_emits_signal(
     window.refresh_current_directory()
     window.download_displayed_item(1, tmp_path / "report.txt")
 
-    assert window._download_thread is None
+    assert not window._tasks.busy("download")
     assert window.transfer_interface.download_records[0].status == "失败"
     assert messages == ["登录已过期，请重新登录"]
 
@@ -1345,7 +1428,7 @@ def test_folder_prepare_updates_ui_on_gui_thread(qapp: QApplication, tmp_path: P
     assert _wait_until(
         qapp,
         lambda: (
-            window._folder_prepare_thread is None
+            not window._tasks.busy("folder_upload")
             and window._folder_upload_record_id is None
             and len(browser.upload_records()) == 2
             and all(record.status == "已完成" for record in browser.upload_records())
@@ -1364,7 +1447,9 @@ def test_background_download_updates_ui_on_gui_thread(qapp: QApplication, tmp_pa
 
     window.download_displayed_item(1, tmp_path / "report.txt")
 
-    assert _wait_until(qapp, lambda: window._download_thread is None and len(observed) >= 2)
+    assert _wait_until(
+        qapp, lambda: not window._tasks.busy("download") and len(observed) >= 2
+    )
     assert observed == [gui_thread_id] * len(observed)
 
 
@@ -1380,12 +1465,12 @@ def test_start_tasks_reject_missing_browser(qapp: QApplication, tmp_path: Path) 
 
 def test_start_download_task_reports_busy_state(qapp: QApplication) -> None:
     window = MainWindow(WorkerFileBrowser())
-    window._download_thread = QThread(window)
+    _set_task_busy(window, "download")
 
     window._start_download_task(_file_item(), Path("/tmp/x.txt"), "download-1")
 
     assert window.status_message() == "已有下载任务正在进行"
-    window._download_thread = None
+    _clear_task_busy(window, "download")
 
 
 # ---------------------------------------------------------------------------
@@ -1469,12 +1554,12 @@ def test_resume_download_rejects_when_task_active(qapp: QApplication, tmp_path: 
     _register_download_task(
         window, "download-1", target_path=tmp_path / "report.txt", item=_file_item()
     )
-    window._download_thread = QThread(window)
+    _set_task_busy(window, "download")
 
     window._resume_download_task("download-1")
 
     assert window.status_message() == "已有下载任务正在进行"
-    window._download_thread = None
+    _clear_task_busy(window, "download")
 
 
 @pytest.mark.parametrize(
@@ -2059,24 +2144,24 @@ def test_delete_displayed_items_skips_while_busy(qapp: QApplication) -> None:
     browser = WorkerFileBrowser()
     window = MainWindow(browser)
     window.refresh_current_directory()
-    window._delete_thread = object()
+    _set_task_busy(window, "delete")
 
     window.delete_displayed_items([0, 1])
 
     assert [item.name for item in window.displayed_items()] == ["Folder", "report.txt"]
-    window._delete_thread = None
+    _clear_task_busy(window, "delete")
 
 
 def test_move_displayed_items_skips_while_busy(qapp: QApplication) -> None:
     browser = WorkerFileBrowser()
     window = MainWindow(browser)
     window.refresh_current_directory()
-    window._move_thread = object()
+    _set_task_busy(window, "move")
 
     window.move_displayed_items([0, 1], "target-folder")
 
     assert [item.name for item in window.displayed_items()] == ["Folder", "report.txt"]
-    window._move_thread = None
+    _clear_task_busy(window, "move")
 
 
 def test_prompt_delete_items_previews_first_three_names(
@@ -2249,13 +2334,12 @@ def test_copy_displayed_items_maps_login_required(qapp: QApplication) -> None:
 def test_copy_displayed_items_skips_while_busy(qapp: QApplication) -> None:
     window = MainWindow(WorkerFileBrowser())
     window.refresh_current_directory()
-    sentinel = object()
-    window._copy_thread = sentinel
+    _set_task_busy(window, "copy")
 
     window.copy_displayed_items([0, 1], "target-folder")
 
-    assert window._copy_thread is sentinel
-    window._copy_thread = None
+    assert window._tasks.busy("copy")
+    _clear_task_busy(window, "copy")
 
 
 def test_transfer_check_skips_conflicts_and_moves_rest(
@@ -2367,7 +2451,7 @@ def test_target_dialog_receives_folder_only_listings(qapp: QApplication) -> None
 
     assert dialog._folder_list.count() == 0
     assert [entry.item_id for entry in dialog._path] == [ROOT_DIRECTORY_ID, "folder-1"]
-    assert window._target_load_thread is None
+    assert not window._tasks.busy("target_load")
     window._target_dialog = None
     dialog.deleteLater()
 
@@ -2427,7 +2511,7 @@ def test_target_dialog_ignores_requests_while_dialog_closed(qapp: QApplication) 
 
     window._on_target_directory_requested("folder-1")
 
-    assert window._target_load_thread is None
+    assert not window._tasks.busy("target_load")
 
 
 def test_prompt_logout_confirmed_emits_logout(qapp: QApplication, stub_message_box) -> None:
@@ -2552,7 +2636,7 @@ def test_download_target_scan_runs_off_gui_thread(
 
     assert _wait_until(qapp, lambda: bool(browser.download_calls))
     assert scan_threads and all(thread != gui_thread for thread in scan_threads)
-    assert _wait_until(qapp, lambda: window._download_target_thread is None)
+    assert _wait_until(qapp, lambda: not window._tasks.busy("download_target"))
 
 
 def test_download_controls_and_record_removal_run_off_gui_thread(
@@ -2600,7 +2684,7 @@ def test_download_controls_and_record_removal_run_off_gui_thread(
     assert window.transfer_interface._find_record("download", task_id) is not None
 
     release.set()
-    assert _wait_until(qapp, lambda: window._download_operation_thread is None)
+    assert _wait_until(qapp, lambda: not window._tasks.busy("download_operation"))
     assert [name for name, _ in calls] == ["pause", "resume", "cancel", "remove"]
     assert all(thread != gui_thread for _, thread in calls)
     assert window.transfer_interface._find_record("download", task_id) is None
@@ -2630,10 +2714,10 @@ def test_overlapping_download_submissions_keep_both_threads_tracked(
     window._submit_download_items(
         [(_file_item("second", "report.txt"), tmp_path / "report.txt")], automatic=True
     )
-    assert _wait_until(qapp, lambda: len(window._download_submit_threads) == 2)
+    assert _wait_until(qapp, lambda: window._tasks.active_count("download_submit") == 2)
     release.set()
     assert _wait_until(qapp, lambda: len(window.transfer_interface.download_records) == 2)
-    assert _wait_until(qapp, lambda: not window._download_submit_threads)
+    assert _wait_until(qapp, lambda: not window._tasks.active_count("download_submit"))
     assert {record.task_id for record in window.transfer_interface.download_records} == {
         "first",
         "second",
@@ -3417,9 +3501,7 @@ def test_download_worker_callbacks_from_a_closed_generation_are_ignored(
     # An explicit resume opens a new execution generation; the new execution
     # is running (non-terminal), as it is while its worker reports progress.
     window._start_download_task(_file_item(), Path("/tmp/report.txt"), task_id)
-    window._download_thread = None  # fall back to the direct restart path
     window._resume_download_task(task_id)
-    window._download_thread = None
     assert record.generation == 1
     record.status = "下载中"
     bytes_after_retry = record.bytes_done
@@ -4090,7 +4172,7 @@ def test_download_recovery_reruns_when_relogin_beats_inflight_thread(
     window._clear_download_recovery()
 
     assert window._download_recovery_done is True
-    assert window._download_recovery_thread is None
+    assert not window._tasks.busy("download_recovery")
 
     window._download_recovery_done = False
     window._closing = True
@@ -4298,7 +4380,6 @@ def test_upload_recovery_runs_once_per_session(qapp: QApplication) -> None:
     window = MainWindow(browser)
 
     window._recover_uploads()
-    window._upload_recovery_thread = None  # 同步线程已清理，模拟回到空闲
     window._recover_uploads()
 
     assert browser.recover_calls == 1
@@ -4321,7 +4402,6 @@ def test_download_recovery_runs_once_per_session(qapp: QApplication) -> None:
     window = MainWindow(browser)
 
     window._recover_downloads()
-    window._download_recovery_thread = None  # 同步线程已清理，模拟回到空闲
     window._recover_downloads()
 
     assert browser.recover_calls == 1
@@ -5531,7 +5611,7 @@ def test_tree_sync_busy_request_sets_pending_and_replays_on_clear(
 
     # A tree sync is still in flight when the next request arrives — the
     # navigation-vs-sync race from backlog B22.
-    window._tree_sync_thread = SimpleNamespace()
+    _set_task_busy(window, "tree_sync")
     calls_before = len(browser.requested_parent_ids)
 
     window._sync_folder_tree()
@@ -5543,6 +5623,7 @@ def test_tree_sync_busy_request_sets_pending_and_replays_on_clear(
     coordinator = window._directory_requests
     assert coordinator is not None
     coordinator.invalidate([ROOT_DIRECTORY_ID])
+    _clear_task_busy(window, "tree_sync")
     window._clear_tree_sync()  # the in-flight sync finishes and clears
 
     # The pending request must be replayed, not dropped silently: a fresh sync
@@ -5576,12 +5657,13 @@ def test_navigation_during_tree_sync_rebuilds_tree_from_new_breadcrumb(
     window.refresh_current_directory()
 
     # The user clicks into "Folder" while a tree sync is still in flight.
-    window._tree_sync_thread = SimpleNamespace()
+    _set_task_busy(window, "tree_sync")
     window.open_tree_path((ROOT_DIRECTORY_ID, "folder-1"), ("/", "Folder"))
 
     # The refresh's tree sync hit the busy guard and must be remembered.
     assert window._tree_sync_pending is True
 
+    _clear_task_busy(window, "tree_sync")
     window._clear_tree_sync()  # the in-flight sync completes
 
     # The replayed sync rendered the NEW breadcrumb: the clicked folder is the
@@ -6073,7 +6155,7 @@ def test_prompt_upload_folder_uploads_selected_folder(
 
     assert browser.prepared_uploads == [(ROOT_DIRECTORY_ID, local_root)]
     assert len(browser.uploaded_files) == 2
-    assert window._folder_prepare_thread is None
+    assert not window._tasks.busy("folder_upload")
     assert window._folder_upload_record_id is None
 
 
@@ -6243,7 +6325,7 @@ def test_removed_preparing_folder_ignores_late_failure(
     window = MainWindow(WorkerFileBrowser())
     token = "folder-token-1"
     window._folder_upload_record_id = token
-    window._folder_prepare_thread = QThread(window)  # type: ignore[assignment]
+    _set_task_busy(window, "folder_upload")
     errors: list[str] = []
     monkeypatch.setattr(
         main_window_module.InfoBar, "error", lambda **kwargs: errors.append(kwargs["content"])
@@ -6265,7 +6347,7 @@ def test_remove_preparing_folder_waits_for_late_result_before_next_folder(
 ) -> None:
     window = MainWindow(WorkerFileBrowser())
     window._folder_upload_record_id = "folder-token-1"
-    window._folder_prepare_thread = QThread(window)  # type: ignore[assignment]
+    _set_task_busy(window, "folder_upload")
     cancel_requested = threading.Event()
     window._folder_prepare_cancel = cancel_requested
     window._folder_prepare_pending = [
@@ -6285,6 +6367,7 @@ def test_remove_preparing_folder_waits_for_late_result_before_next_folder(
     # 迟到的准备结果被丢弃，等线程收尾后才轮到下一个文件夹
     window._on_folder_upload_prepared(object())
     assert started == []
+    _clear_task_busy(window, "folder_upload")
     window._clear_folder_prepare()
     assert started == ["folder-token-2"]
 
@@ -6346,7 +6429,7 @@ def test_folder_upload_prepare_failure_reports_and_skips_file_records(
     assert records == []
     assert browser.uploaded_files == []
     assert "上传文件夹失败" in window.status_message()
-    assert window._folder_prepare_thread is None
+    assert not window._tasks.busy("folder_upload")
 
 
 def test_folder_upload_prepare_login_required_marks_record_failed(
@@ -6714,7 +6797,7 @@ def test_upload_conflict_check_runs_off_gui_thread(qapp: QApplication, tmp_path:
 
     assert _wait_until(
         qapp,
-        lambda: window._upload_conflict_thread is None
+        lambda: not window._tasks.busy("upload_conflict_check")
         and any(record.status == "已完成" for record in browser.upload_records()),
     )
     assert list_thread_ids and all(thread_id != gui_thread_id for thread_id in list_thread_ids)
@@ -7085,7 +7168,7 @@ def test_upload_conflict_queue_waits_for_open_confirmation(qapp: QApplication) -
     window._clear_upload_conflict_check()
 
     assert window._upload_conflict_pending == [pending]
-    assert window._upload_conflict_thread is None
+    assert not window._tasks.busy("upload_conflict_check")
 
 
 def test_upload_summary_rejects_navigation_during_confirmation(
@@ -7241,7 +7324,7 @@ def test_upload_drop_cancel_does_not_create_tasks(
     monkeypatch.setattr(main_window_module, "UploadSummaryDialog", CancelDialog)
     window.handle_upload_drop((local_path,))
 
-    assert _wait_until(qapp, lambda: window._scan_thread is None)
+    assert _wait_until(qapp, lambda: not window._tasks.busy("upload_scan"))
     assert browser.uploaded_files == []
     assert window.transfer_interface.upload_records == []
     assert window.status_message() == "已取消上传"
@@ -7279,8 +7362,8 @@ def test_upload_drop_scans_off_gui_thread(
         assert _wait_until(
             qapp,
             lambda: (
-                window._scan_thread is None
-                and window._upload_conflict_thread is None
+                not window._tasks.busy("upload_scan")
+                and not window._tasks.busy("upload_conflict_check")
                 and window.status_message() == "已取消上传"
             ),
         )
@@ -7346,7 +7429,9 @@ def test_close_ignores_late_upload_check_result(
     window.close()
     assert _wait_until(
         qapp,
-        lambda: window._scan_thread is None and window._upload_conflict_thread is None,
+        lambda: not window._tasks.busy("upload_scan")
+        and not window._tasks.busy("upload_conflict_check")
+        and window._shutdown_complete,
     )
     assert window._closing
     assert dialogs == []
@@ -7463,6 +7548,7 @@ def test_close_ignores_late_upload_check_failures(
     assert window.status_message() == status
     assert login_messages == []
     assert window._upload_conflict_pending == []
+    assert _wait_until(qapp, lambda: window._shutdown_complete)
 
 
 # ---------------------------------------------------------------------------
@@ -7929,11 +8015,11 @@ def test_load_transfer_history_guards(
     assert window._transfer_history_loaded is True
 
     window._transfer_history_loaded = False
-    window._transfer_history_thread = cast(QThread, object())
+    _set_task_busy(window, "transfer_history")
     window._load_transfer_history()
     assert calls == [1]
 
-    window._transfer_history_thread = None
+    _clear_task_busy(window, "transfer_history")
     window._transfer_history_loaded = True
     window._load_transfer_history()
     assert calls == [1]
@@ -7946,7 +8032,7 @@ def test_load_transfer_history_without_store_is_noop(qapp: QApplication) -> None
     window._load_transfer_history()
 
     assert window._transfer_history_loaded is False
-    assert window._transfer_history_thread is None
+    assert not window._tasks.busy("transfer_history")
 
 
 def test_broken_history_store_degrades_without_crashing(
@@ -8216,8 +8302,8 @@ def test_transfer_purge_runs_off_gui_thread(
     with caplog.at_level(logging.INFO, logger="openwopan.ui.main_window"):
         window.set_file_browser(browser)
 
-        assert _wait_until(qapp, lambda: window._transfer_purge_thread is None)
-        assert _wait_until(qapp, lambda: window._transfer_history_thread is None)
+        assert _wait_until(qapp, lambda: not window._tasks.busy("transfer_purge"))
+        assert _wait_until(qapp, lambda: not window._tasks.busy("transfer_history"))
         assert _wait_until(qapp, lambda: bool(purge_threads))
     assert purge_threads and all(tid != gui_thread for tid in purge_threads)
     assert any(
@@ -8241,18 +8327,18 @@ def test_transfer_purge_guards_and_single_flight(qapp: QApplication, sync_thread
 
     window._closing = True
     window._purge_stale_transfer_records()
-    assert window._transfer_purge_thread is None
+    assert not window._tasks.busy("transfer_purge")
 
     window._closing = False
     window._transfer_history = None
     window._purge_stale_transfer_records()
-    assert window._transfer_purge_thread is None
+    assert not window._tasks.busy("transfer_purge")
 
     window._transfer_history = fake
-    sentinel = object()
-    window._transfer_purge_thread = sentinel  # type: ignore[assignment]
+    _set_task_busy(window, "transfer_purge")
     window._purge_stale_transfer_records()
-    assert window._transfer_purge_thread is sentinel
+    assert window._tasks.busy("transfer_purge")
+    _clear_task_busy(window, "transfer_purge")
 
 
 def test_transfer_purge_handlers_ignore_malformed_or_log_failures(
@@ -8453,7 +8539,7 @@ def test_upload_drop_uses_one_summary_for_conflict_decision(
     monkeypatch.setattr(main_window_module, "UploadConflictDialog", unexpected_conflict_dialog)
     window.handle_upload_drop((conflicting, other))
 
-    assert _wait_until(qapp, lambda: window._scan_thread is None and bool(dialogs))
+    assert _wait_until(qapp, lambda: not window._tasks.busy("upload_scan") and bool(dialogs))
     assert dialogs == [(2, (conflicting,))]
     assert browser.upload_names == expected_names
     assert [record.name for record in window.transfer_interface.upload_records] == expected_names
@@ -8487,7 +8573,7 @@ def test_upload_drop_accepts_batch_with_partial_failure(
     monkeypatch.setattr(main_window_module, "UploadSummaryDialog", AcceptDialog)
     window.handle_upload_drop((first, second))
 
-    assert _wait_until(qapp, lambda: window._scan_thread is None)
+    assert _wait_until(qapp, lambda: not window._tasks.busy("upload_scan"))
     assert [record.status for record in window.transfer_interface.upload_records] == [
         "失败",
         "已完成",
@@ -8612,7 +8698,7 @@ def test_folder_prepare_cancel_button_cancels_active_batch_and_queue(
     window._folder_upload_record_id = "folder-token-1"
     window._folder_upload_child_ids = {child_id}
     window._folder_children_registered = True
-    window._folder_prepare_thread = QThread(window)  # type: ignore[assignment]
+    _set_task_busy(window, "folder_upload")
     prepare_cancel = threading.Event()
     window._folder_prepare_cancel = prepare_cancel
     window._folder_prepare_pending = [
@@ -8629,7 +8715,7 @@ def test_folder_prepare_cancel_button_cancels_active_batch_and_queue(
     assert window.transfer_interface._find_record("upload", child_id) is None
     window._on_folder_upload_prepare_failed("上传已取消")
     assert window._folder_upload_record_id is None
-    window._folder_prepare_thread = None
+    _clear_task_busy(window, "folder_upload")
     window._clear_folder_prepare()
     assert window.transfer_interface.cancel_folder_prepare_button.isHidden()
 
@@ -8792,7 +8878,7 @@ def test_close_window_preserves_upload_tasks_and_sessions(
     qapp: QApplication, tmp_path: Path
 ) -> None:
     """关闭窗口不丢任务：close_uploads(wait=False) 被调用，行与保留会话都不变成已取消。"""
-    browser, _release = _gated_browser(max_concurrent_uploads=1)
+    browser, release = _gated_browser(max_concurrent_uploads=1)
     close_calls: list[bool] = []
     original_close = browser.close_uploads
 
@@ -8810,11 +8896,14 @@ def test_close_window_preserves_upload_tasks_and_sessions(
 
     window.closeEvent(QCloseEvent())
 
+    assert _wait_until(qapp, lambda: bool(close_calls))
     assert close_calls == [False]
     record = window.transfer_interface._find_record("upload", task_id)
     assert record is not None
     assert record.status in {"上传中", "等待中", "已暂停"}
     assert record.status != "已取消"
+    release.set()
+    assert _wait_until(qapp, lambda: window._shutdown_complete)
 
 
 def test_late_engine_event_after_removal_cannot_resurrect_row(
@@ -9251,12 +9340,12 @@ def test_close_event_drops_pending_hub_batch_before_window_sink(
         deadline = time.monotonic() + 5.0
         while time.monotonic() < deadline:
             qapp.processEvents()
-            if window._download_close_thread is None:
+            if window._shutdown_complete:
                 break
             time.sleep(0.005)
         qapp.processEvents()
 
-    assert event.isAccepted()
+    assert window._shutdown_complete
     assert service._closed_directions == {"download", "upload"}  # type: ignore[attr-defined]
 
 

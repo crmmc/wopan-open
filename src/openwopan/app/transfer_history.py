@@ -131,6 +131,12 @@ class TransferHistoryAdapter:
                 writer.last_error,
             )
 
+    @property
+    def last_error(self) -> str:
+        """Most recent batch failure (``""`` when every batch committed)."""
+        writer = self._writer
+        return "" if writer is None else writer.last_error
+
     def flush(self, timeout: float = DEFAULT_FLUSH_TIMEOUT_SECONDS) -> bool:
         """Commit every write queued so far; False on timeout or batch failure."""
         writer = self._writer

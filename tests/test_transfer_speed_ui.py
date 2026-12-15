@@ -12,6 +12,7 @@ tests drive ``_sample_speeds`` (the QTimer timeout slot) directly.
 from __future__ import annotations
 
 import math
+import time
 from typing import Any
 
 import pytest
@@ -482,8 +483,13 @@ def test_close_event_stops_speed_sampler(qapp: QApplication) -> None:
     event = QCloseEvent()
     window.closeEvent(event)
 
-    assert event.isAccepted()
+    assert not event.isAccepted()
     assert window.transfer_interface._speed_sampler.isActive() is False
+    deadline = time.monotonic() + 2.0
+    while time.monotonic() < deadline and not window._shutdown_complete:
+        qapp.processEvents()
+        time.sleep(0.005)
+    assert window._shutdown_complete
 
 
 def test_sampler_skips_rows_with_stale_table_items(speed_ui: Any) -> None:

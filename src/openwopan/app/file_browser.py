@@ -11,6 +11,11 @@ from typing import Protocol, cast
 
 import httpx
 
+from openwopan.app.socket_registry import (
+    SocketRegistry,
+    build_registered_http_client,
+    registry_for_client,
+)
 from openwopan.storage.settings import AppSettings
 from openwopan.tasks.download import (
     DownloadCallbacks,
@@ -304,11 +309,24 @@ class FileBrowserService:
             max_concurrent_uploads=self._settings.max_concurrent_uploads,
         )
         self._upload_engine.set_event_callback(self._route_upload_event)
-        self._http_client = http_client or httpx.Client(
-            headers={"Origin": ORIGIN, "Referer": REFERER},
-            follow_redirects=True,
-            timeout=httpx.Timeout(connect=30.0, read=None, write=30.0, pool=30.0),
-        )
+        self._socket_registries: list[SocketRegistry] = []
+        injected_registry = registry_for_client(http_client)
+        if injected_registry is not None:
+            self._socket_registries.append(injected_registry)
+        protocol_registry = registry_for_client(getattr(client, "_http_client", None))
+        if protocol_registry is not None and protocol_registry not in self._socket_registries:
+            self._socket_registries.append(protocol_registry)
+        if http_client is None:
+            registry = SocketRegistry()
+            self._socket_registries.append(registry)
+            self._http_client = build_registered_http_client(
+                registry,
+                headers={"Origin": ORIGIN, "Referer": REFERER},
+                follow_redirects=True,
+                timeout=httpx.Timeout(connect=30.0, read=None, write=30.0, pool=30.0),
+            )
+        else:
+            self._http_client = http_client
         # Session-wide id -> path chain cache for search-result location
         # resolution; GetDirectoryPath returns the full chain in one call and
         # the cache keeps repeated jumps into the same folder free. The root
@@ -548,9 +566,21 @@ class FileBrowserService:
         """Return engine-owned upload snapshots in submission order."""
         return self._upload_engine.records()
 
+    def active_worker_ids(self) -> tuple[str, ...]:
+        """Upload task ids whose worker body is still alive."""
+        return self._upload_engine.active_worker_ids()
+
+    def shutdown_transfer_sockets(self) -> None:
+        """Wake blocked upload POST / download range / HEAD reads."""
+        for registry in self._socket_registries:
+            registry.shutdown_all()
+
     def close_uploads(self, *, wait: bool = True) -> None:
         """Close the upload engine; executing tasks keep their sessions."""
-        self._upload_engine.close(wait=wait)
+        self._upload_engine.close(wait=False)
+        self.shutdown_transfer_sockets()
+        if wait:
+            self._upload_engine.close(wait=True)
         self._close_hub_when_idle("upload", wait=wait)
 
     def _close_hub_when_idle(self, direction: str, *, wait: bool) -> None:
@@ -635,8 +665,27 @@ class FileBrowserService:
 
     def close_downloads(self, *, wait: bool = True) -> None:
         """Close the download scheduler and its worker pool."""
-        self._download_scheduler.close(wait=wait)
+        self._download_scheduler.close(wait=False)
+        if not self._upload_engine.active_worker_ids():
+            self.shutdown_transfer_sockets()
+        if wait:
+            deadline = time.monotonic() + 5.0
+            while (
+                self._download_scheduler.active_task_ids()
+                and time.monotonic() < deadline
+            ):
+                time.sleep(0.01)
         self._close_hub_when_idle("download", wait=wait)
+
+    def close_event_hub(self, *, wait: bool = False) -> None:
+        """Close the transfer event hub unconditionally (shutdown release)."""
+        self._progress_hub.close(wait=wait)
+
+    def has_active_transfers(self) -> bool:
+        """Whether any download or upload execution is still running."""
+        download_active = bool(self._download_scheduler.active_task_ids())
+        upload_active = bool(self._upload_engine.active_worker_ids())
+        return download_active or upload_active
 
     def _resolve_download_info(self, download_id: str) -> DownloadInfo:
         return self._call(lambda: self._client.get_download_info(download_id))
@@ -1588,8 +1637,22 @@ def build_file_browser_service(
     settings: AppSettings | None = None,
 ) -> FileBrowserService:
     """Build a file browser service for a validated Cookie header."""
+    registry = SocketRegistry()
+    protocol_client = build_registered_http_client(
+        registry,
+        headers={"Origin": ORIGIN, "Referer": REFERER},
+        follow_redirects=True,
+        timeout=30.0,
+    )
+    transfer_client = build_registered_http_client(
+        registry,
+        headers={"Origin": ORIGIN, "Referer": REFERER},
+        follow_redirects=True,
+        timeout=httpx.Timeout(connect=30.0, read=None, write=30.0, pool=30.0),
+    )
     return FileBrowserService(
-        WopanClient(cookie_header),
+        WopanClient(cookie_header, http_client=protocol_client),
+        http_client=transfer_client,
         settings=settings,
         upload_store=UploadTaskStore(),
     )

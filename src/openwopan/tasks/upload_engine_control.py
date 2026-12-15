@@ -242,6 +242,11 @@ class UploadControlPlane:
         with self._lock:
             return task_id in self._controls
 
+    def active_worker_ids(self) -> tuple[str, ...]:
+        """Ids whose worker body is still alive (paused workers included)."""
+        with self._lock:
+            return tuple(sorted(self._controls))
+
     def wait_worker_exit(self, task_id: str, timeout: float) -> bool:
         """Wait outside a caller lock for one task's worker to exit."""
         deadline = time.monotonic() + timeout

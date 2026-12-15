@@ -1,12 +1,14 @@
 from __future__ import annotations
 
+import time
 from collections.abc import Callable, Sequence
 from datetime import datetime
 from pathlib import Path
+from types import SimpleNamespace
 from typing import cast
 
 import pytest
-from PySide6.QtCore import Qt, QThread
+from PySide6.QtCore import Qt
 from PySide6.QtGui import QCloseEvent
 from PySide6.QtWidgets import QAbstractItemView, QApplication, QDialog, QFrame
 from qfluentwidgets import TableWidget
@@ -48,6 +50,14 @@ from openwopan.wopan.models import WopanCloudUsage, WopanItem, WopanItemKind, Wo
 @pytest.fixture(autouse=True)
 def _sync_main_window_threads(sync_threads: None) -> None:
     """Keep legacy synchronous MainWindow assertions deterministic."""
+
+
+def _set_task_busy(window: MainWindow, tag: str) -> None:
+    window._tasks._entries[(tag, None)] = SimpleNamespace(tag=tag, key=None)
+
+
+def _clear_task_busy(window: MainWindow, tag: str) -> None:
+    window._tasks._entries.pop((tag, None), None)
 
 
 class FakeFileBrowser(EngineBackedUploads):
@@ -690,7 +700,13 @@ def test_close_event_survives_detached_backend(
 
     window.closeEvent(event)
 
-    assert event.isAccepted()
+    assert not event.isAccepted()
+    for _ in range(500):
+        qapp.processEvents()
+        if window._shutdown_complete:
+            break
+        time.sleep(0.005)
+    assert window._shutdown_complete
     assert window._file_browser is None
 
 
@@ -1431,8 +1447,7 @@ def test_target_dialog_create_folder_runs_on_worker_and_selects_new_folder(
     assert dialog._create_in_flight is False
     assert dialog._load_in_flight is False
     assert dialog._create_folder_button.isEnabled()
-    assert window._target_create_thread is None
-    assert window._target_create_worker is None
+    assert not window._tasks.busy("target_create")
     window._target_dialog = None
     dialog.deleteLater()
 
@@ -1454,7 +1469,7 @@ def test_target_dialog_create_folder_failure_shows_error_and_reenables(
     assert dialog._create_in_flight is False
     assert dialog._create_folder_button.isEnabled()
     assert dialog.current_target() == TargetEntry(item_id=ROOT_DIRECTORY_ID, name="/")
-    assert window._target_create_thread is None
+    assert not window._tasks.busy("target_create")
     window._target_dialog = None
     dialog.deleteLater()
 
@@ -1472,7 +1487,7 @@ def test_target_dialog_create_folder_login_required_rejects_dialog(
 
     assert messages == ["登录已过期，请重新登录"]
     assert dialog.result() == QDialog.DialogCode.Rejected
-    assert window._target_create_thread is None
+    assert not window._tasks.busy("target_create")
     window._target_dialog = None
     dialog.deleteLater()
 
@@ -1484,13 +1499,13 @@ def test_target_dialog_create_folder_skips_while_previous_create_in_flight(
     window = MainWindow(browser)
     dialog = _make_target_dialog(window)
     window._target_dialog = dialog
-    window._target_create_thread = QThread(window)
+    _set_task_busy(window, "target_create")
 
     window._on_target_create_folder_requested(ROOT_DIRECTORY_ID, "新目录")
 
     assert browser.created_folders == []
     assert dialog._status_label.text() == "创建失败：已有创建任务进行中，请稍候"
-    window._target_create_thread = None
+    _clear_task_busy(window, "target_create")
     window._target_dialog = None
     dialog.deleteLater()
 
@@ -1514,7 +1529,7 @@ def test_target_dialog_create_folder_without_dialog_is_ignored(qapp: QApplicatio
     window._on_target_create_folder_requested(ROOT_DIRECTORY_ID, "新目录")
 
     assert browser.created_folders == []
-    assert window._target_create_thread is None
+    assert not window._tasks.busy("target_create")
 
 
 def test_target_dialog_create_terminal_results_guarded(qapp: QApplication) -> None:
@@ -1566,9 +1581,9 @@ def test_move_copy_delete_while_busy_show_visible_warning(
     window.refresh_current_directory()
     monkeypatch.setattr(main_window_module, "InfoBar", _RecordingInfoBar)
     _RecordingInfoBar.calls = []
-    window._move_thread = QThread(window)
-    window._copy_thread = QThread(window)
-    window._delete_thread = QThread(window)
+    _set_task_busy(window, "move")
+    _set_task_busy(window, "copy")
+    _set_task_busy(window, "delete")
 
     window.move_displayed_items([1], "folder-2")
     window.copy_displayed_items([1], "folder-2")

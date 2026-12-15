@@ -7,7 +7,6 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
-from conftest import SyncQThread
 from file_view_doubles import (
     FakeMenu,
     dialog_type,
@@ -62,10 +61,8 @@ def window(
 
 
 @pytest.fixture
-def search_threads(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(search_module, "QThread", SyncQThread)
-    for worker_cls in (search_module._PageWorker, search_module._ResolveWorker):
-        monkeypatch.setattr(worker_cls, "moveToThread", lambda self, thread: None)
+def search_threads(sync_threads: None) -> None:
+    """Search workers run synchronously through the shared runner fixture."""
 
 
 def test_target_dialog_tracks_target_by_item_identity(qapp: QApplication) -> None:

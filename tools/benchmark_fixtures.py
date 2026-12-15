@@ -11,6 +11,7 @@ import base64
 import json
 import tempfile
 import threading
+import time
 from datetime import datetime
 from pathlib import Path
 from typing import Any
@@ -251,6 +252,10 @@ def stream_rig(args: Any) -> tuple[Any, ...]:
 def close_session(app: Any, source: Any, window: Any) -> None:
     """Tear down one fixture session: window, deferred deletes, local server."""
     window.close()
+    deadline = time.monotonic() + 5.0
+    while time.monotonic() < deadline and not window._shutdown_complete:
+        app.processEvents()
+        time.sleep(0.005)
     app.processEvents()
     source.close()
 

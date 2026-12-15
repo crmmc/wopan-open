@@ -23,6 +23,7 @@ from PySide6.QtWidgets import QApplication, QWidget
 
 import openwopan.app.controller as controller_module
 import openwopan.app.directory_requests as directory_requests_module
+import openwopan.app.window_tasks as window_tasks_module
 import openwopan.ui.main_window as main_window_module
 
 
@@ -38,13 +39,13 @@ class SyncQThread(QThread):
 
 @pytest.fixture
 def sync_threads(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(main_window_module, "QThread", SyncQThread)
-    monkeypatch.setattr(controller_module, "QThread", SyncQThread)
+    monkeypatch.setattr(window_tasks_module, "QThread", SyncQThread)
     monkeypatch.setattr(
-        main_window_module.BrowserOperationWorker,
-        "moveToThread",
-        lambda self, thread: None,
+        window_tasks_module.WindowTaskRunner,
+        "_start_thread",
+        lambda self, worker, thread: thread.start(),
     )
+    monkeypatch.setattr(controller_module, "QThread", SyncQThread)
     monkeypatch.setattr(
         controller_module.ControllerOperationWorker,
         "moveToThread",

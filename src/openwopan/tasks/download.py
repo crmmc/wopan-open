@@ -7,6 +7,7 @@ import logging
 import math
 import os
 import shutil
+import socket
 import sqlite3
 import tempfile
 import threading
@@ -189,6 +190,19 @@ class DownloadTaskControl:
             response = self._active_response
         if response is None:
             return
+        # Response.close() alone does not wake a worker blocked in socket
+        # recv() (the read timeout is None in production), so the thread could
+        # linger forever. Shutdown the underlying socket first to unblock it.
+        extensions = getattr(response, "extensions", None) or {}
+        stream = extensions.get("network_stream")
+        get_extra = getattr(stream, "get_extra_info", None) if stream is not None else None
+        if callable(get_extra):
+            sock = get_extra("socket")
+            if sock is not None:
+                try:
+                    sock.shutdown(socket.SHUT_RDWR)
+                except OSError:
+                    pass
         try:
             response.close()
         except RuntimeError:

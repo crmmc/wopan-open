@@ -4,11 +4,15 @@ import errno
 import hashlib
 import logging
 import os
+import socket
+import threading
+import time
 from pathlib import Path
 from typing import BinaryIO
 
 import httpx
 import pytest
+from stalled_http_source import StalledHTTPSource
 
 from openwopan.storage.settings import AppSettings
 from openwopan.tasks import download
@@ -528,6 +532,152 @@ def test_control_close_active_response_swallows_runtime_error() -> None:
     control.request_pause()  # must not raise
 
     assert control.stop_result() == "paused"
+
+
+def test_control_close_active_response_shuts_down_network_socket_first() -> None:
+    control = DownloadTaskControl()
+    events: list[tuple[str, object]] = []
+
+    class _Sock:
+        def shutdown(self, how: int) -> None:
+            events.append(("shutdown", how))
+
+    class _Stream:
+        def get_extra_info(self, info: str) -> object:
+            return _Sock() if info == "socket" else None
+
+    class _Response:
+        extensions = {"network_stream": _Stream()}
+
+        def close(self) -> None:
+            events.append(("close", None))
+
+    control.set_active_response(_Response())  # type: ignore[arg-type]
+    control.request_pause()
+
+    assert events == [("shutdown", socket.SHUT_RDWR), ("close", None)]
+
+
+def test_control_close_active_response_tolerates_missing_or_closed_socket() -> None:
+    closed_sock = socket.socket()
+    closed_sock.close()
+
+    class _ClosedStream:
+        def get_extra_info(self, info: str) -> object:
+            return closed_sock if info == "socket" else None
+
+    class _ClosedSocketResponse:
+        extensions = {"network_stream": _ClosedStream()}
+
+        def close(self) -> None:
+            pass
+
+    class _NoExtensionResponse:
+        extensions = {"http_version": b"HTTP/1.1"}
+
+        def close(self) -> None:
+            pass
+
+    control = DownloadTaskControl()
+    control.set_active_response(_ClosedSocketResponse())  # type: ignore[arg-type]
+    control.request_pause()  # closed socket: must not raise
+    assert control.stop_result() == "paused"
+
+    control.set_active_response(_NoExtensionResponse())  # type: ignore[arg-type]
+    control.request_cancel()  # no network_stream: falls back to response.close()
+    assert control.stop_result() == "cancelled"
+
+
+class _TrackingControl(DownloadTaskControl):
+    def __init__(self) -> None:
+        super().__init__()
+        self.response_active = threading.Event()
+
+    def set_active_response(self, response: httpx.Response | None) -> None:
+        super().set_active_response(response)
+        if response is not None:
+            self.response_active.set()
+
+
+@pytest.mark.parametrize(
+    ("action", "expected_status"),
+    [("pause", "已暂停"), ("cancel", "已取消")],
+)
+def test_stalled_source_stop_unblocks_worker_without_read_timeout(
+    tmp_path: Path,
+    action: str,
+    expected_status: str,
+) -> None:
+    source = StalledHTTPSource()
+    client = httpx.Client(
+        timeout=httpx.Timeout(connect=5.0, read=None, write=5.0, pool=5.0),
+        trust_env=False,
+    )
+    store = DownloadTaskStore(tmp_path / "store")
+    local_path = tmp_path / "out.bin"
+    control = _TrackingControl()
+    results: list[object] = []
+
+    def run() -> None:
+        try:
+            results.append(
+                download_url(
+                    client,
+                    source.url,
+                    local_path,
+                    settings=_range_settings(),
+                    store=store,
+                    task_id="stalled",
+                    file_name="out.bin",
+                    control=control,
+                )
+            )
+        except DownloadError as exc:
+            results.append(exc)
+
+    thread = threading.Thread(target=run, daemon=True)
+    thread.start()
+    try:
+        assert source.partial_sent.wait(5)
+        assert control.response_active.wait(5)
+        partial = store.part_downloading_path("stalled", 0)
+        deadline = time.monotonic() + 5
+        while time.monotonic() < deadline and not (
+            partial.exists() and partial.stat().st_size > 0
+        ):
+            time.sleep(0.005)
+        assert partial.exists() and partial.stat().st_size > 0
+        partial_bytes = partial.stat().st_size
+
+        started = time.monotonic()
+        if action == "pause":
+            control.request_pause()
+        else:
+            control.request_cancel()
+        thread.join(1.0)
+        elapsed = time.monotonic() - started
+        assert not thread.is_alive()
+        assert elapsed < 1.0
+        print(
+            f"stalled_stop action={action} elapsed_ms={elapsed * 1000:.2f} "
+            f"status={expected_status} partial_bytes={partial_bytes}"
+        )
+    finally:
+        source.close()
+        client.close()
+        thread.join(1.0)
+
+    result = results[0]
+    assert result.status == expected_status  # type: ignore[attr-defined]
+    state = store.load("stalled")
+    assert state is not None and state.status == expected_status
+    assert not local_path.exists()
+    if action == "pause":
+        assert len(state.parts) == 1 and state.parts[0].actual_size > 0
+        assert partial.exists()
+    else:
+        assert state.parts == []
+        assert not partial.exists()
 
 
 # -- DownloadTaskStore -------------------------------------------------------

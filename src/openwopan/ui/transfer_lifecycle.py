@@ -205,6 +205,33 @@ class TransferLifecycleMixin:
                 return record.target_path.parent
         return None
 
+    def clear_session_records(self, keep_account_id: str | None) -> dict[str, set[str]]:
+        """Drop in-memory rows not owned by ``keep_account_id``; DB history untouched."""
+        removed: dict[str, set[str]] = {"upload": set(), "download": set()}
+        for direction, collection in (
+            ("upload", self._upload),
+            ("download", self._download),
+        ):
+            dropped = collection.retain_account(keep_account_id)
+            ids = {record.task_id for record in dropped}
+            removed[direction] = ids
+            if not ids:
+                continue
+            for record in dropped:
+                self._speed_estimators.pop((direction, record.task_id), None)
+                self._persist_dirty.discard((direction, record.task_id))
+            self._progress_dirty[direction].clear()
+            self._discard_pending_progress(direction)
+            self._structure_dirty.add(direction)
+        if keep_account_id is None:
+            self._speed_estimators.clear()
+        if not self._persist_dirty:
+            self._persist_timer.stop()
+        for direction in ("upload", "download"):
+            if removed[direction]:
+                self._render_direction(direction)
+        return removed
+
     def _find_record(self, direction: str, task_id: str) -> _TransferRecord | None:
         collection = self._upload if direction == "upload" else self._download
         return collection.find(
@@ -257,10 +284,14 @@ class TransferLifecycleMixin:
         if not self._persist_dirty:
             self._persist_timer.stop()
 
-    def stop_record_persistence(self) -> None:
-        """Flush pending progress writes and stop the tick; called on window close."""
+    def stop_record_persistence_tick(self) -> None:
+        """Stop the progress tick and enqueue pending progress without waiting."""
         self._persist_timer.stop()
         self._flush_pending_record_persist()
+
+    def stop_record_persistence(self) -> None:
+        """Flush pending progress writes and stop the tick; called on window close."""
+        self.stop_record_persistence_tick()
         # The adapter bounds the wait (2 s) and logs a timeout instead of
         # blocking exit; a clean exit must not silently drop the last batch.
         flush = getattr(self._persistence, "flush", None)
