@@ -118,15 +118,13 @@ def delete_menu_action(window: Any, monkeypatch: Any, row: int) -> Any:
 def record_downloads(browser: Any, monkeypatch: Any) -> list[tuple[str, str | None]]:
     """Record the exact item identities reaching the browser download boundary."""
     submitted: list[tuple[str, str | None]] = []
-    original = browser.download_file
+    original = browser.submit_download
 
-    def download(
-        item: WopanItem, local_path: Path, *args: object, **kwargs: object
-    ) -> object:
+    def submit(item: WopanItem, local_path: Path) -> str:
         submitted.append((item.item_id, item.download_id))
-        return original(item, local_path, *args, **kwargs)
+        return original(item, local_path)
 
-    monkeypatch.setattr(browser, "download_file", download)
+    monkeypatch.setattr(browser, "submit_download", submit)
     return submitted
 
 

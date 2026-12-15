@@ -18,14 +18,8 @@ from openwopan.app.socket_registry import (
 )
 from openwopan.storage.settings import AppSettings
 from openwopan.tasks.download import (
-    DownloadCallbacks,
-    DownloadError,
-    DownloadResult,
-    DownloadStatus,
-    DownloadTaskControl,
     DownloadTaskRecord,
     DownloadTaskStore,
-    download_url,
     make_download_task_id,
 )
 from openwopan.tasks.progress_hub import ProgressHub, ProgressSnapshot
@@ -81,10 +75,7 @@ from openwopan.wopan.models import (
 )
 
 LOGGER = logging.getLogger(__name__)
-DownloadProgressCallback = Callable[[int, int | None], None]
 UploadProgressCallback = Callable[[int, int], None]
-DownloadStatusCallback = Callable[[DownloadStatus], None]
-DownloadConnectionCallback = Callable[[int, int], None]
 DownloadEventCallback = SchedulerEventCallback
 
 
@@ -172,19 +163,6 @@ class FileBrowserBackend(Protocol):
 
     def copy_items(self, items: Sequence[WopanItem], target_parent_id: str) -> None:
         """Copy one or more files or folders in a single request."""
-
-    def download_file(
-        self,
-        item: WopanItem,
-        local_path: Path,
-        progress_callback: DownloadProgressCallback | None = None,
-        *,
-        status_callback: DownloadStatusCallback | None = None,
-        connection_callback: DownloadConnectionCallback | None = None,
-        control: DownloadTaskControl | None = None,
-        task_id: str | None = None,
-    ) -> DownloadResult | None:
-        """Download one file to a local path."""
 
     def set_download_event_callback(self, callback: DownloadEventCallback | None) -> None:
         """Attach the UI observer without exposing scheduler internals."""
@@ -835,68 +813,6 @@ class FileBrowserService:
             len(items),
             target_parent_id,
         )
-
-    def download_file(
-        self,
-        item: WopanItem,
-        local_path: Path,
-        progress_callback: DownloadProgressCallback | None = None,
-        *,
-        status_callback: DownloadStatusCallback | None = None,
-        connection_callback: DownloadConnectionCallback | None = None,
-        control: DownloadTaskControl | None = None,
-        task_id: str | None = None,
-    ) -> DownloadResult:
-        """Download one file to a local path."""
-        if item.kind is not WopanItemKind.FILE:
-            raise FileBrowserError("只能下载文件")
-        if not local_path.name:
-            raise FileBrowserError("保存路径不能为空")
-        if not item.download_id:
-            raise FileBrowserError("文件缺少下载标识，请刷新后重试")
-        download_id = item.download_id
-
-        LOGGER.info(
-            "file_browser.download_file.start item_id=%s download_id_present=%s name_length=%s",
-            item.item_id,
-            bool(item.download_id),
-            len(item.name),
-        )
-        download_info = self._call(lambda: self._client.get_download_info(download_id))
-        resolved_task_id = task_id or make_download_task_id(download_id, local_path)
-
-        def refresh_download_url() -> str:
-            return self._call(lambda: self._client.get_download_info(download_id)).url
-
-        try:
-            result = download_url(
-                self._http_client,
-                download_info.url,
-                local_path,
-                settings=self._settings,
-                store=self._download_store,
-                task_id=resolved_task_id,
-                file_name=item.name,
-                download_id=download_id,
-                expected_sha256=item.sha256,
-                refresh_url=refresh_download_url,
-                callbacks=DownloadCallbacks(
-                    progress=progress_callback,
-                    status=status_callback,
-                    connections=connection_callback,
-                ),
-                control=control,
-            )
-        except DownloadError as exc:
-            LOGGER.warning("file_browser.download_file.download_error error=%s", exc)
-            raise FileBrowserError(str(exc)) from exc
-        LOGGER.info(
-            "file_browser.download_file.success item_id=%s download_id_present=%s name_length=%s",
-            item.item_id,
-            bool(item.download_id),
-            len(item.name),
-        )
-        return result
 
     def upload_file(
         self,

@@ -650,8 +650,8 @@ def test_wopan_kind_value() -> None:
         ("noext", "0"),
     ],
 )
-def test_guess_upload_file_type(name: str, expected: str) -> None:
-    assert client_module._guess_upload_file_type(name) == expected
+def test_guess_upload_type_by_extension(name: str, expected: str) -> None:
+    assert client_module.guess_upload_file_type(name) == expected
 
 
 def test_read_wopan_timestamp_falls_back_through_fields() -> None:

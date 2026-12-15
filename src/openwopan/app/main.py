@@ -14,7 +14,11 @@ from PySide6.QtWidgets import QApplication
 from qfluentwidgets import FluentTranslator, Theme, setTheme
 
 from openwopan.app.bootstrap import AppDependencies, build_dependencies
-from openwopan.app.controller import ApplicationController, LoginWindowBoundary
+from openwopan.app.controller import (
+    ApplicationController,
+    LoginWindowBoundary,
+    MainWindowBoundary,
+)
 from openwopan.app.logging_config import configure_logging, install_crash_reporting
 from openwopan.storage.settings import ensure_app_settings_file, load_app_settings
 from openwopan.ui.crash_dialog import show_crash_dialog, show_unclean_shutdown_notice
@@ -108,7 +112,9 @@ def main(argv: Sequence[str] | None = None) -> int:
         log_path=log_path,
         transfer_record_store=dependencies.transfer_record_store,
     )
-    controller = ApplicationController(dependencies, window, _build_login_window, app.quit)
+    controller = ApplicationController(
+        dependencies, cast(MainWindowBoundary, window), _build_login_window, app.quit
+    )
 
     is_smoke_test = os.environ.get(SMOKE_TEST_ENV) == "1"
     if is_smoke_test:

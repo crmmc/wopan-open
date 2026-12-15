@@ -118,11 +118,6 @@ def test_stopped_runner_rejects_transfer_starts_and_cleans_state(
     assert window._folder_upload_target_dir_id is None
 
     target = tmp_path / "out.bin"
-    window._submit_resolved_download_items([(item, target)], run_in_background=True)
+    window._submit_resolved_download_items([(item, target)])
     assert window._download_reserved_targets == set()
-
-    window._start_download_task(item, target, "download-task")
-    assert window._download_controls == {}
-    assert window._download_items_by_task == {}
-    assert window._download_item is None
-    assert window._download_task_id is None
+    assert window.transfer_interface.download_records == []

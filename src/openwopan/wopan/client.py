@@ -1746,10 +1746,6 @@ def guess_upload_file_type(name: str) -> str:
     return "0"
 
 
-# Backwards-compatible private alias (existing tests reference the private name).
-_guess_upload_file_type = guess_upload_file_type
-
-
 def _read_wopan_timestamp(
     raw: dict[str, Any],
     field_names: Sequence[str] = ("updateTime", "modifyTime", "createTime"),

@@ -29,6 +29,7 @@ from openwopan.app.transfer_history import TransferHistoryAdapter
 from openwopan.auth.session import AuthSession
 from openwopan.auth.web_login import RestoredWebLogin
 from openwopan.storage.transfer_records import TransferRecordStore
+from openwopan.tasks.scheduler import DownloadTaskEvent
 from openwopan.tasks.transfer_record import TransferRecord
 from openwopan.tasks.upload_types import UploadTaskEvent
 from openwopan.ui.main_window import MainWindow
@@ -101,7 +102,6 @@ def test_account_switch_clears_old_transfer_rows_but_keeps_history(
     assert window.transfer_interface.upload_records == []
     assert window.transfer_interface.download_table.rowCount() == 0
     assert window.transfer_interface.upload_table.rowCount() == 0
-    assert window._download_controls == {}
     assert window._pending_download_events == {}
     assert window._download_task_accounts == {}
     assert window._tasks.busy("backend_close") is False
@@ -244,7 +244,9 @@ def test_close_writes_no_more_and_restart_recovers_once(
 
     window.close()
     assert pump_until(qapp, lambda: window._shutdown_complete)
-    window._on_download_progress(10, 100, task_id="late", generation=0)
+    window._on_download_event(
+        DownloadTaskEvent(task_id="late", status="下载中", bytes_done=10, total_bytes=100)
+    )
     window._on_upload_event(UploadTaskEvent(task_id="late-upload", status="已完成"))
     assert spy.saves == [] and spy.progress == [] and spy.deletes == []
     assert spy.flush_calls == 1

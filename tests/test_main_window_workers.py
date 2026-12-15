@@ -37,10 +37,12 @@ from openwopan.app.file_browser import (
     FileBrowserLoginRequiredError,
 )
 from openwopan.app.transfer_history import TransferHistoryAdapter
+from openwopan.app.window_tasks import BrowserOperationWorker
 from openwopan.auth.session import AuthSession
 from openwopan.storage.settings import AppSettings
 from openwopan.storage.transfer_records import TransferRecordStore
-from openwopan.tasks.download import DownloadTaskControl, DownloadTaskState, DownloadTaskStore
+from openwopan.tasks.download import DownloadTaskState, DownloadTaskStore
+from openwopan.tasks.scheduler import DownloadTaskEvent
 from openwopan.tasks.transfer_record import TransferKey, TransferRecord
 from openwopan.tasks.upload import (
     FolderUploadJob,
@@ -56,8 +58,6 @@ from openwopan.tasks.upload import (
 )
 from openwopan.tasks.upload_types import UploadTaskEvent
 from openwopan.ui.main_window import (
-    BrowserOperationWorker,
-    DownloadWorker,
     DroppableTableWidget,
     MainWindow,
     NameInputDialog,
@@ -94,11 +94,11 @@ def _accept_result_exec() -> Callable[..., object]:
 def _sync_worker_tests(request: pytest.FixtureRequest) -> None:
     """Keep worker lifecycle tests synchronous except GUI-affinity regressions."""
     real_thread_tests = {
-        "test_close_window_cancels_and_joins_running_download",
         "test_close_window_closes_scheduler_without_waiting_on_gui_thread",
         "test_background_download_unexpected_failure_clears_real_thread",
         "test_download_target_scan_runs_off_gui_thread",
-        "test_download_controls_and_record_removal_run_off_gui_thread",
+        "test_download_target_scans_are_serialized",
+        "test_download_operations_and_record_removal_run_off_gui_thread",
         "test_remove_executing_upload_waits_for_terminal_event",
         "test_overlapping_download_submissions_keep_both_threads_tracked",
         "test_background_upload_updates_ui_on_gui_thread",
@@ -153,7 +153,7 @@ def _root_items() -> list[WopanItem]:
 
 
 class WorkerFileBrowser(EngineBackedUploads):
-    """File browser double supporting the callback-style download API."""
+    """File browser double supporting the scheduler-style download API."""
 
     def __init__(self, download_error: Exception | None = None) -> None:
         # emit_progress=False keeps callback-order assertions deterministic;
@@ -167,7 +167,13 @@ class WorkerFileBrowser(EngineBackedUploads):
         self.prepared_uploads: list[tuple[str, Path]] = []
         self.prepared_upload_names: list[str | None] = []
         self.download_calls: list[dict[str, Any]] = []
+        self.download_events: list[DownloadTaskEvent] = []
+        self.pause_calls: list[str] = []
+        self.resume_calls: list[str] = []
+        self.cancel_calls: list[tuple[str, bool]] = []
         self.download_error = download_error
+        self._download_event_callback: Callable[[DownloadTaskEvent], None] | None = None
+        self._download_sequence = 0
         self.copied_items: list[tuple[str, str]] = []
         self.searched_keywords: list[tuple[str, int, int]] = []
         self.search_pages: dict[int, list[WopanItem]] = {}
@@ -347,26 +353,65 @@ class WorkerFileBrowser(EngineBackedUploads):
     def update_settings(self, settings: AppSettings) -> None:
         self.update_settings_calls.append(settings)
 
-    def download_file(
-        self,
-        item: WopanItem,
-        local_path: Path,
-        progress_callback: object | None = None,
-        status_callback: object | None = None,
-        connection_callback: object | None = None,
-        control: object | None = None,
-        task_id: str | None = None,
-    ) -> object:
+    def set_download_event_callback(
+        self, callback: Callable[[DownloadTaskEvent], None] | None
+    ) -> None:
+        self._download_event_callback = callback
+
+    def _emit_download_event(self, event: DownloadTaskEvent) -> None:
+        self.download_events.append(event)
+        if self._download_event_callback is not None:
+            self._download_event_callback(event)
+
+    def submit_download(self, item: WopanItem, local_path: Path) -> str:
+        self._download_sequence += 1
+        task_id = f"download-{self._download_sequence}"
         self.download_calls.append({"task_id": task_id, "local_path": local_path})
         if self.download_error is not None:
-            raise self.download_error
-        if self.emit_progress and callable(progress_callback):
-            progress_callback(512, 1024)
-        if callable(status_callback):
-            status_callback("下载中")
-        if callable(connection_callback):
-            connection_callback(2, 4)
-        return SimpleNamespace(status="已完成", task_id=task_id, local_path=local_path)
+            if isinstance(self.download_error, FileBrowserLoginRequiredError):
+                raise self.download_error
+            self._emit_download_event(
+                DownloadTaskEvent(task_id=task_id, status="失败", error=str(self.download_error))
+            )
+            return task_id
+        if self.emit_progress:
+            self._emit_download_event(
+                DownloadTaskEvent(
+                    task_id=task_id,
+                    status="下载中",
+                    bytes_done=512,
+                    total_bytes=1024,
+                    active_connections=2,
+                    max_connections=4,
+                )
+            )
+        self._emit_download_event(
+            DownloadTaskEvent(
+                task_id=task_id,
+                status="已完成",
+                bytes_done=2048,
+                total_bytes=2048,
+                max_connections=4,
+            )
+        )
+        return task_id
+
+    def pause_download(self, task_id: str) -> bool:
+        self.pause_calls.append(task_id)
+        self._emit_download_event(DownloadTaskEvent(task_id=task_id, status="已暂停"))
+        return True
+
+    def resume_download(self, task_id: str) -> bool:
+        self.resume_calls.append(task_id)
+        self._emit_download_event(DownloadTaskEvent(task_id=task_id, status="下载中"))
+        return True
+
+    def cancel_download(self, task_id: str, *, cleanup: bool = False) -> bool:
+        self.cancel_calls.append((task_id, cleanup))
+        self._emit_download_event(
+            DownloadTaskEvent(task_id=task_id, status="已取消", active_connections=0)
+        )
+        return True
 
 
 
@@ -394,33 +439,6 @@ def _clear_task_busy(window: MainWindow, tag: str) -> None:
 def _close_window_and_wait(qapp: QApplication, window: MainWindow) -> None:
     window.close()
     assert _wait_until(qapp, lambda: window._shutdown_complete)
-
-
-class _CloseBlockingDownloadBrowser(WorkerFileBrowser):
-    def __init__(self) -> None:
-        super().__init__()
-        self.started = threading.Event()
-        self.release = threading.Event()
-        self.cancelled = threading.Event()
-
-    def download_file(
-        self,
-        item: WopanItem,
-        local_path: Path,
-        progress_callback: object | None = None,
-        status_callback: object | None = None,
-        connection_callback: object | None = None,
-        control: object | None = None,
-        task_id: str | None = None,
-    ) -> object:
-        assert isinstance(control, DownloadTaskControl)
-        self.started.set()
-        while not self.release.wait(0.01):
-            status = control.stop_result()
-            if status is not None:
-                self.cancelled.set()
-                return SimpleNamespace(status=status, task_id=task_id, local_path=local_path)
-        return SimpleNamespace(status="已完成", task_id=task_id, local_path=local_path)
 
 
 class _FakeFinishedSignal:
@@ -458,174 +476,6 @@ class _RefusingThread:
     def wait(self, timeout: int) -> bool:
         self.wait_timeouts.append(timeout)
         return False
-
-
-# ---------------------------------------------------------------------------
-# DownloadWorker
-# ---------------------------------------------------------------------------
-
-
-class _SignalCollector:
-    def __init__(self, worker: DownloadWorker) -> None:
-        self.events: dict[str, list[tuple]] = {
-            "progress": [],
-            "status_changed": [],
-            "connections_changed": [],
-            "succeeded": [],
-            "stopped": [],
-            "failed": [],
-            "login_required": [],
-        }
-        worker.progress.connect(
-            lambda done, total, task_id: self.events["progress"].append((done, total, task_id))
-        )
-        worker.status_changed.connect(
-            lambda status, task_id: self.events["status_changed"].append((status, task_id))
-        )
-        worker.connections_changed.connect(
-            lambda active, maximum, task_id: self.events["connections_changed"].append(
-                (active, maximum, task_id)
-            )
-        )
-        worker.succeeded.connect(
-            lambda name, path, task_id: self.events["succeeded"].append((name, path, task_id))
-        )
-        worker.stopped.connect(
-            lambda status, task_id: self.events["stopped"].append((status, task_id))
-        )
-        worker.failed.connect(
-            lambda message, task_id: self.events["failed"].append((message, task_id))
-        )
-        worker.login_required.connect(
-            lambda message, task_id: self.events["login_required"].append((message, task_id))
-        )
-
-
-class _ProgressOnlyBrowser:
-    def download_file(self, item: WopanItem, local_path: Path, progress_callback=None) -> None:
-        if callable(progress_callback):
-            progress_callback(1, None)
-
-
-class _StoppedResultBrowser:
-    def download_file(self, *args: object, **kwargs: object) -> object:
-        return SimpleNamespace(status="已暂停")
-
-
-class _NoStatusResultBrowser:
-    def download_file(self, *args: object, **kwargs: object) -> object:
-        return "raw"
-
-
-class _RaisingBrowser:
-    def __init__(self, error: Exception) -> None:
-        self.error = error
-
-    def download_file(self, *args: object, **kwargs: object) -> object:
-        raise self.error
-
-    def upload_file(self, parent_id: str, local_path: Path) -> WopanItem:
-        raise self.error
-
-
-def _make_download_worker(browser: object, tmp_path: Path) -> DownloadWorker:
-    return DownloadWorker(
-        browser,  # type: ignore[arg-type]
-        _file_item(),
-        tmp_path / "report.txt",
-        "download-1",
-        DownloadTaskControl(),
-    )
-
-
-def test_download_worker_emits_all_callbacks_and_success(
-    qapp: QApplication, tmp_path: Path
-) -> None:
-    browser = WorkerFileBrowser()
-    browser.emit_progress = True
-    worker = _make_download_worker(browser, tmp_path)
-    collector = _SignalCollector(worker)
-
-    worker.run()
-
-    assert collector.events["progress"] == [(512, 1024, "download-1")]
-    assert collector.events["status_changed"] == [("下载中", "download-1")]
-    assert collector.events["connections_changed"] == [(2, 4, "download-1")]
-    assert collector.events["succeeded"] == [
-        ("report.txt", str(tmp_path / "report.txt"), "download-1")
-    ]
-    assert collector.events["stopped"] == []
-    assert collector.events["failed"] == []
-
-
-
-
-
-
-@pytest.mark.parametrize(
-    ("browser_factory", "expected_signal", "expected_payload"),
-    [
-        (lambda: _StoppedResultBrowser(), "stopped", ("已暂停", "download-1")),
-        (
-            lambda: _RaisingBrowser(FileBrowserError("network down")),
-            "failed",
-            ("network down", "download-1"),
-        ),
-        (
-            lambda: _RaisingBrowser(FileBrowserLoginRequiredError("登录已过期，请重新登录")),
-            "login_required",
-            ("登录已过期，请重新登录", "download-1"),
-        ),
-    ],
-)
-def test_download_worker_maps_stopped_failed_and_login_required(
-    qapp: QApplication,
-    tmp_path: Path,
-    browser_factory,
-    expected_signal: str,
-    expected_payload: tuple,
-) -> None:
-    worker = _make_download_worker(browser_factory(), tmp_path)
-    collector = _SignalCollector(worker)
-
-    worker.run()
-
-    assert collector.events[expected_signal] == [expected_payload]
-    assert collector.events["succeeded"] == []
-
-
-def test_download_worker_reports_unexpected_error_without_raising(
-    qapp: QApplication, tmp_path: Path
-) -> None:
-    worker = _make_download_worker(_RaisingBrowser(RuntimeError("disk full")), tmp_path)
-    collector = _SignalCollector(worker)
-
-    worker.run()
-
-    assert collector.events["failed"] == [("disk full", "download-1")]
-    assert collector.events["succeeded"] == []
-
-
-def test_download_progress_accepts_large_byte_count(qapp: QApplication, tmp_path: Path) -> None:
-    worker = _make_download_worker(WorkerFileBrowser(), tmp_path)
-    collector = _SignalCollector(worker)
-
-    worker.progress.emit(3_000_000_000, None, "download-1")
-
-    assert collector.events["progress"] == [(3_000_000_000, None, "download-1")]
-
-
-def test_download_worker_defaults_to_completed_without_status_object(
-    qapp: QApplication, tmp_path: Path
-) -> None:
-    worker = _make_download_worker(_NoStatusResultBrowser(), tmp_path)
-    collector = _SignalCollector(worker)
-
-    worker.run()
-
-    assert collector.events["succeeded"] == [
-        ("report.txt", str(tmp_path / "report.txt"), "download-1")
-    ]
 
 
 def test_browser_operation_worker_emits_success(qapp: QApplication) -> None:
@@ -913,31 +763,6 @@ def test_navigation_during_in_flight_request_lands_and_late_response_is_ignored(
     assert [item.name for item in window.displayed_items()] == ["child.txt"]
 
 
-def test_close_window_cancels_and_joins_running_download(
-    qapp: QApplication, tmp_path: Path
-) -> None:
-    browser = _CloseBlockingDownloadBrowser()
-    window = MainWindow(browser)
-    task_id = "download-close"
-    window._start_download_task(_file_item(), tmp_path / "report.txt", task_id)
-
-    try:
-        assert _wait_until(qapp, browser.started.is_set)
-
-        window.close()
-        assert _wait_until(qapp, lambda: window._shutdown_complete)
-
-        assert browser.cancelled.is_set()
-        assert window._tasks.active_count() == 0
-        assert all(
-            not child.isRunning()
-            for child in window.findChildren(QThread)
-        )
-    finally:
-        browser.release.set()
-        qapp.processEvents()
-
-
 def test_close_window_does_not_finish_folder_batch_midway(
     qapp: QApplication, tmp_path: Path
 ) -> None:
@@ -1026,7 +851,7 @@ def test_finished_thread_is_deleted_by_gui_cleanup(
 
     monkeypatch.setattr(window_tasks_module, "QThread", TrackingThread)
     monkeypatch.setattr(
-        main_window_module.BrowserOperationWorker,
+        window_tasks_module.BrowserOperationWorker,
         "deleteLater",
         lambda _worker: worker_delete_later_calls.append(True),
     )
@@ -1074,8 +899,7 @@ def test_close_window_logs_timeout_and_accepts_close(
     gate = threading.Event()
     started = threading.Event()
     stop_called = threading.Event()
-    control = DownloadTaskControl() if direction == "download" else None
-    request_stop = control.request_cancel if control is not None else stop_called.set
+    request_stop = stop_called.set
 
     def block() -> None:
         started.set()
@@ -1103,10 +927,7 @@ def test_close_window_logs_timeout_and_accepts_close(
     assert "window_tasks.task_abandoned" in caplog.text
     assert f"tag={direction}" in caplog.text
     assert window._tasks.active_count() == 0
-    if control is not None:
-        assert control.stop_result() == "cancelled"
-    else:
-        assert stop_called.is_set()
+    assert stop_called.is_set()
     gate.set()
     assert _wait_until(
         qapp,
@@ -1278,12 +1099,12 @@ def test_background_download_updates_records_and_clears_task(
     window.refresh_current_directory()
     window.download_displayed_item(1, tmp_path / "report.txt")
 
-    assert not window._tasks.busy("download")
+    assert not window._tasks.busy("download_target")
+    assert not window._tasks.busy("download_submit")
     records = window.transfer_interface.download_records
     assert [record.status for record in records] == ["已完成"]
     assert browser.download_calls and browser.download_calls[0]["task_id"].startswith("download-")
-    assert window.status_message() == "下载完成：report.txt"
-    assert window._download_controls == {}
+    assert window.status_message() == "下载完成"
 
 
 def test_background_download_failure_marks_record_failed(
@@ -1295,7 +1116,7 @@ def test_background_download_failure_marks_record_failed(
     window.refresh_current_directory()
     window.download_displayed_item(1, tmp_path / "report.txt")
 
-    assert not window._tasks.busy("download")
+    assert not window._tasks.busy("download_submit")
     records = window.transfer_interface.download_records
     assert records[0].status == "失败"
     assert records[0].error == "network down"
@@ -1319,7 +1140,7 @@ def test_background_download_unexpected_failure_clears_real_thread(
             and window.transfer_interface.download_records[0].status == "失败"
         ),
     )
-    assert _wait_until(qapp, lambda: not window._tasks.busy("download"))
+    assert _wait_until(qapp, lambda: window._tasks.active_count() == 0)
     assert window.transfer_interface.download_records[0].error == "disk full"
     assert window.status_message() == "下载失败：disk full"
 
@@ -1337,7 +1158,7 @@ def test_background_download_login_required_emits_signal(
     window.refresh_current_directory()
     window.download_displayed_item(1, tmp_path / "report.txt")
 
-    assert not window._tasks.busy("download")
+    assert not window._tasks.busy("download_submit")
     assert window.transfer_interface.download_records[0].status == "失败"
     assert messages == ["登录已过期，请重新登录"]
 
@@ -1448,29 +1269,20 @@ def test_background_download_updates_ui_on_gui_thread(qapp: QApplication, tmp_pa
     window.download_displayed_item(1, tmp_path / "report.txt")
 
     assert _wait_until(
-        qapp, lambda: not window._tasks.busy("download") and len(observed) >= 2
+        qapp, lambda: not window._tasks.busy("download_submit") and len(observed) >= 1
     )
     assert observed == [gui_thread_id] * len(observed)
 
 
 def test_start_tasks_reject_missing_browser(qapp: QApplication, tmp_path: Path) -> None:
     window = MainWindow()
+    window._items = [_file_item()]
 
-    window._start_download_task(_file_item(), tmp_path / "a.txt", "download-1")
+    window.download_displayed_item(0, tmp_path / "a.txt")
     assert window.status_message() == "请先登录"
 
     window._submit_upload_task(ROOT_DIRECTORY_ID, tmp_path / "b.txt", "upload-1")
     assert window.status_message() == "请先登录"
-
-
-def test_start_download_task_reports_busy_state(qapp: QApplication) -> None:
-    window = MainWindow(WorkerFileBrowser())
-    _set_task_busy(window, "download")
-
-    window._start_download_task(_file_item(), Path("/tmp/x.txt"), "download-1")
-
-    assert window.status_message() == "已有下载任务正在进行"
-    _clear_task_busy(window, "download")
 
 
 # ---------------------------------------------------------------------------
@@ -1479,126 +1291,125 @@ def test_start_download_task_reports_busy_state(qapp: QApplication) -> None:
 
 
 def _register_download_task(
-    window: MainWindow, task_id: str, *, target_path: Path | None, item: WopanItem | None
-) -> DownloadTaskControl:
-    window.transfer_interface.add_download_record(
-        TransferRecord(
-            task_id=task_id,
-            direction="download",
-            name="report.txt",
-            size=2048,
-            target_path=target_path,
-            status="下载中",
-        )
+    window: MainWindow,
+    task_id: str,
+    *,
+    target_path: Path | None = None,
+    status: str = "下载中",
+) -> TransferRecord:
+    record = TransferRecord(
+        task_id=task_id,
+        direction="download",
+        name="report.txt",
+        size=2048,
+        target_path=target_path,
+        status=status,
     )
-    control = DownloadTaskControl()
-    window._download_controls[task_id] = control
-    if item is not None:
-        window._download_items_by_task[task_id] = item
-    return control
+    window.transfer_interface.add_download_record(record)
+    return record
 
 
-def test_pause_download_signal_pauses_control_and_record(qapp: QApplication) -> None:
-    window = MainWindow(WorkerFileBrowser())
-    control = _register_download_task(
-        window, "download-1", target_path=Path("/tmp/report.txt"), item=_file_item()
+def test_pause_download_signal_queues_browser_pause(qapp: QApplication) -> None:
+    browser = WorkerFileBrowser()
+    window = MainWindow(browser)
+    record = _register_download_task(
+        window, "download-1", target_path=Path("/tmp/report.txt")
     )
 
     window.transfer_interface.pause_download_requested.emit("download-1")
     window.transfer_interface.pause_download_requested.emit("unknown-task")
 
-    assert control.stop_result() == "paused"
-    record = window.transfer_interface._find_record("download", "download-1")
-    assert record is not None
+    assert browser.pause_calls == ["download-1", "unknown-task"]
     assert record.status == "已暂停"
     assert record.can_resume is True
 
 
-def test_cancel_download_signal_cancels_control_and_record(qapp: QApplication) -> None:
-    window = MainWindow(WorkerFileBrowser())
-    control = _register_download_task(
-        window, "download-1", target_path=Path("/tmp/report.txt"), item=_file_item()
+def test_cancel_download_signal_queues_browser_cancel(qapp: QApplication) -> None:
+    browser = WorkerFileBrowser()
+    window = MainWindow(browser)
+    record = _register_download_task(
+        window, "download-1", target_path=Path("/tmp/report.txt")
     )
 
     window.transfer_interface.cancel_download_requested.emit("download-1")
     window.transfer_interface.cancel_download_requested.emit("unknown-task")
 
-    assert control.stop_result() == "cancelled"
-    assert control.cleanup_on_cancel is True
-    record = window.transfer_interface._find_record("download", "download-1")
-    assert record is not None
+    assert browser.cancel_calls == [("download-1", True), ("unknown-task", True)]
     assert record.status == "已取消"
     assert record.can_resume is False
 
 
-def test_resume_download_restarts_task_from_registered_item(
-    qapp: QApplication, sync_threads: None, tmp_path: Path
-) -> None:
+def test_resume_download_signal_queues_browser_resume(qapp: QApplication) -> None:
     browser = WorkerFileBrowser()
     window = MainWindow(browser)
-    target_path = tmp_path / "report.txt"
-    _register_download_task(window, "download-1", target_path=target_path, item=_file_item())
-    record = window.transfer_interface._find_record("download", "download-1")
-    assert record is not None
-    record.status = "已暂停"
-    record.can_resume = True
+    record = _register_download_task(
+        window,
+        "download-1",
+        target_path=Path("/tmp/report.txt"),
+        status="已暂停",
+    )
 
     window.transfer_interface.resume_download_requested.emit("download-1")
 
-    assert record.status == "已完成"
-    assert browser.download_calls
-
-
-def test_resume_download_rejects_when_task_active(qapp: QApplication, tmp_path: Path) -> None:
-    window = MainWindow(WorkerFileBrowser())
-    _register_download_task(
-        window, "download-1", target_path=tmp_path / "report.txt", item=_file_item()
-    )
-    _set_task_busy(window, "download")
-
-    window._resume_download_task("download-1")
-
-    assert window.status_message() == "已有下载任务正在进行"
-    _clear_task_busy(window, "download")
+    assert browser.resume_calls == ["download-1"]
+    assert record.status == "下载中"
 
 
 @pytest.mark.parametrize(
-    ("target_path", "item", "expected_status"),
+    "method",
+    ["_pause_download_task", "_cancel_download_task", "_resume_download_task"],
+)
+def test_download_operations_without_browser_are_noop(
+    qapp: QApplication, method: str
+) -> None:
+    window = MainWindow()
+
+    getattr(window, method)("download-1")
+
+    assert window.status_message() == "请先登录"
+    assert not window._tasks.busy("download_operation")
+
+
+def test_submit_resolved_download_items_without_browser_reports_login(
+    qapp: QApplication, tmp_path: Path
+) -> None:
+    window = MainWindow()
+
+    window._submit_resolved_download_items([(_file_item(), tmp_path / "a.txt")])
+
+    assert window.status_message() == "请先登录"
+
+
+@pytest.mark.parametrize(
+    ("error", "expected_status"),
     [
-        (None, _file_item(), "下载中"),  # record without target path is ignored
-        (Path("/tmp/report.txt"), None, "无法继续下载，请从文件列表重新创建任务"),
+        (FileBrowserError("boom"), "下载任务操作失败：boom"),
+        (FileBrowserLoginRequiredError("登录已过期，请重新登录"), "登录已过期，请重新登录"),
     ],
 )
-def test_resume_download_edge_cases(
-    qapp: QApplication, tmp_path: Path, target_path: Path | None, item, expected_status: str
-) -> None:
-    window = MainWindow(WorkerFileBrowser())
-    _register_download_task(window, "download-1", target_path=target_path, item=item)
-
-    window._resume_download_task("download-1")
-
-    if expected_status == "下载中":
-        record = window.transfer_interface._find_record("download", "download-1")
-        assert record is not None
-        assert record.status == expected_status
-    else:
-        assert window.status_message() == expected_status
-
-
-def test_resume_download_finds_displayed_item_by_name(
-    qapp: QApplication, sync_threads: None, tmp_path: Path
+def test_download_operation_failure_reports_error(
+    qapp: QApplication,
+    error: Exception,
+    expected_status: str,
 ) -> None:
     browser = WorkerFileBrowser()
+
+    def pause(task_id: str) -> bool:
+        raise error
+
+    browser.pause_download = pause  # type: ignore[method-assign]
     window = MainWindow(browser)
-    window.refresh_current_directory()
-    _register_download_task(window, "download-1", target_path=tmp_path / "report.txt", item=None)
+    messages: list[str] = []
+    window.login_required.connect(messages.append)
+    _register_download_task(window, "download-1", target_path=Path("/tmp/report.txt"))
 
-    window._resume_download_task("download-1")
+    window._pause_download_task("download-1")
 
-    record = window.transfer_interface._find_record("download", "download-1")
-    assert record is not None
-    assert record.status == "已完成"
-    assert browser.download_calls
+    assert window.status_message() == expected_status
+    if isinstance(error, FileBrowserLoginRequiredError):
+        assert messages == ["登录已过期，请重新登录"]
+    else:
+        assert messages == []
 
 
 def test_persisted_download_records_loaded_on_browser_attach(qapp: QApplication) -> None:
@@ -1630,9 +1441,7 @@ def test_remove_transfer_records_delegates_to_browser_and_ui(
     browser = WorkerFileBrowser()
     window = MainWindow(browser)
     window.refresh_current_directory()
-    _register_download_task(
-        window, "download-1", target_path=Path("/tmp/report.txt"), item=_file_item()
-    )
+    _register_download_task(window, "download-1", target_path=Path("/tmp/report.txt"))
 
     window.transfer_interface.add_download_record(
         TransferRecord(
@@ -1644,127 +1453,17 @@ def test_remove_transfer_records_delegates_to_browser_and_ui(
             status="已暂停",
         )
     )
-    window._download_items_by_task["download-2"] = _file_item("file-2", "other.txt")
-    window._download_controls["download-2"] = DownloadTaskControl()
 
     window.transfer_interface.remove_records_requested.emit("download", {"download-1"})
     window.transfer_interface.remove_records_requested.emit("upload", ["not-a-set"])
 
     assert browser.removed_download_records == ["download-1"]
     assert window.transfer_interface.download_records[0].task_id == "download-2"
-    assert "download-1" not in window._download_items_by_task
-    assert "download-2" in window._download_items_by_task
-    assert "download-1" not in window._download_controls
-    assert "download-2" in window._download_controls
 
     window._resume_download_task("download-2")
 
-    assert window.transfer_interface.download_records[0].status == "已完成"
-    assert browser.download_calls[-1]["task_id"] == "download-2"
-
-
-# ---------------------------------------------------------------------------
-# Callback handlers
-# ---------------------------------------------------------------------------
-
-
-def test_download_progress_handler_formats_known_and_unknown_totals(
-    qapp: QApplication,
-) -> None:
-    window = MainWindow(WorkerFileBrowser())
-    _register_download_task(
-        window, "download-1", target_path=Path("/tmp/report.txt"), item=_file_item()
-    )
-
-    window._on_download_progress(512, 1024, task_id="download-1")
-    record = window.transfer_interface._find_record("download", "download-1")
-    assert record is not None
-    assert record.status == "下载中"
-
-    record.status = "已暂停"
-    window._on_download_progress(768, 1024, "download-1")
-    assert record.status == "已暂停"
-    assert record.bytes_done == 768
-
-    window._on_download_progress(768, None, task_id="download-1")
-    assert window.status_message() == "正在下载：768 B"
-
-    window._download_task_id = "download-1"
-    window._on_download_progress(10, "not-an-int")
-    assert window.status_message().startswith("正在下载：")
-
-
-def test_download_status_changed_updates_record_and_status(
-    qapp: QApplication,
-) -> None:
-    window = MainWindow(WorkerFileBrowser())
-    _register_download_task(
-        window, "download-1", target_path=Path("/tmp/report.txt"), item=_file_item()
-    )
-
-    window._on_download_status_changed("校验中", task_id="download-1")
-    assert window.status_message() == "下载状态：校验中"
-
-    window._on_download_status_changed("下载中", task_id="download-1")
-    record = window.transfer_interface._find_record("download", "download-1")
-    assert record is not None
-    assert record.status == "下载中"
-    assert record.can_resume is False
-
-    window._on_download_status_changed("已暂停", task_id=None)
-    assert window._download_task_id is None
-
-
-def test_download_status_changed_without_task_is_ignored(qapp: QApplication) -> None:
-    window = MainWindow()
-    window._download_task_id = None
-
-    window._on_download_status_changed("校验中")
-
-    assert window.status_message() == "请先登录"
-
-
-def test_download_connections_changed_updates_record(qapp: QApplication) -> None:
-    window = MainWindow(WorkerFileBrowser())
-    _register_download_task(
-        window, "download-1", target_path=Path("/tmp/report.txt"), item=_file_item()
-    )
-
-    window._on_download_connections_changed(3, 8, task_id="download-1")
-
-    record = window.transfer_interface._find_record("download", "download-1")
-    assert record is not None
-    assert record.active_connections == 3
-    assert record.max_connections == 8
-
-
-def test_download_stopped_updates_record(qapp: QApplication) -> None:
-    window = MainWindow(WorkerFileBrowser())
-    _register_download_task(
-        window, "download-1", target_path=Path("/tmp/report.txt"), item=_file_item()
-    )
-
-    window._on_download_stopped("已暂停", task_id="download-1")
-
-    record = window.transfer_interface._find_record("download", "download-1")
-    assert record is not None
-    assert record.status == "已暂停"
-    assert record.can_resume is True
-    assert window.status_message() == "下载状态：已暂停"
-
-
-
-
-
-
-def test_download_with_callbacks_without_browser_returns(
-    qapp: QApplication, tmp_path: Path
-) -> None:
-    window = MainWindow()
-
-    window._download_with_callbacks(_file_item(), tmp_path / "report.txt", "download-1")
-
-    assert window.status_message() == "请先登录"
+    assert window.transfer_interface.download_records[0].status == "下载中"
+    assert browser.resume_calls == ["download-2"]
 
 
 def test_upload_progress_updates_transfer_record(qapp: QApplication, tmp_path: Path) -> None:
@@ -2555,7 +2254,7 @@ def test_prompt_download_item_asks_for_save_path_when_configured(
     window.prompt_download_item(1)
 
     assert browser.download_calls
-    assert _wait_until(qapp, lambda: window.status_message() == "下载完成：saved.txt")
+    assert _wait_until(qapp, lambda: window.status_message() == "下载完成")
 
 
 @pytest.mark.parametrize(
@@ -2589,7 +2288,7 @@ def test_download_target_conflicts_are_explicitly_resolved(
             return resolution
 
     monkeypatch.setattr(main_window_module, "DownloadConflictDialog", DecisionDialog)
-    window._submit_download_items([(first, target), (second, target)], run_in_background=False)
+    window._submit_download_items([(first, target), (second, target)])
 
     assert [call["local_path"].name for call in browser.download_calls] == expected_names
     assert target.read_text() == "existing"
@@ -2618,6 +2317,41 @@ def test_download_conflict_dialog_exposes_safe_choices(
     assert dialog.result() == expected
 
 
+def test_download_target_scans_are_serialized(
+    qapp: QApplication, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    browser = WorkerFileBrowser()
+    window = MainWindow(browser)
+    window.refresh_current_directory()
+    assert _wait_until(qapp, lambda: not window.directory_busy())
+    started = threading.Event()
+    release = threading.Event()
+    calls: list[int] = []
+    original = MainWindow._scan_download_target_names
+
+    def scan(items: list[tuple[WopanItem, Path]], automatic: bool) -> dict[Path, set[str]]:
+        calls.append(len(items))
+        if len(calls) == 1:
+            started.set()
+            assert release.wait(5)
+        return original(items, automatic)
+
+    monkeypatch.setattr(window, "_scan_download_target_names", scan)
+    window.download_displayed_item(1, tmp_path / "first.txt")
+    assert _wait_until(qapp, started.is_set)
+    window.download_displayed_item(1, tmp_path / "second.txt")
+    assert window._tasks.busy("download_target")
+    assert len(window._download_target_pending) == 1
+
+    release.set()
+    assert _wait_until(
+        qapp,
+        lambda: not window._tasks.busy("download_target")
+        and len(browser.download_calls) == 2,
+    )
+    assert calls == [1, 1]
+
+
 def test_download_target_scan_runs_off_gui_thread(
     qapp: QApplication, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -2639,7 +2373,7 @@ def test_download_target_scan_runs_off_gui_thread(
     assert _wait_until(qapp, lambda: not window._tasks.busy("download_target"))
 
 
-def test_download_controls_and_record_removal_run_off_gui_thread(
+def test_download_operations_and_record_removal_run_off_gui_thread(
     qapp: QApplication, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     browser = WorkerFileBrowser()
@@ -2760,7 +2494,7 @@ def test_download_target_conflict_cancel_creates_no_tasks(
             return None
 
     monkeypatch.setattr(main_window_module, "DownloadConflictDialog", CancelDialog)
-    window._submit_download_items([(_file_item(), target)], run_in_background=False)
+    window._submit_download_items([(_file_item(), target)])
 
     assert browser.download_calls == []
     assert window.transfer_interface.download_records == []
@@ -3441,77 +3175,28 @@ def test_download_event_repeating_completion_keeps_row_single_and_rendered_once(
     assert len(matching) == 1
 
 
-def test_stale_retry_generation_progress_is_never_applied(qapp: QApplication) -> None:
-    """Old-execution progress is refused by the real handler, the new one applies."""
+def test_generation_guard_rejects_download_events_after_retry(qapp: QApplication) -> None:
+    """Once a row opens a new generation, untagged scheduler events fail closed."""
     task_id = "g-1"
     window = MainWindow(WorkerFileBrowser())
-    window._create_download_record(_file_item(), Path("/tmp/report.txt"), task_id=task_id)
-    window._download_items_by_task[task_id] = _file_item()
-    record = window.transfer_interface._find_record("download", task_id)
-    assert record is not None
+    record = _register_download_task(
+        window, task_id, target_path=Path("/tmp/report.txt"), status="已暂停"
+    )
 
-    # The paused execution reports progress, then the real resume path opens a
-    # new execution generation.
     window._on_download_event(
-        main_window_module.DownloadTaskEvent(task_id=task_id, status="已暂停", bytes_done=40)
+        DownloadTaskEvent(task_id=task_id, status="已暂停", bytes_done=40)
     )
-    window._resume_download_task(task_id)
+    assert record.bytes_done == 40
+
+    record.start_retry()
     assert record.generation == 1
-    record.status = "下载中"  # the new execution is running, not terminal
-    bytes_after_resume = record.bytes_done
-
-    # Progress still claiming the closed generation is refused by the handler.
-    for _ in range(3):
-        window._on_download_progress(80, 1000, task_id, generation=0)
-    assert record.bytes_done == bytes_after_resume
-
-    # Progress with no generation at all fails closed once generation > 0.
-    for _ in range(3):
-        window._on_download_progress(80, 1000, task_id)
-    assert record.bytes_done == bytes_after_resume
-
-    # The new execution's progress flows through the same handler.
-    window._on_download_progress(10, 1000, task_id, generation=1)
-    assert record.bytes_done == 10
-
-
-def test_download_worker_callbacks_from_a_closed_generation_are_ignored(
-    qapp: QApplication, sync_threads: None
-) -> None:
-    """A retried download's old generation cannot touch the new row.
-
-    Goes through the real ``_on_download_progress`` handler (not the model):
-    the generation is read off the emitting worker (QObject.sender), matching
-    how the window connects the worker signals.
-    """
-    window = MainWindow(WorkerFileBrowser())
-    task_id = "gen-download"
-    window._create_download_record(_file_item(), Path("/tmp/report.txt"), task_id=task_id)
-    window._download_items_by_task[task_id] = _file_item()
-    record = window.transfer_interface._find_record("download", task_id)
-    assert record is not None
-    assert record.generation == 0
-    old_worker = DownloadWorker(
-        window._file_browser, _file_item(), Path("/tmp/report.txt"), task_id,
-        DownloadTaskControl(), generation=0,
-    )
-    old_worker.moveToThread(window)  # sender() resolves this worker in the test
-    old_worker.progress.connect(window._on_download_progress)
-
-    # An explicit resume opens a new execution generation; the new execution
-    # is running (non-terminal), as it is while its worker reports progress.
-    window._start_download_task(_file_item(), Path("/tmp/report.txt"), task_id)
-    window._resume_download_task(task_id)
-    assert record.generation == 1
-    record.status = "下载中"
     bytes_after_retry = record.bytes_done
 
-    for _ in range(3):
-        old_worker.progress.emit(999, 1000, task_id)
+    window._on_download_event(
+        DownloadTaskEvent(task_id=task_id, status="下载中", bytes_done=80)
+    )
     assert record.bytes_done == bytes_after_retry
-
-    window._on_download_progress(123, 1000, task_id, generation=1)
-    assert record.bytes_done == 123
+    assert record.status == "已暂停"
 
 
 def test_late_untagged_event_after_account_switch_never_touches_the_new_account(
@@ -3658,23 +3343,6 @@ def test_retry_selected_uploads_uses_the_current_accounts_row(
     # The lookup is scoped to the current account: retry drives B's own row,
     # never the same-id row left behind by A.
     assert launched == [("account-b", "same", Path("/tmp/b.bin"))]
-
-
-def test_repeated_worker_completion_notifies_once(
-    qapp: QApplication, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """F3: a repeated completion applies once, so the toast shows once."""
-    spy = _InfoBarSpy()
-    spy.install(monkeypatch)
-    window = MainWindow(WorkerFileBrowser())
-    window.refresh_current_directory()
-    local_path = tmp_path / "report.txt"
-    task_id = window._create_download_record(_file_item(), local_path, task_id="done-once")
-    window._on_download_succeeded("report.txt", str(local_path), task_id, generation=0)
-    window._on_download_succeeded("report.txt", str(local_path), task_id, generation=0)
-
-    successes = [call for call in spy.calls if call[0] == "success"]
-    assert successes == [("success", "下载完成", "report.txt")]
 
 
 def test_terminal_row_cannot_be_reverted_by_a_running_event(qapp: QApplication) -> None:
@@ -4907,7 +4575,7 @@ def test_operations_without_browser_report_login_required(
         window.move_displayed_item(0, "target")
     elif operation == "download":
         window._items = [_file_item()]
-        window.download_displayed_item(0, tmp_path / "x.txt", run_in_background=False)
+        window.download_displayed_item(0, tmp_path / "x.txt")
     else:
         window.upload_file_to_current_directory(tmp_path / "x.txt")
 
@@ -4921,7 +4589,7 @@ def test_download_displayed_item_rejects_empty_path_name(
     window = MainWindow(browser)
     window.refresh_current_directory()
 
-    window.download_displayed_item(1, Path("/"), run_in_background=False)
+    window.download_displayed_item(1, Path("/"))
 
     assert browser.download_calls == []
     assert window.status_message() == "保存路径不能为空"
@@ -4933,31 +4601,6 @@ def test_upload_displayed_item_rejects_empty_file_name(qapp: QApplication, tmp_p
     window.upload_file_to_current_directory(Path("/"))
 
     assert window.status_message() == "上传文件不能为空"
-
-
-def test_resolve_automatic_download_path_reports_unusable_directory(
-    qapp: QApplication, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    blocked = tmp_path / "a.txt"
-    blocked.write_text("occupied")
-    window = MainWindow(settings=AppSettings(default_download_path=blocked))  # type: ignore[arg-type]
-
-    resolved = window._resolve_automatic_download_path("report.txt")
-
-    assert resolved is None
-    assert "下载目录不可用" in window.status_message()
-
-
-def test_resolve_automatic_download_path_falls_back_to_safe_name(
-    qapp: QApplication, tmp_path: Path
-) -> None:
-    window = MainWindow(settings=AppSettings(default_download_path=tmp_path))  # type: ignore[arg-type]
-
-    resolved = window._resolve_automatic_download_path("bad:name?.txt")
-
-    assert resolved is not None
-    assert resolved.name == "bad_name_.txt"
-    assert window._resolve_automatic_download_path("...") is not None
 
 
 def test_clear_auth_session_resets_display(qapp: QApplication) -> None:
@@ -5026,7 +4669,7 @@ def test_download_displayed_item_ignores_missing_row(qapp: QApplication, tmp_pat
     browser = WorkerFileBrowser()
     window = MainWindow(browser)
 
-    window.download_displayed_item(10, tmp_path / "x.txt", run_in_background=False)
+    window.download_displayed_item(10, tmp_path / "x.txt")
 
     assert browser.download_calls == []
 
@@ -5216,10 +4859,10 @@ class _OperationOutcomeBrowser(WorkerFileBrowser):
         if self.error is not None:
             raise self.error
 
-    def download_file(self, *args: object, **kwargs: object) -> object:
+    def submit_download(self, item: WopanItem, local_path: Path) -> str:
         if self.error is not None:
             raise self.error
-        return SimpleNamespace(status="已完成")
+        return super().submit_download(item, local_path)
 
     def upload_file(
         self,
@@ -5284,7 +4927,7 @@ def test_sync_download_and_upload_error_paths(
     upload_path = tmp_path / "u.txt"
     upload_path.write_text("content")
 
-    window.download_displayed_item(1, tmp_path / "r.txt", run_in_background=False)
+    window.download_displayed_item(1, tmp_path / "r.txt")
     window.upload_file_to_current_directory(upload_path)
 
     assert window.transfer_interface.download_records[0].status == expected_status
@@ -5310,6 +4953,25 @@ def test_item_operations_without_browser_after_items_loaded(
     assert window.status_message() == "请先登录"
 
 
+def test_prompt_download_item_automatic_path_avoids_active_download_name(
+    qapp: QApplication, tmp_path: Path, sync_threads: None
+) -> None:
+    browser = WorkerFileBrowser()
+    window = MainWindow(
+        browser,
+        settings=AppSettings(default_download_path=tmp_path, ask_download_location=False),
+    )
+    window.refresh_current_directory()
+    _register_download_task(
+        window, "active-1", target_path=tmp_path / "report.txt", status="下载中"
+    )
+
+    window.prompt_download_item(1)
+
+    assert browser.download_calls
+    assert browser.download_calls[-1]["local_path"] == tmp_path / "report (1).txt"
+
+
 def test_prompt_download_item_uses_automatic_path_when_not_asking(
     qapp: QApplication, tmp_path: Path, sync_threads: None
 ) -> None:
@@ -5327,89 +4989,20 @@ def test_prompt_download_item_uses_automatic_path_when_not_asking(
     assert browser.download_calls[0]["local_path"] == tmp_path / "report (1).txt"
 
 
-class _FakeUnavailableFolder:
-    """Path stand-in whose mkdir succeeds but is_dir reports False."""
-
-    def mkdir(self, parents: bool = True, exist_ok: bool = True) -> None:
-        return None
-
-    def is_dir(self) -> bool:
-        return False
-
-
-def test_resolve_automatic_download_path_rejects_non_directory(
-    qapp: QApplication, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    window = MainWindow()
-    monkeypatch.setattr(
-        AppSettings,
-        "default_download_path",
-        property(lambda self: _FakeUnavailableFolder()),
-    )
-
-    resolved = window._resolve_automatic_download_path("report.txt")
-
-    assert resolved is None
-    assert window.status_message() == "下载目录不可用"
-
-
-def test_resolve_automatic_download_path_counts_active_download_name(
-    qapp: QApplication, tmp_path: Path
-) -> None:
-    window = MainWindow(settings=AppSettings(default_download_path=tmp_path))  # type: ignore[arg-type]
-    window._download_item = _file_item(name="report.txt")
-
-    resolved = window._resolve_automatic_download_path("report.txt")
-
-    assert resolved is not None
-    assert resolved.name == "report (1).txt"
-
-
-def test_download_handlers_without_task_id_fallback_to_none(qapp: QApplication) -> None:
-    window = MainWindow()
-    window._download_task_id = None
-
-    window._on_download_progress(10, 20)
-    window._on_download_status_changed("校验中")
-    window._on_download_connections_changed(1, 2)
-    window._on_download_stopped("已暂停")
-    window._clear_download_task()
-    window._on_download_succeeded("a.txt", "/tmp/a.txt")
-
-    assert window.status_message() == "下载完成：a.txt"
-
-
-def test_download_handlers_use_current_task_id_fallback(qapp: QApplication) -> None:
-    window = MainWindow(WorkerFileBrowser())
-    _register_download_task(
-        window, "download-1", target_path=Path("/tmp/report.txt"), item=_file_item()
-    )
-    window._download_task_id = "download-1"
-
-    window._on_download_status_changed("合并中")
-    window._on_download_connections_changed(1, 2)
-    window._on_download_stopped("已取消")
-    window._on_download_progress(100, 200)
-    window._on_download_succeeded("report.txt", "/tmp/report.txt")
-
-    record = window.transfer_interface._find_record("download", "download-1")
-    assert record is not None
-    assert record.status == "已完成"
-
-
 def test_resume_download_ignores_unknown_task(qapp: QApplication) -> None:
     window = MainWindow(WorkerFileBrowser())
 
     window._resume_download_task("missing-task")
 
     assert window.status_message() == "请先登录"
+    assert window._file_browser.resume_calls == ["missing-task"]  # type: ignore[union-attr]
 
 
 def test_remove_transfer_records_without_browser_support(qapp: QApplication) -> None:
     browser = WorkerFileBrowser()
     browser.remove_download_record = "not-callable"  # type: ignore[assignment]
     window = MainWindow(browser)
-    _register_download_task(window, "download-1", target_path=Path("/tmp/r.txt"), item=_file_item())
+    _register_download_task(window, "download-1", target_path=Path("/tmp/r.txt"))
 
     window.transfer_interface.remove_records_requested.emit("download", {"download-1"})
 
@@ -5471,7 +5064,7 @@ def test_file_interface_download_action_starts_download_for_selected_row(
 
     assert browser.download_calls
     assert browser.download_calls[0]["local_path"] == tmp_path / "report.txt"
-    assert window.status_message() == "下载完成：report.txt"
+    assert window.status_message() == "下载完成"
 
 
 @pytest.mark.parametrize(
@@ -7908,7 +7501,6 @@ def test_recovered_download_row_upserts_restored_row(
     assert len(window.transfer_interface.download_records) == 1
     # 恢复行是纯展示行：不自动续传、不注册控制对象（PRD Out of Scope）。
     assert window.transfer_interface.download_records[0].can_resume is False
-    assert window._download_controls == {}
     assert not window.transfer_interface._speed_sampler.isActive()
 
     persisted = SimpleNamespace(
@@ -8125,7 +7717,7 @@ def test_download_batch_flow_persists_records(
         (_file_item("file-b", "b.bin"), tmp_path / "b.bin"),
     ]
 
-    window._submit_resolved_download_items(targets, run_in_background=False)
+    window._submit_resolved_download_items(targets)
 
     rows = {row.task_id: row for row in store.load_all()}
     live_ids = [record.task_id for record in window.transfer_interface.download_records]

@@ -361,178 +361,6 @@ def test_resolve_directory_path_rejects_empty_id() -> None:
         service.resolve_directory_path("")
 
 
-def test_file_browser_service_downloads_file_to_local_path(tmp_path: Path) -> None:
-    requests: list[str] = []
-    content = b"download-content"
-
-    def handler(request: httpx.Request) -> httpx.Response:
-        requests.append(str(request.url))
-        if request.method == "HEAD":
-            return httpx.Response(200, headers={"Content-Length": str(len(content))})
-        _, range_value = request.headers["Range"].split("=", 1)
-        start_text, end_text = range_value.split("-", 1)
-        start, end = int(start_text), int(end_text)
-        return httpx.Response(
-            206,
-            content=content[start : end + 1],
-            headers={"Content-Range": f"bytes {start}-{end}/{len(content)}"},
-        )
-
-    client = FakeClient()
-    service = FileBrowserService(  # type: ignore[arg-type]
-        client,
-        http_client=httpx.Client(transport=httpx.MockTransport(handler)),
-    )
-    item = WopanItem(
-        item_id="file-1",
-        name="report.txt",
-        kind=WopanItemKind.FILE,
-        download_id="fid-1",
-    )
-    progress: list[tuple[int, int | None]] = []
-    local_path = tmp_path / "report.txt"
-
-    service.download_file(
-        item,
-        local_path,
-        lambda bytes_read, total_bytes: progress.append((bytes_read, total_bytes)),
-    )
-
-    assert client.downloaded_item_ids == ["fid-1"]
-    # 统一 Range 路径：HEAD 探测一次 + 单 Range GET 一次
-    assert requests.count("https://download.example.test/file") == 2
-    assert local_path.read_bytes() == content
-    # 统一 Range 路径进度：校验后初始 0 进度 + 分片 chunk 完成 + 合并完成
-    assert progress == [(0, 16), (16, 16), (16, 16)]
-    assert not local_path.with_name("report.txt.part").exists()
-
-
-@pytest.mark.parametrize(
-    ("sha256", "expected"),
-    [("abc123def", "abc123def"), (None, None)],
-    ids=["with-sha256", "without-sha256"],
-)
-def test_file_browser_service_passes_expected_sha256_to_downloader(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-    sha256: str | None,
-    expected: str | None,
-) -> None:
-    captured: dict[str, object] = {}
-
-    def fake_download_url(http_client, url, local_path, **kwargs):
-        captured.update(kwargs)
-        return DownloadResult(status="已完成", task_id=kwargs["task_id"], local_path=local_path)
-
-    monkeypatch.setattr("openwopan.app.file_browser.download_url", fake_download_url)
-    service = FileBrowserService(FakeClient())  # type: ignore[arg-type]
-    item = WopanItem(
-        item_id="file-1",
-        name="report.bin",
-        kind=WopanItemKind.FILE,
-        download_id="fid-1",
-        sha256=sha256,
-    )
-    local_path = tmp_path / "report.bin"
-
-    result = service.download_file(item, local_path)
-
-    assert result.status == "已完成"
-    assert captured["expected_sha256"] == expected
-    assert captured["download_id"] == "fid-1"
-
-
-def test_file_browser_service_downloads_file_with_ranges(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    monkeypatch.setattr("openwopan.tasks.download.BYTES_PER_MB", 4)
-    content = b"abcdefghijklmnopq"
-    requested_ranges: list[str | None] = []
-
-    def handler(request: httpx.Request) -> httpx.Response:
-        if request.method == "HEAD":
-            return httpx.Response(200, headers={"Content-Length": str(len(content))})
-        range_header = request.headers.get("Range")
-        requested_ranges.append(range_header)
-        assert range_header is not None
-        _, range_value = range_header.split("=", 1)
-        start_text, end_text = range_value.split("-", 1)
-        start = int(start_text)
-        end = int(end_text)
-        body = content[start : end + 1]
-        return httpx.Response(
-            206,
-            content=body,
-            headers={
-                "Content-Length": str(len(body)),
-                "Content-Range": f"bytes {start}-{end}/{len(content)}",
-            },
-        )
-
-    service = FileBrowserService(  # type: ignore[arg-type]
-        FakeClient(),
-        http_client=httpx.Client(transport=httpx.MockTransport(handler)),
-        settings=AppSettings(
-            max_download_threads=2,
-            download_part_mode="fixed",
-            download_part_size_mb=4,
-        ),
-    )
-    item = WopanItem(
-        item_id="file-1",
-        name="report.bin",
-        kind=WopanItemKind.FILE,
-        download_id="fid-1",
-    )
-    local_path = tmp_path / "report.bin"
-
-    service.download_file(item, local_path)
-
-    assert local_path.read_bytes() == content
-    assert requested_ranges == ["bytes=0-15", "bytes=16-16"]
-
-
-def test_file_browser_service_fails_when_range_is_unsupported(
-    tmp_path: Path,
-) -> None:
-    """R7：服务端忽略 Range 时明确失败，不再退回单流下载。"""
-    content = b"abcdefghijklmnopq"
-    requests: list[tuple[str, str | None]] = []
-
-    def handler(request: httpx.Request) -> httpx.Response:
-        requests.append((request.method, request.headers.get("Range")))
-        if request.method == "HEAD":
-            return httpx.Response(200, headers={"Content-Length": str(len(content))})
-        return httpx.Response(200, content=content)
-
-    service = FileBrowserService(  # type: ignore[arg-type]
-        FakeClient(),
-        http_client=httpx.Client(transport=httpx.MockTransport(handler)),
-        settings=AppSettings(
-            max_download_threads=2,
-            download_part_mode="fixed",
-            download_part_size_mb=4,
-        ),
-        download_store=DownloadTaskStore(tmp_path / "store"),
-    )
-    item = WopanItem(
-        item_id="file-1",
-        name="report.bin",
-        kind=WopanItemKind.FILE,
-        download_id="fid-1",
-    )
-    local_path = tmp_path / "report.bin"
-
-    with pytest.raises(FileBrowserError, match="服务器不支持断点续传下载"):
-        service.download_file(item, local_path)
-
-    assert not local_path.exists()
-    assert requests[0] == ("HEAD", None)
-    assert any(method == "GET" and range_header is not None for method, range_header in requests)
-    assert not any(method == "GET" and range_header is None for method, range_header in requests)
-
-
 def test_file_browser_service_uploads_file_to_parent(tmp_path: Path) -> None:
     client = FakeClient()
     service = FileBrowserService(client)  # type: ignore[arg-type]
@@ -828,11 +656,17 @@ def test_file_browser_service_maps_recycle_protocol_errors() -> None:
 def test_file_browser_service_rejects_invalid_downloads(
     tmp_path: Path, kind: WopanItemKind, download_id: str | None, match: str
 ) -> None:
-    service = FileBrowserService(FakeClient())  # type: ignore[arg-type]
+    service = FileBrowserService(  # type: ignore[arg-type]
+        FakeClient(),
+        settings=AppSettings(enable_quick_transfer=False),
+        download_scheduler=DownloadScheduler(max_concurrent_downloads=1),
+    )
     item = WopanItem(item_id="item-1", name="item", kind=kind, download_id=download_id)
-
-    with pytest.raises(FileBrowserError, match=match):
-        service.download_file(item, tmp_path / "item")
+    try:
+        with pytest.raises(FileBrowserError, match=match):
+            service.submit_download(item, tmp_path / "item")
+    finally:
+        service.close_downloads()
 
 
 @pytest.mark.parametrize(
@@ -864,8 +698,9 @@ def test_file_browser_service_removes_partial_file_on_download_failure(tmp_path:
     service = FileBrowserService(  # type: ignore[arg-type]
         FakeClient(),
         http_client=httpx.Client(transport=httpx.MockTransport(handler)),
-        settings=AppSettings(retry_max_attempts=0),
+        settings=AppSettings(retry_max_attempts=0, enable_quick_transfer=False),
         download_store=store,
+        download_scheduler=DownloadScheduler(max_concurrent_downloads=1),
     )
     item = WopanItem(
         item_id="file-1",
@@ -874,14 +709,23 @@ def test_file_browser_service_removes_partial_file_on_download_failure(tmp_path:
         download_id="fid-1",
     )
     local_path = tmp_path / "report.txt"
+    try:
+        task_id = service.submit_download(item, local_path)
 
-    with pytest.raises(FileBrowserError, match="分片下载失败"):
-        service.download_file(item, local_path)
+        deadline = time.monotonic() + 5
+        state = None
+        while time.monotonic() < deadline:
+            state = store.load(task_id)
+            if state is not None and state.status == "失败":
+                break
+            time.sleep(0.01)
+    finally:
+        service.close_downloads()
 
+    assert state is not None and state.status == "失败"
     assert not local_path.exists()
     assert not local_path.with_name("report.txt.part").exists()
-    state = store.load(make_download_task_id("fid-1", local_path))
-    assert state is not None and state.status == "失败"
+    assert store.load(make_download_task_id("fid-1", local_path)) is not None
 
 
 def test_file_browser_service_maps_login_expiry() -> None:
@@ -931,7 +775,9 @@ def test_file_browser_service_refreshes_expired_download_url(
     service = FileBrowserService(  # type: ignore[arg-type]
         RefreshingClient(),
         http_client=httpx.Client(transport=httpx.MockTransport(handler)),
+        settings=AppSettings(enable_quick_transfer=False),
         download_store=DownloadTaskStore(tmp_path / "store"),
+        download_scheduler=DownloadScheduler(max_concurrent_downloads=1),
     )
     item = WopanItem(
         item_id="file-1",
@@ -939,12 +785,22 @@ def test_file_browser_service_refreshes_expired_download_url(
         kind=WopanItemKind.FILE,
         download_id="fid-1",
     )
+    local_path = tmp_path / "report.txt"
+    events: list[object] = []
+    service.set_download_event_callback(events.append)
+    try:
+        service.submit_download(item, local_path)
+        deadline = time.monotonic() + 5
+        while time.monotonic() < deadline:
+            if any(getattr(event, "status", "") == "已完成" for event in events):
+                break
+            time.sleep(0.01)
+    finally:
+        service.close_downloads()
 
-    result = service.download_file(item, tmp_path / "report.txt")
-
-    assert result.status == "已完成"
+    assert any(getattr(event, "status", "") == "已完成" for event in events)
     assert info_calls == ["fid-1", "fid-1"]
-    assert (tmp_path / "report.txt").read_bytes() == content
+    assert local_path.read_bytes() == content
     assert any(url.endswith("/fresh") for url in get_calls)
 
 
@@ -983,16 +839,22 @@ def _http_status_error(status: int) -> httpx.HTTPStatusError:
 
 
 def test_file_browser_service_rejects_empty_download_path() -> None:
-    service = FileBrowserService(FakeClient())  # type: ignore[arg-type]
+    service = FileBrowserService(  # type: ignore[arg-type]
+        FakeClient(),
+        settings=AppSettings(enable_quick_transfer=False),
+        download_scheduler=DownloadScheduler(max_concurrent_downloads=1),
+    )
     item = WopanItem(
         item_id="file-1",
         name="report.txt",
         kind=WopanItemKind.FILE,
         download_id="fid-1",
     )
-
-    with pytest.raises(FileBrowserError, match="保存路径不能为空"):
-        service.download_file(item, Path(""))
+    try:
+        with pytest.raises(FileBrowserError, match="保存路径不能为空"):
+            service.submit_download(item, Path(""))
+    finally:
+        service.close_downloads()
 
 
 def test_file_browser_service_rejects_empty_upload_parent(tmp_path: Path) -> None:

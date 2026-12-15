@@ -63,12 +63,7 @@ def test_closing_guards_drop_late_download_callbacks(qapp: QApplication) -> None
     window._closing = True
     status_before = window.status_message()
 
-    window._on_download_status_changed("已暂停")
-    window._on_download_connections_changed(1, 2)
-    window._on_download_succeeded("file.txt", "/tmp/file.txt")
-    window._on_download_failed("boom")
-    window._on_download_stopped("已暂停")
-    window._on_download_login_required("expired")
+    window._on_download_event(DownloadTaskEvent(task_id="d1", status="已完成", bytes_done=1))
     window._on_download_operation_login_required("expired")
 
     assert window.status_message() == status_before

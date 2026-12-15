@@ -81,11 +81,11 @@ from openwopan.app.file_browser import (
 )
 from openwopan.app.logging_config import app_log_path, set_logging_level
 from openwopan.app.shutdown import SHUTDOWN_TIMEOUT_MS, ShutdownCoordinator
-from openwopan.app.window_tasks import BrowserOperationWorker, WindowTaskRunner
+from openwopan.app.window_tasks import WindowTaskRunner
 from openwopan.auth.session import AuthSession
 from openwopan.storage.settings import AppSettings, app_settings_path, save_app_settings
 from openwopan.storage.transfer_records import TransferRecordStore
-from openwopan.tasks.download import DownloadTaskControl, DownloadTaskRecord
+from openwopan.tasks.download import DownloadTaskRecord
 from openwopan.tasks.scheduler import DownloadTaskEvent
 from openwopan.tasks.transfer_record import (
     TERMINAL_TRANSFER_STATUSES as _TERMINAL_TRANSFER_STATUSES,
@@ -163,11 +163,9 @@ __all__ = [
     "ACTIVE_DOWNLOAD_STATUSES",
     "ACTIVE_UPLOAD_STATUSES",
     "AccountInterface",
-    "BrowserOperationWorker",
     "BreadcrumbEntry",
     "DOWNLOAD_STATUS_FILTERS",
     "DownloadConflictDialog",
-    "DownloadWorker",
     "DroppableTableWidget",
     "FILE_COL_KIND",
     "FILE_COL_NAME",
@@ -318,69 +316,6 @@ class NameInputDialog(QDialog):
     def _accept_if_valid(self) -> None:
         if self.name_text():
             self.accept()
-
-
-class DownloadWorker(QObject):
-    """Background worker for one ordinary file download."""
-
-    progress = Signal(object, object, str)
-    status_changed = Signal(str, str)
-    connections_changed = Signal(int, int, str)
-    succeeded = Signal(str, str, str)
-    stopped = Signal(str, str)
-    failed = Signal(str, str)
-    login_required = Signal(str, str)
-
-    def __init__(
-        self,
-        file_browser: FileBrowserBackend,
-        item: WopanItem,
-        local_path: Path,
-        task_id: str,
-        control: DownloadTaskControl,
-        *,
-        generation: int | None = None,
-    ) -> None:
-        super().__init__()
-        self._file_browser = file_browser
-        self._item = item
-        self._local_path = local_path
-        self._task_id = task_id
-        self._control = control
-        # Execution generation at launch; the window reads it off the emitting
-        # worker (QObject.sender) so slots can reject closed-execution callbacks.
-        self.generation = generation
-        self.session_generation: int | None = None
-
-    def run(self) -> None:
-        """Run the blocking download in a worker thread."""
-        try:
-            result = self._file_browser.download_file(
-                self._item,
-                self._local_path,
-                lambda bytes_done, total_bytes: self.progress.emit(
-                    bytes_done, total_bytes, self._task_id
-                ),
-                status_callback=lambda status: self.status_changed.emit(status, self._task_id),
-                connection_callback=lambda active, maximum: self.connections_changed.emit(
-                    active, maximum, self._task_id
-                ),
-                control=self._control,
-                task_id=self._task_id,
-            )
-        except FileBrowserLoginRequiredError as exc:
-            self.login_required.emit(str(exc), self._task_id)
-        except FileBrowserError as exc:
-            self.failed.emit(str(exc), self._task_id)
-        except Exception as exc:
-            LOGGER.exception("main_window.download.unexpected_error")
-            self.failed.emit(str(exc), self._task_id)
-        else:
-            status = getattr(result, "status", "已完成")
-            if status == "已完成":
-                self.succeeded.emit(self._item.name, str(self._local_path), self._task_id)
-                return
-            self.stopped.emit(str(status), self._task_id)
 
 
 class UploadScanWorker(QObject):
@@ -1575,7 +1510,6 @@ class MainWindow(_MainWindowBase):
         self._event_session_generation = 0
         self._shutdown: ShutdownCoordinator | None = None
         self._shutdown_complete = False
-        self._close_download_controls: tuple[DownloadTaskControl, ...] = ()
         self._task_key_sequence = 0
         self._file_browser = file_browser
         if file_browser is not None:
@@ -1585,6 +1519,9 @@ class MainWindow(_MainWindowBase):
             attach_uploads = getattr(file_browser, "set_upload_event_callback", None)
             if callable(attach_uploads):
                 attach_uploads(self._receive_upload_event)
+            attach_downloads = getattr(file_browser, "set_download_event_callback", None)
+            if callable(attach_downloads):
+                attach_downloads(self._receive_download_event)
         self._auth_session: AuthSession | None = None
         self._cloud_usage: WopanCloudUsage | None = None
         self._settings = settings or AppSettings()
@@ -1623,16 +1560,12 @@ class MainWindow(_MainWindowBase):
         self._recycle_dirty = False
         self._target_dialog: TargetFolderDialog | None = None
         self._transfer_pending: tuple[tuple[WopanItem, ...], str, TransferMode] | None = None
-        self._download_item: WopanItem | None = None
-        self._download_task_id: str | None = None
-        self._download_controls: dict[str, DownloadTaskControl] = {}
-        self._download_items_by_task: dict[str, WopanItem] = {}
         # task id -> owning account. Events and worker callbacks carry no
         # account, so this map pins each task to the row it was created under.
         self._download_task_accounts: dict[str, str] = {}
         self._pending_download_events: dict[str, DownloadTaskEvent] = {}
         self._removed_download_task_ids: set[str] = set()
-        self._download_target_pending: list[tuple[list[tuple[WopanItem, Path]], bool, bool]] = []
+        self._download_target_pending: list[tuple[list[tuple[WopanItem, Path]], bool]] = []
         self._download_reserved_targets: set[Path] = set()
         self._download_recovery_done = False
         self._download_recovery_failed = False
@@ -1798,7 +1731,6 @@ class MainWindow(_MainWindowBase):
             self.transfer_interface.stop_record_persistence()
         if self._folder_prepare_cancel is not None:
             self._folder_prepare_cancel.set()
-        self._close_download_controls = tuple(self._download_controls.values())
         self._download_target_pending.clear()
         self._download_operations.clear()
         self._download_reserved_targets.clear()
@@ -1823,8 +1755,6 @@ class MainWindow(_MainWindowBase):
                         closer(wait=False)
                     except Exception:
                         LOGGER.exception("main_window.close.%s_failed", name)
-        for control in self._close_download_controls:
-            control.request_cancel()
         if browser is not None:
             shutdown_sockets = getattr(browser, "shutdown_transfer_sockets", None)
             if callable(shutdown_sockets):
@@ -1862,7 +1792,6 @@ class MainWindow(_MainWindowBase):
                 close_hub(wait=False)
             except Exception:
                 LOGGER.exception("main_window.close.hub_close_failed")
-        self._close_download_controls = ()
 
     def _complete_close(self) -> None:
         self._shutdown = None
@@ -1877,8 +1806,6 @@ class MainWindow(_MainWindowBase):
         """Drop the previous account's in-memory transfer state (history untouched)."""
         removed = self.transfer_interface.clear_session_records(keep_account_id)
         for task_id in removed["download"]:
-            self._download_controls.pop(task_id, None)
-            self._download_items_by_task.pop(task_id, None)
             self._download_task_accounts.pop(task_id, None)
             self._pending_download_events.pop(task_id, None)
             self._removed_download_task_ids.discard(task_id)
@@ -1887,18 +1814,13 @@ class MainWindow(_MainWindowBase):
             self._upload_removal_requested.discard(task_id)
             self._unsettled_upload_ids.discard(task_id)
         if keep_account_id is None:
-            self._download_controls.clear()
-            self._download_items_by_task.clear()
             self._download_task_accounts.clear()
             self._pending_download_events.clear()
             self._removed_download_task_ids.clear()
             self._upload_task_accounts.clear()
             self._upload_removal_requested.clear()
             self._unsettled_upload_ids.clear()
-            self._close_download_controls = ()
         self._pending_download_events.clear()
-        self._download_item = None
-        self._download_task_id = None
         self._upload_task_id = None
         self._folder_prepare_pending.clear()
         self._upload_conflict_pending.clear()
@@ -3260,20 +3182,17 @@ class MainWindow(_MainWindowBase):
         self._set_status(f"清空回收站失败：{message}")
         InfoBar.error(title="清空回收站失败", content=message, parent=self)
 
-    def download_displayed_item(
-        self, row: int, local_path: Path, *, run_in_background: bool = True
-    ) -> None:
+    def download_displayed_item(self, row: int, local_path: Path) -> None:
         """Submit one displayed file through the same scheduler path as batches."""
         item = self._item_at_row(row)
         if item is None:
             return
-        self._submit_download_items([(item, local_path)], run_in_background=run_in_background)
+        self._submit_download_items([(item, local_path)])
 
     def _submit_download_items(
         self,
         items: list[tuple[WopanItem, Path]],
         *,
-        run_in_background: bool = True,
         automatic: bool = False,
     ) -> None:
         if self._file_browser is None:
@@ -3290,18 +3209,10 @@ class MainWindow(_MainWindowBase):
             valid.append((item, path))
         if not valid:
             return
-        if run_in_background:
-            if self._tasks.busy("download_target"):
-                self._download_target_pending.append((valid, automatic, run_in_background))
-                return
-            self._start_download_target_scan(valid, automatic, run_in_background)
+        if self._tasks.busy("download_target"):
+            self._download_target_pending.append((valid, automatic))
             return
-        try:
-            names = self._scan_download_target_names(valid, automatic)
-        except OSError as exc:
-            self._on_download_target_scan_failed(str(exc))
-            return
-        self._on_download_targets_scanned((valid, automatic, run_in_background, names))
+        self._start_download_target_scan(valid, automatic)
 
     @staticmethod
     def _scan_download_target_names(
@@ -3324,7 +3235,6 @@ class MainWindow(_MainWindowBase):
         self,
         items: list[tuple[WopanItem, Path]],
         automatic: bool,
-        run_in_background: bool,
     ) -> None:
         self._set_status("正在检查下载目标...")
         self._tasks.run(
@@ -3332,7 +3242,6 @@ class MainWindow(_MainWindowBase):
             lambda: (
                 items,
                 automatic,
-                run_in_background,
                 self._scan_download_target_names(items, automatic),
             ),
             on_succeeded=self._on_download_targets_scanned,
@@ -3343,8 +3252,8 @@ class MainWindow(_MainWindowBase):
 
     def _clear_download_target_scan(self) -> None:
         if self._download_target_pending and not self._closing:
-            items, automatic, run_in_background = self._download_target_pending.pop(0)
-            self._start_download_target_scan(items, automatic, run_in_background)
+            items, automatic = self._download_target_pending.pop(0)
+            self._start_download_target_scan(items, automatic)
 
     def _on_download_target_scan_failed(self, message: str) -> None:
         if self._closing:
@@ -3355,8 +3264,8 @@ class MainWindow(_MainWindowBase):
     def _on_download_targets_scanned(self, result: object) -> None:
         if self._closing:
             return
-        valid, automatic, run_in_background, names = cast(
-            tuple[list[tuple[WopanItem, Path]], bool, bool, dict[Path, set[str]]], result
+        valid, automatic, names = cast(
+            tuple[list[tuple[WopanItem, Path]], bool, dict[Path, set[str]]], result
         )
         resolved = self._resolve_download_targets(valid, names, automatic=automatic)
         if resolved is None:
@@ -3367,35 +3276,18 @@ class MainWindow(_MainWindowBase):
             return
         if skipped_count:
             self._set_status(f"已跳过 {skipped_count} 个冲突项目")
-        if callable(getattr(self._file_browser, "submit_download", None)):
-            self._download_reserved_targets.update(path for _, path in resolved)
-        self._submit_resolved_download_items(resolved, run_in_background=run_in_background)
+        self._download_reserved_targets.update(path for _, path in resolved)
+        self._submit_resolved_download_items(resolved)
 
     def _submit_resolved_download_items(
         self,
         valid: list[tuple[WopanItem, Path]],
-        *,
-        run_in_background: bool,
     ) -> None:
-        submit = getattr(self._file_browser, "submit_download", None)
-        if not callable(submit):
-            # Keep test doubles and older backends on the original worker boundary.
-            with self.transfer_interface.batch_updates():
-                for item, path in valid:
-                    task_id = self._create_download_record(item, path)
-                    if run_in_background:
-                        self._start_download_task(item, path, task_id)
-                    else:
-                        try:
-                            self._download_with_callbacks(item, path, task_id)
-                        except FileBrowserLoginRequiredError as exc:
-                            self._mark_transfer_failed("download", task_id, str(exc))
-                            self._show_login_required_error(str(exc))
-                        except FileBrowserError as exc:
-                            self._on_download_failed(str(exc), task_id=task_id)
-                        else:
-                            self._on_download_succeeded(item.name, str(path), task_id)
+        file_browser = self._file_browser
+        if file_browser is None:
+            self._set_status("请先登录")
             return
+        submit = file_browser.submit_download
 
         def submit_all() -> list[tuple[WopanItem, Path, str | None, str]]:
             results: list[tuple[WopanItem, Path, str | None, str]] = []
@@ -3429,6 +3321,7 @@ class MainWindow(_MainWindowBase):
         submissions = cast(list[tuple[WopanItem, Path, str | None, str]], result)
         succeeded = 0
         failed = 0
+        replayed_events: list[DownloadTaskEvent] = []
         # One render for the whole submission batch (record adds plus any
         # replayed scheduler events each render the full table otherwise).
         with self.transfer_interface.batch_updates():
@@ -3444,9 +3337,15 @@ class MainWindow(_MainWindowBase):
                 self._create_download_record(item, path, task_id=task_id)
                 event = self._pending_download_events.pop(task_id, None)
                 if event is not None:
-                    self._on_download_event(event)
+                    replayed_events.append(event)
         self._set_status(f"已添加 {succeeded} 个下载任务，失败 {failed} 个")
         self.update_operation_controls()
+        if replayed_events:
+            # Events that arrived before their row existed replay after the
+            # batch summary so a terminal outcome keeps its visible status.
+            with self.transfer_interface.batch_updates():
+                for event in replayed_events:
+                    self._on_download_event(event)
 
     def _on_download_submissions_failed(self, message: str) -> None:
         if self._closing:
@@ -4602,25 +4501,6 @@ class MainWindow(_MainWindowBase):
         paths = [(item, folder / _safe_local_file_name(item.name)) for item in files]
         self._submit_download_items(paths, automatic=not self._settings.ask_download_location)
 
-    def _resolve_automatic_download_path(self, remote_name: str) -> Path | None:
-        folder = self._settings.default_download_path
-        try:
-            folder.mkdir(parents=True, exist_ok=True)
-        except OSError as exc:
-            LOGGER.warning("main_window.download.default_path_unavailable error=%s", exc)
-            self._set_status(f"下载目录不可用：{exc}")
-            InfoBar.error(title="下载目录不可用", content=str(exc), parent=self)
-            return None
-        if not folder.is_dir():
-            self._set_status("下载目录不可用")
-            InfoBar.error(title="下载目录不可用", content=str(folder), parent=self)
-            return None
-        file_name = _safe_local_file_name(remote_name)
-        used_names = {path.name for path in folder.iterdir()}
-        if self._download_item is not None:
-            used_names.add(self._download_item.name)
-        return folder / _next_available_file_name(file_name, used_names)
-
     def prompt_upload_file(self) -> None:
         """Prompt for one local file and upload it to the current directory."""
         if self._file_browser is None:
@@ -4749,88 +4629,6 @@ class MainWindow(_MainWindowBase):
         """Return the current non-sensitive status message."""
         return self._status_message
 
-    def _start_download_task(self, item: WopanItem, local_path: Path, task_id: str) -> None:
-        if self._file_browser is None:
-            self._set_status("请先登录")
-            return
-        if self._tasks.busy("download"):
-            self._set_status("已有下载任务正在进行")
-            InfoBar.warning(title="下载", content="已有下载任务正在进行", parent=self)
-            return
-
-        control = DownloadTaskControl()
-        # Bind this worker to the row's current execution generation; a launch
-        # after an explicit retry captures the fresh generation. Connections
-        # stay direct bound methods so Qt keeps the GUI-thread affinity.
-        record = self.transfer_interface._find_record("download", task_id)
-        worker = DownloadWorker(
-            self._file_browser,
-            item,
-            local_path,
-            task_id,
-            control,
-            generation=record.generation if record is not None else None,
-        )
-        worker.session_generation = self._tasks.session
-        self._download_item = item
-        self._download_task_id = task_id
-        self._download_controls[task_id] = control
-        self._download_items_by_task[task_id] = item
-        self._touch_record("download", task_id, status="下载中")
-        self._set_status(f"正在下载「{item.name}」...")
-        self.update_operation_controls()
-        started = self._tasks.launch(
-            "download",
-            worker,
-            [
-                (worker.progress, self._on_download_progress),
-                (worker.status_changed, self._on_download_status_changed),
-                (worker.connections_changed, self._on_download_connections_changed),
-                (worker.succeeded, self._on_download_succeeded),
-                (worker.stopped, self._on_download_stopped),
-                (worker.failed, self._on_download_failed),
-                (worker.login_required, self._on_download_login_required),
-            ],
-            quit_signals=(
-                worker.succeeded,
-                worker.stopped,
-                worker.failed,
-                worker.login_required,
-            ),
-            request_stop=control.request_cancel,
-            on_cleanup=self._clear_download_task,
-        )
-        if not started:
-            self._download_controls.pop(task_id, None)
-            self._download_items_by_task.pop(task_id, None)
-            self._download_item = None
-            self._download_task_id = None
-            self.update_operation_controls()
-
-    def _download_with_callbacks(self, item: WopanItem, local_path: Path, task_id: str) -> None:
-        if self._file_browser is None:
-            return
-
-        def progress_callback(bytes_read: int, total_bytes: object) -> None:
-            self._on_download_progress(bytes_read, total_bytes, task_id=task_id)
-
-        self._file_browser.download_file(
-            item,
-            local_path,
-            progress_callback,
-            status_callback=lambda status: self._on_download_status_changed(
-                status,
-                task_id=task_id,
-            ),
-            connection_callback=lambda active, maximum: self._on_download_connections_changed(
-                active,
-                maximum,
-                task_id=task_id,
-            ),
-            control=self._download_controls.setdefault(task_id, DownloadTaskControl()),
-            task_id=task_id,
-        )
-
     def _submit_upload_task(
         self,
         parent_id: str,
@@ -4864,189 +4662,6 @@ class MainWindow(_MainWindowBase):
             self._on_upload_failed(message, task_id)
             return
         self._upload_task_id = task_id
-        self.update_operation_controls()
-
-    def _sender_generation(self) -> int | None:
-        """Launch generation of the worker whose signal is being dispatched."""
-        sender: QObject | None = self.sender()
-        generation = getattr(sender, "generation", None)
-        if generation is None:
-            sender = self._tasks.delivering_worker()
-            generation = getattr(sender, "generation", None)
-        return generation
-
-    def _on_download_progress(
-        self,
-        bytes_read: int,
-        total_bytes: object,
-        task_id: str | None = None,
-        generation: int | None = None,
-    ) -> None:
-        if self._closing or not self._sender_session_current():
-            return
-        total = total_bytes if isinstance(total_bytes, int) and total_bytes > 0 else None
-        generation = generation if generation is not None else self._sender_generation()
-        record_id = task_id or self._download_task_id
-        applied = self._apply_record_update(
-            "download",
-            record_id,
-            bytes_done=bytes_read,
-            total_bytes=total,
-            generation=generation,
-            account_id=self._task_account("download", record_id) if record_id else None,
-        )
-        if applied is False:
-            return
-        if total is None:
-            self._set_status(f"正在下载：{_format_bytes(bytes_read)}")
-            return
-        self._set_status(f"正在下载：{_format_bytes(bytes_read)} / {_format_bytes(total)}")
-
-    def _on_download_status_changed(
-        self,
-        status: str,
-        task_id: str | None = None,
-        generation: int | None = None,
-    ) -> None:
-        if self._closing or not self._sender_session_current():
-            return
-        generation = generation if generation is not None else self._sender_generation()
-        record_id = task_id or self._download_task_id
-        if record_id is None:
-            return
-        applied = self._apply_record_update(
-            "download",
-            record_id,
-            status=status,
-            can_resume=status == "已暂停",
-            generation=generation,
-            account_id=self._task_account("download", record_id),
-        )
-        if applied is not False and status in {"校验中", "合并中", "已暂停", "已取消"}:
-            self._set_status(f"下载状态：{status}")
-
-    def _on_download_connections_changed(
-        self,
-        active_connections: int,
-        max_connections: int,
-        task_id: str | None = None,
-        generation: int | None = None,
-    ) -> None:
-        if self._closing or not self._sender_session_current():
-            return
-        generation = generation if generation is not None else self._sender_generation()
-        record_id = task_id or self._download_task_id
-        if record_id is None:
-            return
-        record = self.transfer_interface._find_record("download", record_id)
-        # max_connections 未变化时传 None，保持 progress_only 合并管道生效
-        # （与 _on_download_event 的去重一致）。
-        unchanged_max = record is not None and record.max_connections == max_connections
-        self.transfer_interface.update_record(
-            "download",
-            record_id,
-            active_connections=active_connections,
-            max_connections=None if unchanged_max else max_connections,
-            generation=generation,
-            account_id=self._task_account("download", record_id),
-        )
-
-    def _on_download_succeeded(
-        self,
-        item_name: str,
-        local_path: str,
-        task_id: str | None = None,
-        generation: int | None = None,
-    ) -> None:
-        if self._closing or not self._sender_session_current():
-            return
-        path = Path(local_path)
-        generation = generation if generation is not None else self._sender_generation()
-        LOGGER.info(
-            "main_window.download.success name_length=%s path_name_length=%s",
-            len(item_name),
-            len(path.name),
-        )
-        record_id = task_id or self._download_task_id
-        record = (
-            self.transfer_interface._find_account_record(
-                "download", record_id, self._task_account("download", record_id)
-            )
-            if record_id is not None
-            else None
-        )
-        total = record.total_bytes or record.size if record is not None else None
-        applied = self._apply_record_update(
-            "download",
-            record_id,
-            status="已完成",
-            bytes_done=total or 0,
-            total_bytes=total,
-            generation=generation,
-            account_id=self._task_account("download", record_id) if record_id else None,
-        )
-        if applied is False:
-            return
-        self._set_status(f"下载完成：{path.name}")
-        InfoBar.success(title="下载完成", content=path.name, parent=self)
-
-    def _on_download_failed(
-        self,
-        message: str,
-        task_id: str | None = None,
-        generation: int | None = None,
-    ) -> None:
-        if self._closing or not self._sender_session_current():
-            return
-        LOGGER.warning("main_window.download.failed error=%s", message)
-        generation = generation if generation is not None else self._sender_generation()
-        record_id = task_id or self._download_task_id
-        if not self._mark_transfer_failed("download", record_id, message, generation=generation):
-            return
-        self._set_status(f"下载失败：{message}")
-        InfoBar.error(title="下载失败", content=message, parent=self)
-
-    def _on_download_stopped(
-        self,
-        status: str,
-        task_id: str | None = None,
-        generation: int | None = None,
-    ) -> None:
-        if self._closing or not self._sender_session_current():
-            return
-        generation = generation if generation is not None else self._sender_generation()
-        record_id = task_id or self._download_task_id
-        applied = self._apply_record_update(
-            "download",
-            record_id,
-            status=status,
-            active_connections=0,
-            can_resume=status == "已暂停",
-            generation=generation,
-            account_id=self._task_account("download", record_id) if record_id else None,
-        )
-        if applied is not False:
-            self._set_status(f"下载状态：{status}")
-
-    def _on_download_login_required(
-        self,
-        message: str,
-        task_id: str | None = None,
-        generation: int | None = None,
-    ) -> None:
-        if self._closing or not self._sender_session_current():
-            return
-        generation = generation if generation is not None else self._sender_generation()
-        self._mark_transfer_failed(
-            "download", task_id or self._download_task_id, message, generation=generation
-        )
-        self._show_login_required_error(message)
-
-    def _clear_download_task(self) -> None:
-        if self._download_task_id is not None:
-            self._download_controls.pop(self._download_task_id, None)
-        self._download_item = None
-        self._download_task_id = None
         self.update_operation_controls()
 
     def _receive_upload_event(self, event: UploadTaskEvent) -> None:
@@ -5502,7 +5117,6 @@ class MainWindow(_MainWindowBase):
             account_id=self._current_account_id(),
         )
         self.transfer_interface.add_download_record(record)
-        self._download_items_by_task[task_id] = item
         self._download_task_accounts[task_id] = record.account_id
         return task_id
 
@@ -5809,9 +5423,6 @@ class MainWindow(_MainWindowBase):
             self.transfer_interface.remove_records(
                 direction, {task_id}, account_id=removal_account
             )
-        for task_id in normalized_ids:
-            self._download_items_by_task.pop(task_id, None)
-            self._download_controls.pop(task_id, None)
 
     def _discard_upload_sessions_for_record(self, record: _TransferRecord) -> None:
         """删除上传行时丢弃其持久化会话，避免下次重启复活已删除的任务。
@@ -5971,8 +5582,6 @@ class MainWindow(_MainWindowBase):
         if action == "remove":
             self._removed_download_task_ids.add(task_id)
             self.transfer_interface.remove_records("download", {task_id})
-            self._download_items_by_task.pop(task_id, None)
-            self._download_controls.pop(task_id, None)
             self._pending_download_events.pop(task_id, None)
         elif action == "upload-remove":
             self._upload_removal_requested.discard(task_id)
@@ -6000,59 +5609,28 @@ class MainWindow(_MainWindowBase):
         self._start_next_download_operation()
 
     def _pause_download_task(self, task_id: str) -> None:
-        control = self._download_controls.get(task_id)
-        if control is not None:
-            control.request_pause()
-            self._touch_record("download", task_id, status="已暂停", can_resume=True)
+        file_browser = self._file_browser
+        if file_browser is None:
             return
-        pause_download = getattr(self._file_browser, "pause_download", None)
-        if callable(pause_download):
-            self._queue_download_operation("pause", task_id, partial(pause_download, task_id))
+        self._queue_download_operation(
+            "pause", task_id, partial(file_browser.pause_download, task_id)
+        )
 
     def _cancel_download_task(self, task_id: str) -> None:
-        control = self._download_controls.get(task_id)
-        if control is not None:
-            control.request_cancel(cleanup=True)
-            self._touch_record(
-                "download", task_id, status="已取消", active_connections=0, can_resume=False
-            )
+        file_browser = self._file_browser
+        if file_browser is None:
             return
-        cancel_download = getattr(self._file_browser, "cancel_download", None)
-        if callable(cancel_download):
-            self._queue_download_operation(
-                "cancel", task_id, partial(cancel_download, task_id, cleanup=True)
-            )
+        self._queue_download_operation(
+            "cancel", task_id, partial(file_browser.cancel_download, task_id, cleanup=True)
+        )
 
     def _resume_download_task(self, task_id: str) -> None:
-        resume_download = getattr(self._file_browser, "resume_download", None)
-        if callable(resume_download):
-            self._queue_download_operation("resume", task_id, partial(resume_download, task_id))
+        file_browser = self._file_browser
+        if file_browser is None:
             return
-        record = self.transfer_interface._find_record("download", task_id)
-        if record is None or record.target_path is None:
-            return
-        item = self._download_items_by_task.get(task_id) or self._find_displayed_item_for_download(
-            record
+        self._queue_download_operation(
+            "resume", task_id, partial(file_browser.resume_download, task_id)
         )
-        if item is None:
-            self._set_status("无法继续下载，请从文件列表重新创建任务")
-            InfoBar.warning(
-                title="继续下载",
-                content="无法继续下载，请从文件列表重新创建任务",
-                parent=self,
-            )
-            return
-        # 先开新执行代次再写「等待中」：新代次从版本 0 起算，行状态与代次
-        # 顺序一致，旧执行的任何更新都在代次检查处被拒。
-        record.start_retry()
-        self._touch_record("download", task_id, status="等待中")
-        self._start_download_task(item, record.target_path, task_id)
-
-    def _find_displayed_item_for_download(self, record: _TransferRecord) -> WopanItem | None:
-        for item in self._items:
-            if item.kind is WopanItemKind.FILE and item.name == record.name and item.download_id:
-                return item
-        return None
 
     def _recover_downloads(self) -> None:
         if (

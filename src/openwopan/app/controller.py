@@ -10,7 +10,6 @@ from openwopan.app.bootstrap import AppDependencies
 from openwopan.app.file_browser import FileBrowserBackend
 from openwopan.auth.session import AuthSession
 from openwopan.auth.web_login import RestoredWebLogin, WebLoginError, WebLoginResult
-from openwopan.ui.main_window import MainWindow
 
 LOGGER = logging.getLogger(__name__)
 
@@ -27,6 +26,20 @@ class DialogFinishedSignal(Protocol):
 
     def connect(self, slot: Callable[[int], None]) -> object:
         """Connect a dialog-finished callback."""
+
+
+class VoidSignal(Protocol):
+    """Minimal parameterless Qt signal surface used by orchestration."""
+
+    def connect(self, slot: Callable[[], None]) -> object:
+        """Connect a parameterless callback."""
+
+
+class LoginRequiredSignal(Protocol):
+    """Minimal Qt signal surface carrying a login-required message."""
+
+    def connect(self, slot: Callable[[str], None]) -> object:
+        """Connect a login-required callback."""
 
 
 class LoginWindowBoundary(Protocol):
@@ -55,6 +68,38 @@ class LoginWindowBoundary(Protocol):
 
     def activateWindow(self) -> None:
         """Activate the login window."""
+
+
+class MainWindowBoundary(Protocol):
+    """Main-window methods and signals used by app orchestration."""
+
+    login_required: LoginRequiredSignal
+    logout_requested: VoidSignal
+    close_started: VoidSignal
+
+    def show(self) -> None:
+        """Show the main window."""
+
+    def hide(self) -> None:
+        """Hide the main window."""
+
+    def set_auth_session(self, session: AuthSession) -> None:
+        """Attach the authenticated session summary."""
+
+    def set_file_browser(self, file_browser: FileBrowserBackend) -> None:
+        """Attach the authenticated file browser backend."""
+
+    def auth_session(self) -> AuthSession | None:
+        """Return the current safe session summary."""
+
+    def detach_file_browser(self) -> None:
+        """Drop the authenticated backend and return to the login state."""
+
+    def clear_auth_session(self) -> None:
+        """Clear the authenticated session summary."""
+
+    def isVisible(self) -> bool:
+        """Whether the main window is currently visible."""
 
 
 class ControllerOperationWorker(QObject):
@@ -98,7 +143,7 @@ class ApplicationController(QObject):
     def __init__(
         self,
         dependencies: AppDependencies,
-        main_window: MainWindow,
+        main_window: MainWindowBoundary,
         login_window_factory: Callable[[], LoginWindowBoundary],
         quit_application: Callable[[], None] = _noop_quit,
     ) -> None:

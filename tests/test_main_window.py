@@ -19,6 +19,7 @@ import openwopan.ui.transfer_table as transfer_table_module
 from openwopan.app.file_browser import FileBrowserError, FileBrowserLoginRequiredError
 from openwopan.auth.session import AuthSession
 from openwopan.storage.settings import AppSettings
+from openwopan.tasks.scheduler import DownloadTaskEvent
 from openwopan.tasks.transfer_record import TransferRecord
 from openwopan.ui.main_window import (
     DOWNLOAD_STATUS_FILTERS,
@@ -69,6 +70,8 @@ class FakeFileBrowser(EngineBackedUploads):
         self.moved_items: list[tuple[str, str]] = []
         self.copied_items: list[tuple[str, str]] = []
         self.downloaded_items: list[tuple[str, Path]] = []
+        self._download_event_callback: Callable[[DownloadTaskEvent], None] | None = None
+        self._download_sequence = 0
         self.uploaded_files: list[tuple[str, Path]] = []
         self.usage_account_ids: list[str] = []
         self.listed_recycle_bin = False
@@ -167,14 +170,28 @@ class FakeFileBrowser(EngineBackedUploads):
         for item in items:
             self.copy_item(item, target_parent_id)
 
-    def download_file(
-        self,
-        item: WopanItem,
-        local_path: Path,
-        progress_callback: object | None = None,
-        **_kwargs: object,
+    def set_download_event_callback(
+        self, callback: Callable[[DownloadTaskEvent], None] | None
     ) -> None:
+        self._download_event_callback = callback
+
+    def _emit_download_event(self, event: DownloadTaskEvent) -> None:
+        if self._download_event_callback is not None:
+            self._download_event_callback(event)
+
+    def submit_download(self, item: WopanItem, local_path: Path) -> str:
+        self._download_sequence += 1
+        task_id = f"download-{self._download_sequence}"
         self.downloaded_items.append((item.item_id, local_path))
+        self._emit_download_event(
+            DownloadTaskEvent(
+                task_id=task_id,
+                status="已完成",
+                bytes_done=item.size or 0,
+                total_bytes=item.size,
+            )
+        )
+        return task_id
 
     def upload_file(
         self,
@@ -242,15 +259,6 @@ class LoginExpiredFileBrowser:
     def copy_items(self, items: Sequence[WopanItem], target_parent_id: str) -> None:
         raise FileBrowserLoginRequiredError("登录已过期，请重新登录")
 
-    def download_file(
-        self,
-        item: WopanItem,
-        local_path: Path,
-        progress_callback: object | None = None,
-        **_kwargs: object,
-    ) -> None:
-        raise FileBrowserLoginRequiredError("登录已过期，请重新登录")
-
     def upload_file(
         self,
         parent_id: str,
@@ -312,29 +320,32 @@ class DelayedUploadedFileBrowser(FakeFileBrowser):
 
 
 class ProgressFileBrowser(FakeFileBrowser):
-    def download_file(
-        self,
-        item: WopanItem,
-        local_path: Path,
-        progress_callback: object | None = None,
-        **_kwargs: object,
-    ) -> None:
+    def submit_download(self, item: WopanItem, local_path: Path) -> str:
+        self._download_sequence += 1
+        task_id = f"download-{self._download_sequence}"
         self.downloaded_items.append((item.item_id, local_path))
-        if callable(progress_callback):
-            progress_callback(1024, 2048)
-            progress_callback(2048, 2048)
+        self._emit_download_event(
+            DownloadTaskEvent(
+                task_id=task_id, status="下载中", bytes_done=1024, total_bytes=2048
+            )
+        )
+        self._emit_download_event(
+            DownloadTaskEvent(
+                task_id=task_id, status="已完成", bytes_done=2048, total_bytes=2048
+            )
+        )
+        return task_id
 
 
 class FailingDownloadFileBrowser(FakeFileBrowser):
-    def download_file(
-        self,
-        item: WopanItem,
-        local_path: Path,
-        progress_callback: object | None = None,
-        **_kwargs: object,
-    ) -> None:
+    def submit_download(self, item: WopanItem, local_path: Path) -> str:
+        self._download_sequence += 1
+        task_id = f"download-{self._download_sequence}"
         self.downloaded_items.append((item.item_id, local_path))
-        raise FileBrowserError("network down")
+        self._emit_download_event(
+            DownloadTaskEvent(task_id=task_id, status="失败", error="network down")
+        )
+        return task_id
 
 
 def test_main_window_without_browser_shows_login_state(qapp: QApplication) -> None:
@@ -906,10 +917,10 @@ def test_main_window_direct_download_delegates_to_browser(
     local_path = tmp_path / "report.txt"
 
     window.refresh_current_directory()
-    window.download_displayed_item(1, local_path, run_in_background=False)
+    window.download_displayed_item(1, local_path)
 
     assert browser.downloaded_items == [("file-1", local_path)]
-    assert window.status_message() == "下载完成：report.txt"
+    assert window.status_message() == "下载完成"
 
 
 def test_transfer_center_records_direct_download_progress_and_completion(
@@ -921,7 +932,7 @@ def test_transfer_center_records_direct_download_progress_and_completion(
     local_path = tmp_path / "report.txt"
 
     window.refresh_current_directory()
-    window.download_displayed_item(1, local_path, run_in_background=False)
+    window.download_displayed_item(1, local_path)
 
     records = window.transfer_interface.download_records
     assert len(records) == 1
@@ -939,7 +950,7 @@ def test_transfer_center_records_direct_download_failure(
     window = MainWindow(browser)
 
     window.refresh_current_directory()
-    window.download_displayed_item(1, tmp_path / "report.txt", run_in_background=False)
+    window.download_displayed_item(1, tmp_path / "report.txt")
 
     records = window.transfer_interface.download_records
     assert len(records) == 1
@@ -964,9 +975,7 @@ def test_main_window_auto_download_uses_default_path_without_prompt(
     )
 
     window.refresh_current_directory()
-    local_path = window._resolve_automatic_download_path("report.txt")
-    assert local_path is not None
-    window.download_displayed_item(1, local_path, run_in_background=False)
+    window.prompt_download_item(1)
 
     assert browser.downloaded_items == [("file-1", download_dir / "report.txt")]
     assert download_dir.exists()
@@ -989,9 +998,7 @@ def test_main_window_auto_download_avoids_existing_file_name(
     )
 
     window.refresh_current_directory()
-    local_path = window._resolve_automatic_download_path("report.txt")
-    assert local_path is not None
-    window.download_displayed_item(1, local_path, run_in_background=False)
+    window.prompt_download_item(1)
 
     assert browser.downloaded_items == [("file-1", download_dir / "report (1).txt")]
 
@@ -1160,7 +1167,7 @@ def test_main_window_rejects_folder_download(qapp: QApplication, tmp_path: Path)
     window = MainWindow(browser)
 
     window.refresh_current_directory()
-    window.download_displayed_item(0, tmp_path / "Folder", run_in_background=False)
+    window.download_displayed_item(0, tmp_path / "Folder")
 
     assert browser.downloaded_items == []
     assert window.status_message() == "只能下载文件"

@@ -5,6 +5,7 @@ import json
 
 import pytest
 
+import openwopan.app.controller as controller_module
 import openwopan.app.transfer_history as transfer_history_module
 import openwopan.tasks.transfer_record as transfer_record_module
 from openwopan.app.bootstrap import AppDependencies, build_dependencies
@@ -176,3 +177,31 @@ def test_transfer_history_does_not_depend_on_the_window_model() -> None:
     assert "openwopan.ui" not in source
     assert transfer_history_module.TransferRecord is transfer_record_module.TransferRecord
     assert transfer_record_module.TransferRecord.__module__ == "openwopan.tasks.transfer_record"
+
+
+def test_controller_depends_on_a_main_window_boundary_not_ui() -> None:
+    """Controller orchestration uses a Protocol boundary, never imports the UI."""
+    source = inspect.getsource(controller_module)
+
+    assert "openwopan.ui" not in source
+
+
+def test_main_window_satisfies_controller_boundary_surface(qapp: object) -> None:
+    from openwopan.ui.main_window import MainWindow
+
+    window = MainWindow()
+    for attribute in (
+        "login_required",
+        "logout_requested",
+        "close_started",
+        "show",
+        "hide",
+        "set_auth_session",
+        "set_file_browser",
+        "auth_session",
+        "detach_file_browser",
+        "clear_auth_session",
+        "isVisible",
+    ):
+        assert hasattr(window, attribute)
+    window.deleteLater()

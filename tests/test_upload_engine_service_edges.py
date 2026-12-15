@@ -272,8 +272,8 @@ def test_service_download_validations_and_dedupe(tmp_path: Path) -> None:
         with pytest.raises(FileBrowserError, match="只能下载文件"):
             service.submit_download(folder, tmp_path / "dir")
         with pytest.raises(FileBrowserError, match="保存路径不能为空"):
-            service.download_file(no_id, Path(""))
+            service.submit_download(no_id, Path(""))
         with pytest.raises(FileBrowserError, match="文件缺少下载标识"):
-            service.download_file(no_id, tmp_path / "x.bin")
+            service.submit_download(no_id, tmp_path / "x.bin")
     finally:
         service.close_downloads()
