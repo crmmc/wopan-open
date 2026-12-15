@@ -90,3 +90,23 @@ class WopanCloudUsage:
             raise ValueError("used_bytes must be non-negative")
         if self.total_bytes <= 0:
             raise ValueError("total_bytes must be positive")
+
+
+@dataclass(frozen=True, slots=True)
+class BatchTaskFileResult:
+    """Per-file entry in a Windows batch file task response."""
+
+    fid: str | None = None
+    name: str | None = None
+    size: int | None = None
+    file_version: str | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class BatchTaskResult:
+    """Outcome of a Windows batch file task (batch/createTask)."""
+
+    success: bool
+    finish: bool
+    fail_message: str | None = None
+    wc_file_resp: tuple[BatchTaskFileResult, ...] = ()

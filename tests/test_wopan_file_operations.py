@@ -149,6 +149,15 @@ def _bff_client(handler) -> WopanClient:
     )
 
 
+def _batch_success_response(**overrides: object) -> httpx.Response:
+    result: dict[str, object] = {"success": True, "finish": True}
+    result.update(overrides)
+    return httpx.Response(
+        200,
+        json={"meta": {"code": "200", "message": "成功"}, "result": result},
+    )
+
+
 def test_query_cloud_usage_posts_windows_bff_storage_and_parses_usage() -> None:
     captured: list[httpx.Request] = []
 
@@ -447,22 +456,31 @@ def test_rename_file_calls_rename_file_or_directory_with_kind_and_file_type() ->
 
 
 def test_delete_folder_routes_id_to_dir_list() -> None:
-    client, captured = _client_and_captured_params([_success_response("")])
+    captured: list[httpx.Request] = []
 
-    client.delete("folder-1", WopanItemKind.FOLDER)
+    def handler(request: httpx.Request) -> httpx.Response:
+        captured.append(request)
+        return _batch_success_response()
 
-    assert captured == [
-        (
-            "DeleteFile",
-            {
-                "spaceType": "0",
-                "vipLevel": "0",
-                "dirList": ["folder-1"],
-                "fileList": [],
-                "clientId": "1001000021",
-            },
-        )
-    ]
+    _bff_client(handler).delete("folder-1", WopanItemKind.FOLDER)
+
+    assert len(captured) == 1
+    request = captured[0]
+    assert request.method == "POST"
+    assert str(request.url) == "https://panservice.mail.wo.cn/wohome/pass/file/batch/createTask"
+    assert request.headers["X-YP-Access-Token"] == TOKEN
+    assert request.headers["X-YP-Client-Id"] == "1001000021"
+    assert request.headers["X-YP-App-Version"] == "2.8.13"
+    assert request.headers["pc-version"] == "2.8.13"
+    assert request.headers["pc-os"] == "win"
+    assert request.headers["Content-Type"] == "application/json"
+    assert json.loads(request.content) == {
+        "taskType": "DELETE",
+        "sourceSpaceType": "0",
+        "sourceFileIds": [],
+        "sourceDirectoryIds": ["folder-1"],
+        "deviceNo": "1001000021",
+    }
 
 
 def test_move_file_routes_id_to_file_list() -> None:
@@ -487,9 +505,13 @@ def test_move_file_routes_id_to_file_list() -> None:
 
 
 def test_delete_many_sends_one_request_with_dir_and_file_lists() -> None:
-    client, captured = _client_and_captured_params([_success_response("")])
+    captured: list[httpx.Request] = []
 
-    client.delete_many(
+    def handler(request: httpx.Request) -> httpx.Response:
+        captured.append(request)
+        return _batch_success_response()
+
+    _bff_client(handler).delete_many(
         [
             ("folder-1", WopanItemKind.FOLDER),
             ("file-1", WopanItemKind.FILE),
@@ -497,18 +519,231 @@ def test_delete_many_sends_one_request_with_dir_and_file_lists() -> None:
         ]
     )
 
-    assert captured == [
+    assert len(captured) == 1
+    assert json.loads(captured[0].content) == {
+        "taskType": "DELETE",
+        "sourceSpaceType": "0",
+        "sourceFileIds": ["file-1"],
+        "sourceDirectoryIds": ["folder-1", "folder-2"],
+        "deviceNo": "1001000021",
+    }
+
+
+@pytest.mark.parametrize(
+    "overrides",
+    [
+        {},
+        {"failMessage": ""},
+        {"failMessage": "  "},
+        {"wcFileResp": None},
+        {"wcFileResp": []},
+        {
+            "wcFileResp": [
+                {"fid": "fid-1", "name": "report.txt", "size": "12", "fileVersion": 3},
+                {},
+            ]
+        },
+    ],
+    ids=[
+        "minimal-result",
+        "empty-fail-message",
+        "blank-fail-message",
+        "null-wc-file-resp",
+        "empty-wc-file-resp",
+        "populated-wc-file-resp",
+    ],
+)
+def test_delete_many_accepts_completed_batch_task(overrides: dict[str, object]) -> None:
+    _bff_client(lambda _r: _batch_success_response(**overrides)).delete_many(
+        [("file-1", WopanItemKind.FILE)]
+    )
+
+
+@pytest.mark.parametrize(
+    ("overrides", "match"),
+    [
+        ({"success": False, "failMessage": "部分文件删除失败"}, "部分文件删除失败"),
+        ({"failMessage": "部分文件删除失败"}, "部分文件删除失败"),
+        ({"success": False}, "批量任务失败"),
+        ({"finish": False}, "批量任务处理中"),
+    ],
+    ids=["failed-with-message", "success-with-message", "failed-without-message", "not-finished"],
+)
+def test_delete_many_rejects_failed_or_unfinished_batch_task(
+    overrides: dict[str, object], match: str
+) -> None:
+    client = _bff_client(lambda _r: _batch_success_response(**overrides))
+
+    with pytest.raises(WopanResponseError, match=match):
+        client.delete_many([("file-1", WopanItemKind.FILE)])
+
+
+@pytest.mark.parametrize(
+    ("payload", "match"),
+    [
+        ({"meta": {"code": "200"}}, "missing result"),
+        ({"meta": {"code": "200"}, "result": []}, "missing result"),
+        ({"meta": {"code": "200"}, "result": {"finish": True}}, "result.success is not a boolean"),
+        ({"meta": {"code": "200"}, "result": {"success": True}}, "result.finish is not a boolean"),
         (
-            "DeleteFile",
+            {"meta": {"code": "200"}, "result": {"success": 1, "finish": True}},
+            "result.success is not a boolean",
+        ),
+        (
             {
-                "spaceType": "0",
-                "vipLevel": "0",
-                "dirList": ["folder-1", "folder-2"],
-                "fileList": ["file-1"],
-                "clientId": "1001000021",
+                "meta": {"code": "200"},
+                "result": {"success": True, "finish": True, "failMessage": 1},
             },
+            "result.failMessage is not a string",
+        ),
+        (
+            {
+                "meta": {"code": "200"},
+                "result": {"success": True, "finish": True, "wcFileResp": "nope"},
+            },
+            "result.wcFileResp is not a list",
+        ),
+        (
+            {
+                "meta": {"code": "200"},
+                "result": {"success": True, "finish": True, "wcFileResp": [1]},
+            },
+            "result.wcFileResp item is not an object",
+        ),
+        (
+            {
+                "meta": {"code": "200"},
+                "result": {
+                    "success": True,
+                    "finish": True,
+                    "wcFileResp": [{"size": "abc"}],
+                },
+            },
+            "wcFileResp.size is not an integer",
+        ),
+    ],
+    ids=[
+        "missing-result",
+        "list-result",
+        "missing-success",
+        "missing-finish",
+        "non-bool-success",
+        "non-string-fail-message",
+        "non-list-wc-file-resp",
+        "non-object-wc-file-resp-item",
+        "invalid-wc-file-resp-size",
+    ],
+)
+def test_delete_many_rejects_malformed_batch_response(payload: object, match: str) -> None:
+    client = _bff_client(lambda _r: httpx.Response(200, json=payload))
+
+    with pytest.raises(WopanResponseError, match=match):
+        client.delete_many([("file-1", WopanItemKind.FILE)])
+
+
+def test_delete_many_rejects_non_json_batch_response() -> None:
+    client = _bff_client(lambda _r: httpx.Response(200, content=b"not-json"))
+
+    with pytest.raises(WopanResponseError, match="not valid JSON"):
+        client.delete_many([("file-1", WopanItemKind.FILE)])
+
+
+@pytest.mark.parametrize(
+    ("meta", "expected_code", "expected_message"),
+    [
+        ({"code": "400", "message": "参数错误"}, "400", "参数错误"),
+        (
+            {"code": "5057", "message": "其他设备已把当前目录设为同步盘"},
+            "5057",
+            "其他设备已把当前目录设为同步盘",
+        ),
+        ({"code": "400"}, "400", "WoPan business error"),
+    ],
+)
+def test_delete_many_maps_batch_business_error(
+    meta: dict[str, object], expected_code: str, expected_message: str
+) -> None:
+    client = _bff_client(lambda _r: httpx.Response(200, json={"meta": meta}))
+
+    with pytest.raises(WopanBusinessError) as exc_info:
+        client.delete_many([("file-1", WopanItemKind.FILE)])
+
+    assert exc_info.value.code == expected_code
+    assert exc_info.value.message == expected_message
+
+
+@pytest.mark.parametrize(
+    "response",
+    [
+        httpx.Response(200, json={"meta": {"code": "10002404", "message": "用户未登录"}}),
+        httpx.Response(200, json={"meta": {"code": "10002404"}}),
+    ],
+)
+def test_delete_many_maps_unlogged_code_to_auth_error(response: httpx.Response) -> None:
+    client = _bff_client(lambda _r: response)
+
+    with pytest.raises(WopanAuthenticationError):
+        client.delete_many([("file-1", WopanItemKind.FILE)])
+
+
+@pytest.mark.parametrize("status", [401, 403])
+def test_delete_many_maps_unauthorized_http_status_to_auth_error(status: int) -> None:
+    client = _bff_client(lambda _r: httpx.Response(status))
+
+    with pytest.raises(WopanAuthenticationError):
+        client.delete_many([("file-1", WopanItemKind.FILE)])
+
+
+def test_delete_many_reraises_server_http_error() -> None:
+    client = _bff_client(lambda _r: httpx.Response(500, json={"meta": {"code": "200"}}))
+
+    with pytest.raises(httpx.HTTPStatusError):
+        client.delete_many([("file-1", WopanItemKind.FILE)])
+
+
+def test_delete_many_reraises_transport_error() -> None:
+    def handler(_request: httpx.Request) -> httpx.Response:
+        raise httpx.ConnectError("offline")
+
+    with pytest.raises(httpx.HTTPError):
+        _bff_client(handler).delete_many([("file-1", WopanItemKind.FILE)])
+
+
+def test_delete_many_logs_omit_credentials_and_item_ids(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    client = _bff_client(lambda _r: _batch_success_response())
+
+    with caplog.at_level(logging.INFO, logger=client_module.LOGGER.name):
+        client.delete_many(
+            [
+                ("secret-folder-id", WopanItemKind.FOLDER),
+                ("secret-file-id", WopanItemKind.FILE),
+            ]
         )
-    ]
+
+    messages = " ".join(record.getMessage() for record in caplog.records)
+    assert "wopan.delete_many.success" in messages
+    assert "wopan.batch_task.success" in messages
+    for forbidden in (TOKEN, "secret-folder-id", "secret-file-id"):
+        assert forbidden not in messages
+
+
+def test_delete_many_failure_log_omits_server_message(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    client = _bff_client(
+        lambda _r: _batch_success_response(success=False, failMessage="secret fail detail")
+    )
+
+    with caplog.at_level(logging.INFO, logger=client_module.LOGGER.name):
+        with pytest.raises(WopanResponseError, match="secret fail detail"):
+            client.delete_many([("secret-file-id", WopanItemKind.FILE)])
+
+    messages = " ".join(record.getMessage() for record in caplog.records)
+    assert "wopan.batch_task.failed" in messages
+    for forbidden in (TOKEN, "secret-file-id", "secret fail detail"):
+        assert forbidden not in messages
 
 
 def test_move_many_sends_one_request_with_dir_and_file_lists() -> None:

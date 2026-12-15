@@ -28,6 +28,8 @@ from openwopan.wopan.errors import (
     WopanUploadCancelledError,
 )
 from openwopan.wopan.models import (
+    BatchTaskFileResult,
+    BatchTaskResult,
     DownloadInfo,
     WopanCloudUsage,
     WopanItem,
@@ -83,8 +85,8 @@ PERSONAL_SEARCH_TYPE = "0"
 SEARCH_DEFAULT_PAGE_SIZE = 50
 SEARCH_CURSOR_CACHE_LIMIT = 32
 PERSONAL_FAMILY_ID = "0"
-DEFAULT_VIP_LEVEL = "0"
 BFF_STORAGE_PATH = "/api/bff/member/info/card/storage"
+BFF_BATCH_TASK_PATH = "/wohome/pass/file/batch/createTask"
 WINDOWS_CLIENT_VERSION = "2.8.13"
 WINDOWS_PC_OS = "win"
 # Windows 渲染层请求拦截器固定携带 platform="4"；SearchFileV3 缺此头返回 1000。
@@ -219,6 +221,42 @@ class WopanClient:
             LOGGER.warning("wopan.bff.http_error path=%s", path)
             raise
         LOGGER.debug("wopan.bff.success path=%s", path)
+        return result
+
+    def _create_file_batch_task(
+        self,
+        task_type: str,
+        *,
+        source_file_ids: Sequence[str],
+        source_directory_ids: Sequence[str],
+        extra_fields: dict[str, Any] | None = None,
+    ) -> BatchTaskResult:
+        payload: dict[str, Any] = {
+            "taskType": task_type,
+            "sourceSpaceType": PERSONAL_SPACE_TYPE,
+            "sourceFileIds": list(source_file_ids),
+            "sourceDirectoryIds": list(source_directory_ids),
+            "deviceNo": CLIENT_ID,
+        }
+        if extra_fields:
+            payload.update(extra_fields)
+        LOGGER.info("wopan.batch_task.start task_type=%s", task_type)
+        result = _read_batch_task_result(
+            self._post_bff(BFF_BATCH_TASK_PATH, payload),
+            task_type,
+        )
+        if result.fail_message is not None or not result.success:
+            LOGGER.warning(
+                "wopan.batch_task.failed task_type=%s success=%s finish=%s",
+                task_type,
+                result.success,
+                result.finish,
+            )
+            raise WopanResponseError(result.fail_message or "批量任务失败，请稍后重试")
+        if not result.finish:
+            LOGGER.warning("wopan.batch_task.not_finished task_type=%s", task_type)
+            raise WopanResponseError("批量任务处理中，请稍后刷新查看")
+        LOGGER.info("wopan.batch_task.success task_type=%s", task_type)
         return result
 
     def _dispatch_api_user(self, key: str, param: dict[str, Any], token: str) -> dict[str, Any]:
@@ -625,15 +663,10 @@ class WopanClient:
         file_ids = [item_id for item_id, kind in items if kind is WopanItemKind.FILE]
 
         LOGGER.info("wopan.delete_many.start folders=%s files=%s", len(dir_ids), len(file_ids))
-        self._dispatch_wohome(
-            "DeleteFile",
-            {
-                "spaceType": PERSONAL_SPACE_TYPE,
-                "vipLevel": DEFAULT_VIP_LEVEL,
-                "dirList": dir_ids,
-                "fileList": file_ids,
-                "clientId": CLIENT_ID,
-            },
+        self._create_file_batch_task(
+            "DELETE",
+            source_file_ids=file_ids,
+            source_directory_ids=dir_ids,
         )
         LOGGER.info("wopan.delete_many.success folders=%s files=%s", len(dir_ids), len(file_ids))
 
@@ -1756,6 +1789,48 @@ def _read_recycle_item(raw: dict[str, Any]) -> WopanRecycleItem:
         deleted_at=deleted_at,
         keep_days=_read_optional_int(raw.get("keepDays"), "QueryRecycleData item keepDays"),
         file_type=_read_optional_text(raw.get("fileType")),
+    )
+
+
+def _read_batch_task_result(result: dict[str, Any], task_type: str) -> BatchTaskResult:
+    success = result.get("success")
+    if not isinstance(success, bool):
+        raise WopanResponseError(f"{task_type} batch task result.success is not a boolean")
+    finish = result.get("finish")
+    if not isinstance(finish, bool):
+        raise WopanResponseError(f"{task_type} batch task result.finish is not a boolean")
+    raw_fail_message = result.get("failMessage")
+    if raw_fail_message is not None and not isinstance(raw_fail_message, str):
+        raise WopanResponseError(f"{task_type} batch task result.failMessage is not a string")
+    fail_message = (raw_fail_message or "").strip() or None
+    raw_wc_file_resp = result.get("wcFileResp")
+    if raw_wc_file_resp is None:
+        wc_file_resp: tuple[BatchTaskFileResult, ...] = ()
+    elif not isinstance(raw_wc_file_resp, list):
+        raise WopanResponseError(f"{task_type} batch task result.wcFileResp is not a list")
+    else:
+        entries: list[BatchTaskFileResult] = []
+        for raw_entry in raw_wc_file_resp:
+            if not isinstance(raw_entry, dict):
+                raise WopanResponseError(
+                    f"{task_type} batch task result.wcFileResp item is not an object"
+                )
+            entries.append(_read_batch_task_file_result(raw_entry))
+        wc_file_resp = tuple(entries)
+    return BatchTaskResult(
+        success=success,
+        finish=finish,
+        fail_message=fail_message,
+        wc_file_resp=wc_file_resp,
+    )
+
+
+def _read_batch_task_file_result(raw: dict[str, Any]) -> BatchTaskFileResult:
+    return BatchTaskFileResult(
+        fid=_read_optional_text(raw.get("fid")),
+        name=_read_optional_text(raw.get("name")),
+        size=_read_optional_int(raw.get("size"), "batch task wcFileResp.size"),
+        file_version=_read_optional_text(raw.get("fileVersion")),
     )
 
 

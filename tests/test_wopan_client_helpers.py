@@ -19,7 +19,11 @@ from openwopan.wopan.errors import (
     WopanResponseError,
     WopanUploadCancelledError,
 )
-from openwopan.wopan.models import WopanItemKind
+from openwopan.wopan.models import (
+    BatchTaskFileResult,
+    BatchTaskResult,
+    WopanItemKind,
+)
 
 TOKEN = "1234567890abcdef-token"
 COOKIE_HEADER = f"foo=bar; WoCloud-Web-Token={TOKEN}"
@@ -507,6 +511,139 @@ def test_read_dispatch_data_requires_object() -> None:
     }
     with pytest.raises(WopanResponseError, match="DATA is not an object"):
         client_module._read_dispatch_data(raw_list, "k" * 16)
+
+
+def test_read_batch_task_result_parses_completed_task_and_file_responses() -> None:
+    result = client_module._read_batch_task_result(
+        {
+            "success": True,
+            "finish": True,
+            "failMessage": "  ",
+            "wcFileResp": [
+                {"fid": "fid-1", "name": "report.txt", "size": "12", "fileVersion": 3},
+                {},
+            ],
+        },
+        "DELETE",
+    )
+
+    assert result == BatchTaskResult(
+        success=True,
+        finish=True,
+        fail_message=None,
+        wc_file_resp=(
+            BatchTaskFileResult(fid="fid-1", name="report.txt", size=12, file_version="3"),
+            BatchTaskFileResult(),
+        ),
+    )
+
+
+def test_read_batch_task_result_normalizes_fail_message_and_null_file_responses() -> None:
+    result = client_module._read_batch_task_result(
+        {"success": False, "finish": False, "failMessage": " 部分失败 ", "wcFileResp": None},
+        "MOVE",
+    )
+
+    assert result == BatchTaskResult(
+        success=False,
+        finish=False,
+        fail_message="部分失败",
+        wc_file_resp=(),
+    )
+
+
+@pytest.mark.parametrize(
+    ("raw", "match"),
+    [
+        ({"finish": True}, "result.success is not a boolean"),
+        ({"success": "true", "finish": True}, "result.success is not a boolean"),
+        ({"success": True}, "result.finish is not a boolean"),
+        ({"success": True, "finish": 1}, "result.finish is not a boolean"),
+        (
+            {"success": True, "finish": True, "failMessage": 0},
+            "result.failMessage is not a string",
+        ),
+        (
+            {"success": True, "finish": True, "wcFileResp": {}},
+            "result.wcFileResp is not a list",
+        ),
+        (
+            {"success": True, "finish": True, "wcFileResp": [None]},
+            "result.wcFileResp item is not an object",
+        ),
+        (
+            {"success": True, "finish": True, "wcFileResp": [{"size": "big"}]},
+            "wcFileResp.size is not an integer",
+        ),
+    ],
+    ids=[
+        "missing-success",
+        "non-bool-success",
+        "missing-finish",
+        "non-bool-finish",
+        "non-string-fail-message",
+        "non-list-wc-file-resp",
+        "non-object-wc-file-resp-item",
+        "invalid-wc-file-resp-size",
+    ],
+)
+def test_read_batch_task_result_rejects_malformed_result(
+    raw: dict[str, object], match: str
+) -> None:
+    with pytest.raises(WopanResponseError, match=match):
+        client_module._read_batch_task_result(raw, "DELETE")
+
+
+def test_create_file_batch_task_merges_extra_fields_and_returns_result() -> None:
+    captured: list[httpx.Request] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        captured.append(request)
+        return httpx.Response(
+            200,
+            json={
+                "meta": {"code": "200"},
+                "result": {
+                    "success": True,
+                    "finish": True,
+                    "wcFileResp": [{"fid": "fid-1", "fileVersion": "3"}],
+                },
+            },
+        )
+
+    client = WopanClient(
+        COOKIE_HEADER,
+        http_client=httpx.Client(transport=httpx.MockTransport(handler)),
+    )
+
+    result = client._create_file_batch_task(
+        "MOVE",
+        source_file_ids=["file-1"],
+        source_directory_ids=["folder-1"],
+        extra_fields={
+            "targetSpaceType": "0",
+            "targetDirectoryId": "folder-2",
+            "targetFamilyId": "",
+            "sourceFamilyId": "",
+        },
+    )
+
+    assert result == BatchTaskResult(
+        success=True,
+        finish=True,
+        wc_file_resp=(BatchTaskFileResult(fid="fid-1", file_version="3"),),
+    )
+    assert json.loads(captured[0].content) == {
+        "taskType": "MOVE",
+        "sourceSpaceType": "0",
+        "sourceFileIds": ["file-1"],
+        "sourceDirectoryIds": ["folder-1"],
+        "deviceNo": "1001000021",
+        "targetSpaceType": "0",
+        "targetDirectoryId": "folder-2",
+        "targetFamilyId": "",
+        "sourceFamilyId": "",
+    }
 
 
 @pytest.mark.parametrize(
