@@ -594,7 +594,10 @@ def test_read_batch_task_result_rejects_malformed_result(
         client_module._read_batch_task_result(raw, "DELETE")
 
 
-def test_create_file_batch_task_merges_extra_fields_and_returns_result() -> None:
+@pytest.mark.parametrize("task_type", ["MOVE", "COPY"])
+def test_create_file_batch_task_merges_extra_fields_and_returns_result(
+    task_type: str,
+) -> None:
     captured: list[httpx.Request] = []
 
     def handler(request: httpx.Request) -> httpx.Response:
@@ -617,7 +620,7 @@ def test_create_file_batch_task_merges_extra_fields_and_returns_result() -> None
     )
 
     result = client._create_file_batch_task(
-        "MOVE",
+        task_type,
         source_file_ids=["file-1"],
         source_directory_ids=["folder-1"],
         extra_fields={
@@ -634,7 +637,7 @@ def test_create_file_batch_task_merges_extra_fields_and_returns_result() -> None
         wc_file_resp=(BatchTaskFileResult(fid="fid-1", file_version="3"),),
     )
     assert json.loads(captured[0].content) == {
-        "taskType": "MOVE",
+        "taskType": task_type,
         "sourceSpaceType": "0",
         "sourceFileIds": ["file-1"],
         "sourceDirectoryIds": ["folder-1"],

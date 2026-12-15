@@ -401,6 +401,87 @@ def test_file_browser_service_move_items_maps_batch_business_error() -> None:
         service.move_items([folder], "folder-2")
 
 
+def test_file_browser_service_copy_items_uses_windows_batch_copy_task() -> None:
+    client, captured = _batch_task_client(
+        httpx.Response(
+            200,
+            json={"meta": {"code": "200"}, "result": {"success": True, "finish": True}},
+        )
+    )
+    service = FileBrowserService(client)
+    folder = WopanItem(item_id="folder-1", name="Folder", kind=WopanItemKind.FOLDER)
+    file_item = WopanItem(
+        item_id="file-1", name="report.txt", kind=WopanItemKind.FILE, file_type="4"
+    )
+
+    service.copy_items([folder, file_item], "folder-2")
+
+    assert len(captured) == 1
+    request = captured[0]
+    assert request.method == "POST"
+    assert str(request.url) == "https://panservice.mail.wo.cn/wohome/pass/file/batch/createTask"
+    assert json.loads(request.content) == {
+        "taskType": "COPY",
+        "sourceSpaceType": "0",
+        "sourceFileIds": ["file-1"],
+        "sourceDirectoryIds": ["folder-1"],
+        "deviceNo": "1001000021",
+        "targetSpaceType": "0",
+        "targetDirectoryId": "folder-2",
+        "targetFamilyId": "",
+        "sourceFamilyId": "",
+    }
+
+
+def test_file_browser_service_copy_items_maps_batch_login_expiry() -> None:
+    client, _captured = _batch_task_client(
+        httpx.Response(200, json={"meta": {"code": "10002404", "message": "未登录"}})
+    )
+    service = FileBrowserService(client)
+    folder = WopanItem(item_id="folder-1", name="Folder", kind=WopanItemKind.FOLDER)
+
+    with pytest.raises(FileBrowserLoginRequiredError, match="重新登录"):
+        service.copy_items([folder], "folder-2")
+
+
+@pytest.mark.parametrize(
+    ("result", "match"),
+    [
+        (
+            {"success": False, "finish": True, "failMessage": "部分文件复制失败"},
+            "部分文件复制失败",
+        ),
+        ({"success": True, "finish": False}, "批量任务处理中"),
+    ],
+    ids=["failed", "unfinished"],
+)
+def test_file_browser_service_copy_items_maps_batch_failure(
+    result: dict[str, object], match: str
+) -> None:
+    client, _captured = _batch_task_client(
+        httpx.Response(200, json={"meta": {"code": "200"}, "result": result})
+    )
+    service = FileBrowserService(client)
+    file_item = WopanItem(item_id="file-1", name="report.txt", kind=WopanItemKind.FILE)
+
+    with pytest.raises(FileBrowserError, match=match):
+        service.copy_items([file_item], "folder-2")
+
+
+def test_file_browser_service_copy_items_maps_batch_business_error() -> None:
+    client, _captured = _batch_task_client(
+        httpx.Response(
+            200,
+            json={"meta": {"code": "5057", "message": "当前目录已被其他设备设为同步盘"}},
+        )
+    )
+    service = FileBrowserService(client)
+    folder = WopanItem(item_id="folder-1", name="Folder", kind=WopanItemKind.FOLDER)
+
+    with pytest.raises(FileBrowserError, match="当前目录已被其他设备设为同步盘"):
+        service.copy_items([folder], "folder-2")
+
+
 def test_file_browser_service_moves_many_items_in_one_request() -> None:
     client = FakeClient()
     service = FileBrowserService(client)  # type: ignore[arg-type]

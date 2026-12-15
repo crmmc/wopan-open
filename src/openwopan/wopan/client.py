@@ -734,16 +734,15 @@ class WopanClient:
             len(file_ids),
             target_parent_id,
         )
-        self._dispatch_wohome(
-            "CopyFile",
-            {
-                "targetDirId": target_parent_id,
-                "sourceType": PERSONAL_SPACE_TYPE,
-                "targetType": PERSONAL_SPACE_TYPE,
-                "dirList": dir_ids,
-                "fileList": file_ids,
-                "secret": False,
-                "clientId": CLIENT_ID,
+        self._create_file_batch_task(
+            "COPY",
+            source_file_ids=file_ids,
+            source_directory_ids=dir_ids,
+            extra_fields={
+                "targetSpaceType": PERSONAL_SPACE_TYPE,
+                "targetDirectoryId": target_parent_id,
+                "targetFamilyId": "",
+                "sourceFamilyId": "",
             },
         )
         LOGGER.info(
