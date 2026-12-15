@@ -361,7 +361,7 @@ def test_dispatch_maps_non_200_status_without_message() -> None:
     wopan = _dispatch_client(lambda _r: httpx.Response(200, json={"STATUS": "500", "RSP": {}}))
 
     with pytest.raises(WopanResponseError, match="WoPan service call failed"):
-        wopan.query_cloud_usage("13800138000")
+        wopan.list_files("0")
 
 
 def test_dispatch_returns_empty_object_for_empty_data() -> None:
@@ -375,8 +375,8 @@ def test_dispatch_returns_empty_object_for_empty_data() -> None:
         )
     )
 
-    with pytest.raises(WopanResponseError, match="usageInfo"):
-        wopan.query_cloud_usage("13800138000")  # DATA={} parses, business check fails
+    with pytest.raises(WopanResponseError, match="missing id"):
+        wopan.create_folder("0", "Reports")  # DATA={} parses, business check fails
 
 
 def test_dispatch_rejects_undecodable_encrypted_data() -> None:
@@ -391,7 +391,7 @@ def test_dispatch_rejects_undecodable_encrypted_data() -> None:
     )
 
     with pytest.raises(WopanResponseError, match="cannot be decoded"):
-        wopan.query_cloud_usage("13800138000")
+        wopan.list_files("0")
 
 
 def test_dispatch_rejects_non_object_decrypted_data() -> None:
@@ -410,7 +410,7 @@ def test_dispatch_rejects_non_object_decrypted_data() -> None:
     )
 
     with pytest.raises(WopanResponseError, match="cannot be decoded"):
-        wopan.query_cloud_usage("13800138000")
+        wopan.list_files("0")
 
 
 def test_dispatch_reraises_http_error() -> None:
@@ -420,7 +420,7 @@ def test_dispatch_reraises_http_error() -> None:
     wopan = _dispatch_client(handler)
 
     with pytest.raises(httpx.HTTPError):
-        wopan.query_cloud_usage("13800138000")
+        wopan.list_files("0")
 
 
 # -- list_files item parsing edge cases ----------------------------------------
@@ -679,21 +679,21 @@ def test_dispatch_wohome_rejects_non_object_data() -> None:
     wopan = _dispatch_client(lambda _r: _success_response([1, 2]))
 
     with pytest.raises(WopanResponseError, match="DATA is not an object"):
-        wopan.query_cloud_usage("13800138000")
+        wopan.list_files("0")
 
 
 def test_dispatch_rejects_non_object_response_body() -> None:
     wopan = _dispatch_client(lambda _r: httpx.Response(200, json=[1, 2]))
 
     with pytest.raises(WopanResponseError, match="response is not an object"):
-        wopan.query_cloud_usage("13800138000")
+        wopan.list_files("0")
 
 
 def test_dispatch_rejects_missing_rsp() -> None:
     wopan = _dispatch_client(lambda _r: httpx.Response(200, json={"STATUS": "200"}))
 
     with pytest.raises(WopanResponseError, match="missing RSP"):
-        wopan.query_cloud_usage("13800138000")
+        wopan.list_files("0")
 
 
 def _decrypt_payload(encrypted: str, key: bytes) -> object:

@@ -81,6 +81,9 @@ PERSONAL_SEARCH_TYPE = "2"
 SEARCH_DEFAULT_PAGE_SIZE = 50
 PERSONAL_FAMILY_ID = "0"
 DEFAULT_VIP_LEVEL = "0"
+BFF_STORAGE_PATH = "/api/bff/member/info/card/storage"
+WINDOWS_CLIENT_VERSION = "2.8.13"
+WINDOWS_PC_OS = "win"
 QUICK_TRANSFER_API = "https://b.smartont.net:443/openapi/transfer/quickTransfer"
 # 官方客户端阈值：小于 3MB 的文件不做秒传探测，直接分片上传。
 QUICK_TRANSFER_MIN_FILE_SIZE = 3 * 1024 * 1024
@@ -141,34 +144,76 @@ class WopanClient:
             raise ValueError("account_id must not be empty")
 
         LOGGER.info("wopan.query_cloud_usage.start account_id_present=%s", bool(account_id))
-        data = self._dispatch_wohome(
-            "QueryCloudUsageInfo",
-            {
-                "phoneNum": account_id,
-                "clientId": CLIENT_ID,
-            },
-        )
-        usage_info = data.get("usageInfo")
-        if not isinstance(usage_info, dict):
-            raise WopanResponseError("QueryCloudUsageInfo response missing usageInfo")
+        result = self._post_bff(BFF_STORAGE_PATH, {})
         usage = WopanCloudUsage(
             used_bytes=_read_required_non_negative_int(
-                usage_info.get("byteUsedSize"),
-                "QueryCloudUsageInfo usageInfo.byteUsedSize",
+                result.get("usedSpace"),
+                "card/storage result.usedSpace",
             ),
             total_bytes=_read_required_positive_int(
-                usage_info.get("byteTotalSize"),
-                "QueryCloudUsageInfo usageInfo.byteTotalSize",
+                result.get("allSpace"),
+                "card/storage result.allSpace",
             ),
-            vip_level=_read_optional_text(data.get("vipLevel")),
-            expire_time=_read_optional_text(data.get("expireTime")),
+            vip_level=_read_optional_text(result.get("memberLevel"))
+            or _read_optional_text(result.get("vipLevel")),
+            expire_time=_read_optional_text(result.get("validDate")),
         )
-        LOGGER.info(
-            "wopan.query_cloud_usage.success used_bytes=%s total_bytes=%s",
-            usage.used_bytes,
-            usage.total_bytes,
-        )
+        LOGGER.info("wopan.query_cloud_usage.success")
         return usage
+
+    def _post_bff(self, path: str, payload: dict[str, Any]) -> dict[str, Any]:
+        headers = {
+            "X-YP-Access-Token": self._access_token,
+            "X-YP-Client-Id": CLIENT_ID,
+            "X-YP-App-Version": WINDOWS_CLIENT_VERSION,
+            "pc-version": WINDOWS_CLIENT_VERSION,
+            "pc-os": WINDOWS_PC_OS,
+        }
+        LOGGER.debug(
+            "wopan.bff.start path=%s token_present=%s", path, bool(self._access_token)
+        )
+        try:
+            response = self._http_client.post(f"{BASE_URL}{path}", json=payload, headers=headers)
+            response.raise_for_status()
+            try:
+                raw = response.json()
+            except ValueError as exc:
+                raise WopanResponseError("WoPan BFF response is not valid JSON") from exc
+            if not isinstance(raw, dict):
+                raise WopanResponseError("WoPan BFF response is not an object")
+            meta = raw.get("meta")
+            if not isinstance(meta, dict):
+                raise WopanResponseError("WoPan BFF response missing meta")
+            code = str(meta.get("code") or "")
+            message = str(meta.get("message") or "")
+            if code == "10002404":
+                raise WopanAuthenticationError(message or "WoPan login expired")
+            if code != "200":
+                raise WopanBusinessError(code, message or "WoPan business error")
+            result = raw.get("result")
+            if not isinstance(result, dict):
+                raise WopanResponseError("WoPan BFF response missing result")
+        except WopanAuthenticationError:
+            LOGGER.info("wopan.bff.auth_failed path=%s", path)
+            raise
+        except WopanBusinessError as exc:
+            LOGGER.warning("wopan.bff.business_error path=%s code=%s", path, exc.code)
+            raise
+        except WopanResponseError:
+            LOGGER.warning("wopan.bff.response_error path=%s", path)
+            raise
+        except httpx.HTTPStatusError as exc:
+            status = exc.response.status_code
+            if status in (401, 403):
+                LOGGER.info("wopan.bff.auth_failed path=%s status=%s", path, status)
+                raise WopanAuthenticationError("WoPan login expired") from exc
+            LOGGER.warning("wopan.bff.http_error path=%s status=%s", path, status)
+            raise
+        except httpx.HTTPError:
+            LOGGER.warning("wopan.bff.http_error path=%s", path)
+            raise
+        LOGGER.debug("wopan.bff.success path=%s", path)
+        return result
 
     def _dispatch_api_user(self, key: str, param: dict[str, Any], token: str) -> dict[str, Any]:
         now = int(time.time() * 1000)

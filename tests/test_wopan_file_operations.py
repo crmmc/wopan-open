@@ -3,6 +3,7 @@ from __future__ import annotations
 import base64
 import hashlib
 import json
+import logging
 from collections.abc import Iterator
 from email.parser import BytesParser
 from email.policy import default
@@ -15,6 +16,7 @@ from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
 from openwopan.wopan import client as client_module
 from openwopan.wopan.client import WopanClient
 from openwopan.wopan.errors import (
+    WopanAuthenticationError,
     WopanBusinessError,
     WopanResponseError,
     WopanUploadCancelledError,
@@ -137,44 +139,216 @@ def test_create_folder_calls_create_directory_and_returns_folder_item() -> None:
     ]
 
 
-def test_query_cloud_usage_calls_usage_api_and_returns_usage_model() -> None:
-    client, captured = _client_and_captured_params(
-        [
-            _success_response(
-                {
-                    "usageInfo": {
-                        "byteUsedSize": 1024,
-                        "byteTotalSize": "2048",
-                    },
-                    "vipLevel": "3",
-                    "expireTime": "20270619235959",
-                }
-            )
-        ]
+def _bff_client(handler) -> WopanClient:
+    return WopanClient(
+        COOKIE_HEADER,
+        http_client=httpx.Client(transport=httpx.MockTransport(handler)),
+    )
+
+
+def test_query_cloud_usage_posts_windows_bff_storage_and_parses_usage() -> None:
+    captured: list[httpx.Request] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        captured.append(request)
+        return httpx.Response(
+            200,
+            json={
+                "meta": {"code": "200", "message": "成功"},
+                "result": {
+                    "usedSpace": 1024,
+                    "allSpace": "2048",
+                    "memberLevel": 100,
+                    "validDate": "20270619235959",
+                },
+            },
+        )
+
+    usage = _bff_client(handler).query_cloud_usage("13800138000")
+
+    assert usage.used_bytes == 1024
+    assert usage.total_bytes == 2048
+    assert usage.vip_level == "100"
+    assert usage.expire_time == "20270619235959"
+    assert len(captured) == 1
+    request = captured[0]
+    assert request.method == "POST"
+    assert str(request.url) == "https://panservice.mail.wo.cn/api/bff/member/info/card/storage"
+    assert request.headers["X-YP-Access-Token"] == TOKEN
+    assert request.headers["X-YP-Client-Id"] == "1001000021"
+    assert request.headers["X-YP-App-Version"] == "2.8.13"
+    assert request.headers["pc-version"] == "2.8.13"
+    assert request.headers["pc-os"] == "win"
+    assert json.loads(request.content) == {}
+
+
+@pytest.mark.parametrize(
+    ("result", "expected_vip", "expected_expire"),
+    [
+        (
+            {"usedSpace": 0, "allSpace": 100, "vipLevel": "3", "validDate": "20270619235959"},
+            "3",
+            "20270619235959",
+        ),
+        ({"usedSpace": "0", "allSpace": 100}, None, None),
+    ],
+)
+def test_query_cloud_usage_accepts_optional_usage_fields(
+    result: dict[str, object],
+    expected_vip: str | None,
+    expected_expire: str | None,
+) -> None:
+    client = _bff_client(
+        lambda _r: httpx.Response(200, json={"meta": {"code": "200"}, "result": result})
     )
 
     usage = client.query_cloud_usage("13800138000")
 
-    assert usage.used_bytes == 1024
-    assert usage.total_bytes == 2048
-    assert usage.vip_level == "3"
-    assert usage.expire_time == "20270619235959"
-    assert captured == [
+    assert usage.used_bytes == 0
+    assert usage.total_bytes == 100
+    assert usage.vip_level == expected_vip
+    assert usage.expire_time == expected_expire
+
+
+@pytest.mark.parametrize(
+    ("payload", "match"),
+    [
+        ({"meta": {"code": "200"}}, "missing result"),
+        ({"meta": {"code": "200"}, "result": []}, "missing result"),
+        ({"meta": {"code": "200"}, "result": {}}, "usedSpace is missing"),
         (
-            "QueryCloudUsageInfo",
-            {
-                "phoneNum": "13800138000",
-                "clientId": "1001000021",
+            {"meta": {"code": "200"}, "result": {"usedSpace": -1, "allSpace": 1}},
+            "usedSpace is negative",
+        ),
+        (
+            {"meta": {"code": "200"}, "result": {"usedSpace": "abc", "allSpace": 1}},
+            "usedSpace is not an integer",
+        ),
+        (
+            {"meta": {"code": "200"}, "result": {"usedSpace": 1}},
+            "allSpace is missing",
+        ),
+        (
+            {"meta": {"code": "200"}, "result": {"usedSpace": 1, "allSpace": 0}},
+            "allSpace must be positive",
+        ),
+        (
+            {"meta": {"code": "200"}, "result": {"usedSpace": 1, "allSpace": "abc"}},
+            "allSpace is not an integer",
+        ),
+        ({}, "missing meta"),
+        ({"meta": "oops"}, "missing meta"),
+        ([], "not an object"),
+    ],
+    ids=[
+        "missing-result",
+        "list-result",
+        "missing-used",
+        "negative-used",
+        "non-int-used",
+        "missing-total",
+        "zero-total",
+        "non-int-total",
+        "missing-meta",
+        "non-object-meta",
+        "non-object-body",
+    ],
+)
+def test_query_cloud_usage_rejects_malformed_response(
+    payload: object, match: str
+) -> None:
+    client = _bff_client(lambda _r: httpx.Response(200, json=payload))
+
+    with pytest.raises(WopanResponseError, match=match):
+        client.query_cloud_usage("13800138000")
+
+
+def test_query_cloud_usage_rejects_non_json_response() -> None:
+    client = _bff_client(lambda _r: httpx.Response(200, content=b"not-json"))
+
+    with pytest.raises(WopanResponseError, match="not valid JSON"):
+        client.query_cloud_usage("13800138000")
+
+
+@pytest.mark.parametrize(
+    ("meta", "expected_code", "expected_message"),
+    [
+        ({"code": "400", "message": "参数错误"}, "400", "参数错误"),
+        ({"code": "400"}, "400", "WoPan business error"),
+        ({}, "", "WoPan business error"),
+    ],
+)
+def test_query_cloud_usage_maps_business_error(
+    meta: dict[str, object], expected_code: str, expected_message: str
+) -> None:
+    client = _bff_client(lambda _r: httpx.Response(200, json={"meta": meta}))
+
+    with pytest.raises(WopanBusinessError) as exc_info:
+        client.query_cloud_usage("13800138000")
+
+    assert exc_info.value.code == expected_code
+    assert exc_info.value.message == expected_message
+
+
+@pytest.mark.parametrize(
+    "response",
+    [
+        httpx.Response(200, json={"meta": {"code": "10002404", "message": "用户未登录"}}),
+        httpx.Response(200, json={"meta": {"code": "10002404"}}),
+    ],
+)
+def test_query_cloud_usage_maps_unlogged_business_code_to_auth_error(
+    response: httpx.Response,
+) -> None:
+    client = _bff_client(lambda _r: response)
+
+    with pytest.raises(WopanAuthenticationError):
+        client.query_cloud_usage("13800138000")
+
+
+@pytest.mark.parametrize("status", [401, 403])
+def test_query_cloud_usage_maps_unauthorized_http_status_to_auth_error(status: int) -> None:
+    client = _bff_client(lambda _r: httpx.Response(status))
+
+    with pytest.raises(WopanAuthenticationError):
+        client.query_cloud_usage("13800138000")
+
+
+def test_query_cloud_usage_reraises_server_http_error() -> None:
+    client = _bff_client(lambda _r: httpx.Response(500, json={"meta": {"code": "200"}}))
+
+    with pytest.raises(httpx.HTTPStatusError):
+        client.query_cloud_usage("13800138000")
+
+
+def test_query_cloud_usage_success_log_omits_usage_and_credentials(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    client = _bff_client(
+        lambda _r: httpx.Response(
+            200,
+            json={
+                "meta": {"code": "200"},
+                "result": {"usedSpace": 4321, "allSpace": 8765},
             },
         )
-    ]
+    )
 
-
-def test_query_cloud_usage_rejects_missing_usage_info() -> None:
-    client, _captured = _client_and_captured_params([_success_response({})])
-
-    with pytest.raises(WopanResponseError, match="usageInfo"):
+    with caplog.at_level(logging.INFO, logger=client_module.LOGGER.name):
         client.query_cloud_usage("13800138000")
+
+    messages = " ".join(record.getMessage() for record in caplog.records)
+    assert "wopan.query_cloud_usage.success" in messages
+    for forbidden in (TOKEN, "4321", "8765", "13800138000"):
+        assert forbidden not in messages
+
+
+def test_query_cloud_usage_reraises_transport_error() -> None:
+    def handler(_request: httpx.Request) -> httpx.Response:
+        raise httpx.ConnectError("offline")
+
+    with pytest.raises(httpx.HTTPError):
+        _bff_client(handler).query_cloud_usage("13800138000")
 
 
 def test_create_folder_requires_created_id() -> None:
