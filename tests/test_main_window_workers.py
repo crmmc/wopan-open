@@ -15,7 +15,7 @@ from types import SimpleNamespace
 from typing import Any, cast
 
 import pytest
-from PySide6.QtCore import QItemSelectionModel, QMimeData, QPoint, Qt, QThread, QUrl
+from PySide6.QtCore import QItemSelectionModel, QMimeData, QPoint, Qt, QThread, QTimer, QUrl
 from PySide6.QtGui import QCloseEvent
 from PySide6.QtWidgets import (
     QApplication,
@@ -3073,7 +3073,7 @@ def test_transfer_update_record_coalesces_progress_renders(
     original_render = transfer._render_table
     scheduled: list[object] = []
     monkeypatch.setattr(
-        main_window_module.QTimer,
+        QTimer,
         "singleShot",
         staticmethod(lambda _delay, callback: scheduled.append(callback)),
     )
@@ -3149,7 +3149,7 @@ def test_main_window_download_events_coalesce_progress_and_connections(
     )
     scheduled: list[object] = []
     monkeypatch.setattr(
-        main_window_module.QTimer,
+        QTimer,
         "singleShot",
         staticmethod(lambda _delay, callback: scheduled.append(callback)),
     )
@@ -4471,7 +4471,7 @@ def test_remove_records_writes_audit_log(
         render=False,
         persist=False,
     )
-    with caplog.at_level(_logging.INFO, logger="openwopan.ui.main_window"):
+    with caplog.at_level(_logging.INFO, logger="openwopan.ui.transfer_lifecycle"):
         transfer.remove_records("upload", {"upload-1"})
     assert "transfer.records.remove" in caplog.text
     assert "count=1" in caplog.text
@@ -4952,7 +4952,7 @@ def test_format_bytes_units(size: int, expected: str) -> None:
     ],
 )
 def test_format_speed(speed: float, expected: str) -> None:
-    from openwopan.ui.main_window import _format_speed
+    from openwopan.ui.transfer_table import format_speed as _format_speed
 
     assert _format_speed(speed) == expected
 

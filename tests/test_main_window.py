@@ -13,6 +13,7 @@ from qfluentwidgets import TableWidget
 from upload_engine_double import EngineBackedUploads
 
 import openwopan.ui.main_window as main_window_module
+import openwopan.ui.transfer_table as transfer_table_module
 from openwopan.app.file_browser import FileBrowserError, FileBrowserLoginRequiredError
 from openwopan.auth.session import AuthSession
 from openwopan.storage.settings import AppSettings
@@ -2112,14 +2113,14 @@ def test_render_fast_path_diffs_without_item_reallocation(
     assert len(transfer.upload_table.selectionModel().selectedRows()) == 1
 
     created = [0]
-    original_item = main_window_module.QTableWidgetItem
+    original_item = transfer_table_module.QTableWidgetItem
 
     class _CountingItem(original_item):  # type: ignore[misc, valid-type]
         def __init__(self, *args: object) -> None:
             created[0] += 1
             super().__init__(*args)
 
-    monkeypatch.setattr(main_window_module, "QTableWidgetItem", _CountingItem)
+    monkeypatch.setattr(transfer_table_module, "QTableWidgetItem", _CountingItem)
 
     transfer.update_record("upload", "u-5", bytes_done=50, total_bytes=100)
     transfer.update_record("upload", "u-6", status="已暂停", can_resume=True)

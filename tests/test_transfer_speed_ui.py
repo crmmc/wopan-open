@@ -19,7 +19,6 @@ from PySide6.QtCore import Qt
 from PySide6.QtGui import QCloseEvent
 from PySide6.QtWidgets import QApplication, QTableWidgetItem
 
-import openwopan.ui.main_window as main_window_module
 from openwopan.tasks.transfer_rate import TransferRateEstimator
 from openwopan.tasks.transfer_record import TransferRecord
 from openwopan.ui.main_window import (
@@ -28,6 +27,7 @@ from openwopan.ui.main_window import (
     MainWindow,
     TransferInterface,
 )
+from openwopan.ui.transfer_table import format_speed
 
 # One-second sampling with tau=3s: alpha = 1 - exp(-1/3).
 ALPHA_ONE_SECOND = 1.0 - math.exp(-1.0 / 3.0)
@@ -231,7 +231,7 @@ def test_direction_totals_are_independent(speed_ui: Any) -> None:
     assert download.speed_bps == 0.0
     upload_total = transfer.upload_batch_buttons["speed"]
     download_total = transfer.download_batch_buttons["speed"]
-    expected = main_window_module._format_speed(upload.speed_bps)
+    expected = format_speed(upload.speed_bps)
     assert upload_total.text() == f"总速度: {expected}"
     assert download_total.text() == "总速度: --"
 
@@ -251,7 +251,7 @@ def test_total_speed_sums_multiple_tasks_of_same_direction(speed_ui: Any) -> Non
     transfer._sample_speeds()
 
     total = transfer.download_batch_buttons["speed"]
-    expected = main_window_module._format_speed(first.speed_bps + second.speed_bps)
+    expected = format_speed(first.speed_bps + second.speed_bps)
     assert total.text() == f"总速度: {expected}"
 
 
