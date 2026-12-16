@@ -7504,6 +7504,9 @@ def test_transfer_history_conflict_drops_restored_row(
     rows = window.transfer_interface.upload_records
     assert len(rows) == 1
     assert rows[0] is live
+    # 窗口结构写入队即返回（不阻塞 GUI）；读前先排空再校验落盘。
+    assert window._transfer_history is not None
+    assert window._transfer_history.flush()
     db_rows = store.load_all()
     assert len(db_rows) == 1
     assert db_rows[0].name == "live.bin"
@@ -7572,6 +7575,8 @@ def test_upload_recovery_upserts_restored_row(
     assert len(rows) == 1
     assert rows[0].status == "已暂停"
     assert rows[0].upload_retryable is True
+    assert window._transfer_history is not None
+    assert window._transfer_history.flush()
     db_rows = store.load_all()
     assert len(db_rows) == 1
     assert db_rows[0].status == "已暂停"
@@ -7702,6 +7707,9 @@ def test_upload_file_flow_persists_record(
     )
 
     assert browser.uploaded_files == [(ROOT_DIRECTORY_ID, local_path)]
+    # 窗口结构写入队即返回（不阻塞 GUI）；读前先排空再校验落盘。
+    assert window._transfer_history is not None
+    assert window._transfer_history.flush()
     rows = {row.task_id: row for row in store.load_all()}
     assert len(rows) == 1
     (row,) = rows.values()
@@ -7725,6 +7733,8 @@ def test_folder_upload_flow_persists_root_and_child_records(
 
     window.upload_folder_to_current_directory(local_root)
 
+    assert window._transfer_history is not None
+    assert window._transfer_history.flush()
     rows = {row.name: row for row in store.load_all() if row.direction == "upload"}
     assert set(rows) == {"春节.md", "说明.txt"}
     assert all(row.status == "已完成" for row in rows.values())
@@ -7748,6 +7758,8 @@ def test_download_batch_flow_persists_records(
 
     window._submit_resolved_download_items(targets)
 
+    assert window._transfer_history is not None
+    assert window._transfer_history.flush()
     rows = {row.task_id: row for row in store.load_all()}
     live_ids = [record.task_id for record in window.transfer_interface.download_records]
     assert sorted(rows) == sorted(live_ids)
@@ -7881,6 +7893,8 @@ def test_transfer_purge_full_chain_prevents_resurrection(
     rendered_downloads = [row.task_id for row in window.transfer_interface.download_records]
     assert rendered_uploads == ["kept-retryable"]
     assert rendered_downloads == ["fresh-done"]
+    assert window._transfer_history is not None
+    assert window._transfer_history.flush()
     db_rows = {row.task_id for row in record_store.load_all()}
     assert db_rows == {"kept-retryable", "fresh-done"}
     assert browser.discarded == [["stale-failed"]]
