@@ -177,9 +177,7 @@ class WopanClient:
             "pc-version": WINDOWS_CLIENT_VERSION,
             "pc-os": WINDOWS_PC_OS,
         }
-        LOGGER.debug(
-            "wopan.bff.start path=%s token_present=%s", path, bool(self._access_token)
-        )
+        LOGGER.debug("wopan.bff.start path=%s", path)
         try:
             response = self._http_client.post(f"{BASE_URL}{path}", json=payload, headers=headers)
             response.raise_for_status()
