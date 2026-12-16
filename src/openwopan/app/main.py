@@ -6,12 +6,15 @@ import platform
 import sys
 from collections.abc import Sequence
 from pathlib import Path
-from typing import cast
+from typing import Any, cast
 
 from PySide6.QtCore import Qt, QTimer
 from PySide6.QtGui import QFont
 from PySide6.QtWidgets import QApplication
 from qfluentwidgets import FluentTranslator, Theme, setTheme
+from qfluentwidgets.common import style_sheet as fluent_style_sheet
+from qfluentwidgets.common.config import QT_VERSION
+from qfluentwidgets.components.widgets import menu as fluent_menu
 
 from openwopan.app.bootstrap import AppDependencies, build_dependencies
 from openwopan.app.controller import (
@@ -63,6 +66,40 @@ def _show_crash_dialog_for_log(log_path: Path) -> None:
     show_crash_dialog(log_path.parent)
 
 
+# qfluentwidgets 在 Windows + Qt >= 6.8 上给控件设置样式时直接调用
+# widget.setStyle(QStyleFactory.create("windowsvista"))（菜单用 "fusion"），
+# 不保留返回的 QStyle 引用。PySide6 把该返回值视为 Python 所有，临时包装
+# 对象回收时 C++ QStyle 随之 delete，而控件仍持有悬空指针；之后任何样式
+# 查询（如 QTableView.sizeHintForColumn → initViewItemOption → styleHint）
+# 都会访问已释放内存导致 0xC0000005。这里换成保留实例的工厂，样式随进程存活。
+_retained_fluent_styles: list[Any] = []
+
+
+class _RetainingStyleFactory:
+    """Proxy around QStyleFactory that keeps every created style alive."""
+
+    def __init__(self, factory: Any) -> None:
+        self._factory = factory
+
+    def create(self, *args: Any, **kwargs: Any) -> Any:
+        style = self._factory.create(*args, **kwargs)
+        _retained_fluent_styles.append(style)
+        return style
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._factory, name)
+
+
+def _retain_fluent_style_instances() -> None:
+    """Keep qfluentwidgets' per-widget QStyle instances alive on Windows."""
+    if sys.platform != "win32" or QT_VERSION < (6, 8, 0):
+        return
+    fluent_style_sheet.QStyleFactory = _RetainingStyleFactory(
+        fluent_style_sheet.QStyleFactory
+    )
+    fluent_menu.QStyleFactory = _RetainingStyleFactory(fluent_menu.QStyleFactory)
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     """Start the OpenWoPan desktop application."""
     settings = load_app_settings()
@@ -97,6 +134,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         app.setFont(font)
     app.installTranslator(FluentTranslator())
     setTheme(Theme.LIGHT)
+    _retain_fluent_style_instances()
 
     dependencies = build_dependencies()
     dependencies = AppDependencies(
