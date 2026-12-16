@@ -3,6 +3,7 @@ from __future__ import annotations
 import base64
 import hashlib
 import json
+import logging
 from collections.abc import Iterator
 from email.parser import BytesParser
 from email.policy import default
@@ -15,6 +16,7 @@ from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
 from openwopan.wopan import client as client_module
 from openwopan.wopan.client import WopanClient
 from openwopan.wopan.errors import (
+    WopanAuthenticationError,
     WopanBusinessError,
     WopanResponseError,
     WopanUploadCancelledError,
@@ -94,6 +96,7 @@ def _success_response(data: object) -> httpx.Response:
 
 def _client_and_captured_params(
     responses: list[httpx.Response],
+    captured_headers: list[httpx.Headers] | None = None,
 ) -> tuple[WopanClient, list[tuple[str, dict[str, object]]]]:
     captured: list[tuple[str, dict[str, object]]] = []
     response_iter: Iterator[httpx.Response] = iter(responses)
@@ -102,6 +105,8 @@ def _client_and_captured_params(
         body = json.loads(request.content)
         assert body["header"]["channel"] == "wohome"
         assert request.headers["Accesstoken"] == TOKEN
+        if captured_headers is not None:
+            captured_headers.append(request.headers)
         key = str(body["header"]["key"])
         param = _decrypt_wohome_payload(body["body"]["param"])
         captured.append((key, param))
@@ -137,44 +142,225 @@ def test_create_folder_calls_create_directory_and_returns_folder_item() -> None:
     ]
 
 
-def test_query_cloud_usage_calls_usage_api_and_returns_usage_model() -> None:
-    client, captured = _client_and_captured_params(
-        [
-            _success_response(
-                {
-                    "usageInfo": {
-                        "byteUsedSize": 1024,
-                        "byteTotalSize": "2048",
-                    },
-                    "vipLevel": "3",
-                    "expireTime": "20270619235959",
-                }
-            )
-        ]
+def _bff_client(handler) -> WopanClient:
+    return WopanClient(
+        COOKIE_HEADER,
+        http_client=httpx.Client(transport=httpx.MockTransport(handler)),
+    )
+
+
+def _batch_success_response(**overrides: object) -> httpx.Response:
+    result: dict[str, object] = {"success": True, "finish": True}
+    result.update(overrides)
+    return httpx.Response(
+        200,
+        json={"meta": {"code": "200", "message": "成功"}, "result": result},
+    )
+
+
+def test_query_cloud_usage_posts_windows_bff_storage_and_parses_usage() -> None:
+    captured: list[httpx.Request] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        captured.append(request)
+        return httpx.Response(
+            200,
+            json={
+                "meta": {"code": "200", "message": "成功"},
+                "result": {
+                    "usedSpace": 1024,
+                    "allSpace": "2048",
+                    "memberLevel": 100,
+                    "validDate": "20270619235959",
+                },
+            },
+        )
+
+    usage = _bff_client(handler).query_cloud_usage("13800138000")
+
+    assert usage.used_bytes == 1024
+    assert usage.total_bytes == 2048
+    assert usage.vip_level == "100"
+    assert usage.expire_time == "20270619235959"
+    assert len(captured) == 1
+    request = captured[0]
+    assert request.method == "POST"
+    assert str(request.url) == "https://panservice.mail.wo.cn/api/bff/member/info/card/storage"
+    assert request.headers["X-YP-Access-Token"] == TOKEN
+    assert request.headers["X-YP-Client-Id"] == "1001000021"
+    assert request.headers["X-YP-App-Version"] == "2.8.13"
+    assert request.headers["pc-version"] == "2.8.13"
+    assert request.headers["pc-os"] == "win"
+    assert json.loads(request.content) == {}
+
+
+@pytest.mark.parametrize(
+    ("result", "expected_vip", "expected_expire"),
+    [
+        (
+            {"usedSpace": 0, "allSpace": 100, "vipLevel": "3", "validDate": "20270619235959"},
+            "3",
+            "20270619235959",
+        ),
+        ({"usedSpace": "0", "allSpace": 100}, None, None),
+    ],
+)
+def test_query_cloud_usage_accepts_optional_usage_fields(
+    result: dict[str, object],
+    expected_vip: str | None,
+    expected_expire: str | None,
+) -> None:
+    client = _bff_client(
+        lambda _r: httpx.Response(200, json={"meta": {"code": "200"}, "result": result})
     )
 
     usage = client.query_cloud_usage("13800138000")
 
-    assert usage.used_bytes == 1024
-    assert usage.total_bytes == 2048
-    assert usage.vip_level == "3"
-    assert usage.expire_time == "20270619235959"
-    assert captured == [
+    assert usage.used_bytes == 0
+    assert usage.total_bytes == 100
+    assert usage.vip_level == expected_vip
+    assert usage.expire_time == expected_expire
+
+
+@pytest.mark.parametrize(
+    ("payload", "match"),
+    [
+        ({"meta": {"code": "200"}}, "missing result"),
+        ({"meta": {"code": "200"}, "result": []}, "missing result"),
+        ({"meta": {"code": "200"}, "result": {}}, "usedSpace is missing"),
         (
-            "QueryCloudUsageInfo",
-            {
-                "phoneNum": "13800138000",
-                "clientId": "1001000021",
+            {"meta": {"code": "200"}, "result": {"usedSpace": -1, "allSpace": 1}},
+            "usedSpace is negative",
+        ),
+        (
+            {"meta": {"code": "200"}, "result": {"usedSpace": "abc", "allSpace": 1}},
+            "usedSpace is not an integer",
+        ),
+        (
+            {"meta": {"code": "200"}, "result": {"usedSpace": 1}},
+            "allSpace is missing",
+        ),
+        (
+            {"meta": {"code": "200"}, "result": {"usedSpace": 1, "allSpace": 0}},
+            "allSpace must be positive",
+        ),
+        (
+            {"meta": {"code": "200"}, "result": {"usedSpace": 1, "allSpace": "abc"}},
+            "allSpace is not an integer",
+        ),
+        ({}, "missing meta"),
+        ({"meta": "oops"}, "missing meta"),
+        ([], "not an object"),
+    ],
+    ids=[
+        "missing-result",
+        "list-result",
+        "missing-used",
+        "negative-used",
+        "non-int-used",
+        "missing-total",
+        "zero-total",
+        "non-int-total",
+        "missing-meta",
+        "non-object-meta",
+        "non-object-body",
+    ],
+)
+def test_query_cloud_usage_rejects_malformed_response(
+    payload: object, match: str
+) -> None:
+    client = _bff_client(lambda _r: httpx.Response(200, json=payload))
+
+    with pytest.raises(WopanResponseError, match=match):
+        client.query_cloud_usage("13800138000")
+
+
+def test_query_cloud_usage_rejects_non_json_response() -> None:
+    client = _bff_client(lambda _r: httpx.Response(200, content=b"not-json"))
+
+    with pytest.raises(WopanResponseError, match="not valid JSON"):
+        client.query_cloud_usage("13800138000")
+
+
+@pytest.mark.parametrize(
+    ("meta", "expected_code", "expected_message"),
+    [
+        ({"code": "400", "message": "参数错误"}, "400", "参数错误"),
+        ({"code": "400"}, "400", "WoPan business error"),
+        ({}, "", "WoPan business error"),
+    ],
+)
+def test_query_cloud_usage_maps_business_error(
+    meta: dict[str, object], expected_code: str, expected_message: str
+) -> None:
+    client = _bff_client(lambda _r: httpx.Response(200, json={"meta": meta}))
+
+    with pytest.raises(WopanBusinessError) as exc_info:
+        client.query_cloud_usage("13800138000")
+
+    assert exc_info.value.code == expected_code
+    assert exc_info.value.message == expected_message
+
+
+@pytest.mark.parametrize(
+    "response",
+    [
+        httpx.Response(200, json={"meta": {"code": "10002404", "message": "用户未登录"}}),
+        httpx.Response(200, json={"meta": {"code": "10002404"}}),
+    ],
+)
+def test_query_cloud_usage_maps_unlogged_business_code_to_auth_error(
+    response: httpx.Response,
+) -> None:
+    client = _bff_client(lambda _r: response)
+
+    with pytest.raises(WopanAuthenticationError):
+        client.query_cloud_usage("13800138000")
+
+
+@pytest.mark.parametrize("status", [401, 403])
+def test_query_cloud_usage_maps_unauthorized_http_status_to_auth_error(status: int) -> None:
+    client = _bff_client(lambda _r: httpx.Response(status))
+
+    with pytest.raises(WopanAuthenticationError):
+        client.query_cloud_usage("13800138000")
+
+
+def test_query_cloud_usage_reraises_server_http_error() -> None:
+    client = _bff_client(lambda _r: httpx.Response(500, json={"meta": {"code": "200"}}))
+
+    with pytest.raises(httpx.HTTPStatusError):
+        client.query_cloud_usage("13800138000")
+
+
+def test_query_cloud_usage_success_log_omits_usage_and_credentials(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    client = _bff_client(
+        lambda _r: httpx.Response(
+            200,
+            json={
+                "meta": {"code": "200"},
+                "result": {"usedSpace": 4321, "allSpace": 8765},
             },
         )
-    ]
+    )
 
-
-def test_query_cloud_usage_rejects_missing_usage_info() -> None:
-    client, _captured = _client_and_captured_params([_success_response({})])
-
-    with pytest.raises(WopanResponseError, match="usageInfo"):
+    with caplog.at_level(logging.INFO, logger=client_module.LOGGER.name):
         client.query_cloud_usage("13800138000")
+
+    messages = " ".join(record.getMessage() for record in caplog.records)
+    assert "wopan.query_cloud_usage.success" in messages
+    for forbidden in (TOKEN, "4321", "8765", "13800138000"):
+        assert forbidden not in messages
+
+
+def test_query_cloud_usage_reraises_transport_error() -> None:
+    def handler(_request: httpx.Request) -> httpx.Response:
+        raise httpx.ConnectError("offline")
+
+    with pytest.raises(httpx.HTTPError):
+        _bff_client(handler).query_cloud_usage("13800138000")
 
 
 def test_create_folder_requires_created_id() -> None:
@@ -270,49 +456,73 @@ def test_rename_file_calls_rename_file_or_directory_with_kind_and_file_type() ->
 
 
 def test_delete_folder_routes_id_to_dir_list() -> None:
-    client, captured = _client_and_captured_params([_success_response("")])
+    captured: list[httpx.Request] = []
 
-    client.delete("folder-1", WopanItemKind.FOLDER)
+    def handler(request: httpx.Request) -> httpx.Response:
+        captured.append(request)
+        return _batch_success_response()
 
-    assert captured == [
-        (
-            "DeleteFile",
-            {
-                "spaceType": "0",
-                "vipLevel": "0",
-                "dirList": ["folder-1"],
-                "fileList": [],
-                "clientId": "1001000021",
-            },
-        )
-    ]
+    _bff_client(handler).delete("folder-1", WopanItemKind.FOLDER)
+
+    assert len(captured) == 1
+    request = captured[0]
+    assert request.method == "POST"
+    assert str(request.url) == "https://panservice.mail.wo.cn/wohome/pass/file/batch/createTask"
+    assert request.headers["X-YP-Access-Token"] == TOKEN
+    assert request.headers["X-YP-Client-Id"] == "1001000021"
+    assert request.headers["X-YP-App-Version"] == "2.8.13"
+    assert request.headers["pc-version"] == "2.8.13"
+    assert request.headers["pc-os"] == "win"
+    assert request.headers["Content-Type"] == "application/json"
+    assert json.loads(request.content) == {
+        "taskType": "DELETE",
+        "sourceSpaceType": "0",
+        "sourceFileIds": [],
+        "sourceDirectoryIds": ["folder-1"],
+        "deviceNo": "1001000021",
+    }
 
 
-def test_move_file_routes_id_to_file_list() -> None:
-    client, captured = _client_and_captured_params([_success_response("")])
+def test_move_file_posts_windows_batch_move_task() -> None:
+    captured: list[httpx.Request] = []
 
-    client.move("file-1", WopanItemKind.FILE, "folder-2")
+    def handler(request: httpx.Request) -> httpx.Response:
+        captured.append(request)
+        return _batch_success_response()
 
-    assert captured == [
-        (
-            "MoveFile",
-            {
-                "targetDirId": "folder-2",
-                "sourceType": "0",
-                "targetType": "0",
-                "dirList": [],
-                "fileList": ["file-1"],
-                "secret": False,
-                "clientId": "1001000021",
-            },
-        )
-    ]
+    _bff_client(handler).move("file-1", WopanItemKind.FILE, "folder-2")
+
+    assert len(captured) == 1
+    request = captured[0]
+    assert request.method == "POST"
+    assert str(request.url) == "https://panservice.mail.wo.cn/wohome/pass/file/batch/createTask"
+    assert request.headers["X-YP-Access-Token"] == TOKEN
+    assert request.headers["X-YP-Client-Id"] == "1001000021"
+    assert request.headers["X-YP-App-Version"] == "2.8.13"
+    assert request.headers["pc-version"] == "2.8.13"
+    assert request.headers["pc-os"] == "win"
+    assert request.headers["Content-Type"] == "application/json"
+    assert json.loads(request.content) == {
+        "taskType": "MOVE",
+        "sourceSpaceType": "0",
+        "sourceFileIds": ["file-1"],
+        "sourceDirectoryIds": [],
+        "deviceNo": "1001000021",
+        "targetSpaceType": "0",
+        "targetDirectoryId": "folder-2",
+        "targetFamilyId": "",
+        "sourceFamilyId": "",
+    }
 
 
 def test_delete_many_sends_one_request_with_dir_and_file_lists() -> None:
-    client, captured = _client_and_captured_params([_success_response("")])
+    captured: list[httpx.Request] = []
 
-    client.delete_many(
+    def handler(request: httpx.Request) -> httpx.Response:
+        captured.append(request)
+        return _batch_success_response()
+
+    _bff_client(handler).delete_many(
         [
             ("folder-1", WopanItemKind.FOLDER),
             ("file-1", WopanItemKind.FILE),
@@ -320,74 +530,752 @@ def test_delete_many_sends_one_request_with_dir_and_file_lists() -> None:
         ]
     )
 
-    assert captured == [
+    assert len(captured) == 1
+    assert json.loads(captured[0].content) == {
+        "taskType": "DELETE",
+        "sourceSpaceType": "0",
+        "sourceFileIds": ["file-1"],
+        "sourceDirectoryIds": ["folder-1", "folder-2"],
+        "deviceNo": "1001000021",
+    }
+
+
+@pytest.mark.parametrize(
+    "overrides",
+    [
+        {},
+        {"failMessage": ""},
+        {"failMessage": "  "},
+        {"wcFileResp": None},
+        {"wcFileResp": []},
+        {
+            "wcFileResp": [
+                {"fid": "fid-1", "name": "report.txt", "size": "12", "fileVersion": 3},
+                {},
+            ]
+        },
+    ],
+    ids=[
+        "minimal-result",
+        "empty-fail-message",
+        "blank-fail-message",
+        "null-wc-file-resp",
+        "empty-wc-file-resp",
+        "populated-wc-file-resp",
+    ],
+)
+def test_delete_many_accepts_completed_batch_task(overrides: dict[str, object]) -> None:
+    _bff_client(lambda _r: _batch_success_response(**overrides)).delete_many(
+        [("file-1", WopanItemKind.FILE)]
+    )
+
+
+@pytest.mark.parametrize(
+    ("overrides", "match"),
+    [
+        ({"success": False, "failMessage": "部分文件删除失败"}, "部分文件删除失败"),
+        ({"failMessage": "部分文件删除失败"}, "部分文件删除失败"),
+        ({"success": False}, "批量任务失败"),
+        ({"finish": False}, "批量任务处理中"),
+    ],
+    ids=["failed-with-message", "success-with-message", "failed-without-message", "not-finished"],
+)
+def test_delete_many_rejects_failed_or_unfinished_batch_task(
+    overrides: dict[str, object], match: str
+) -> None:
+    client = _bff_client(lambda _r: _batch_success_response(**overrides))
+
+    with pytest.raises(WopanResponseError, match=match):
+        client.delete_many([("file-1", WopanItemKind.FILE)])
+
+
+@pytest.mark.parametrize(
+    ("payload", "match"),
+    [
+        ({"meta": {"code": "200"}}, "missing result"),
+        ({"meta": {"code": "200"}, "result": []}, "missing result"),
+        ({"meta": {"code": "200"}, "result": {"finish": True}}, "result.success is not a boolean"),
+        ({"meta": {"code": "200"}, "result": {"success": True}}, "result.finish is not a boolean"),
         (
-            "DeleteFile",
+            {"meta": {"code": "200"}, "result": {"success": 1, "finish": True}},
+            "result.success is not a boolean",
+        ),
+        (
             {
-                "spaceType": "0",
-                "vipLevel": "0",
-                "dirList": ["folder-1", "folder-2"],
-                "fileList": ["file-1"],
-                "clientId": "1001000021",
+                "meta": {"code": "200"},
+                "result": {"success": True, "finish": True, "failMessage": 1},
             },
+            "result.failMessage is not a string",
+        ),
+        (
+            {
+                "meta": {"code": "200"},
+                "result": {"success": True, "finish": True, "wcFileResp": "nope"},
+            },
+            "result.wcFileResp is not a list",
+        ),
+        (
+            {
+                "meta": {"code": "200"},
+                "result": {"success": True, "finish": True, "wcFileResp": [1]},
+            },
+            "result.wcFileResp item is not an object",
+        ),
+        (
+            {
+                "meta": {"code": "200"},
+                "result": {
+                    "success": True,
+                    "finish": True,
+                    "wcFileResp": [{"size": "abc"}],
+                },
+            },
+            "wcFileResp.size is not an integer",
+        ),
+    ],
+    ids=[
+        "missing-result",
+        "list-result",
+        "missing-success",
+        "missing-finish",
+        "non-bool-success",
+        "non-string-fail-message",
+        "non-list-wc-file-resp",
+        "non-object-wc-file-resp-item",
+        "invalid-wc-file-resp-size",
+    ],
+)
+def test_delete_many_rejects_malformed_batch_response(payload: object, match: str) -> None:
+    client = _bff_client(lambda _r: httpx.Response(200, json=payload))
+
+    with pytest.raises(WopanResponseError, match=match):
+        client.delete_many([("file-1", WopanItemKind.FILE)])
+
+
+def test_delete_many_rejects_non_json_batch_response() -> None:
+    client = _bff_client(lambda _r: httpx.Response(200, content=b"not-json"))
+
+    with pytest.raises(WopanResponseError, match="not valid JSON"):
+        client.delete_many([("file-1", WopanItemKind.FILE)])
+
+
+@pytest.mark.parametrize(
+    ("meta", "expected_code", "expected_message"),
+    [
+        ({"code": "400", "message": "参数错误"}, "400", "参数错误"),
+        (
+            {"code": "5057", "message": "其他设备已把当前目录设为同步盘"},
+            "5057",
+            "其他设备已把当前目录设为同步盘",
+        ),
+        ({"code": "400"}, "400", "WoPan business error"),
+    ],
+)
+def test_delete_many_maps_batch_business_error(
+    meta: dict[str, object], expected_code: str, expected_message: str
+) -> None:
+    client = _bff_client(lambda _r: httpx.Response(200, json={"meta": meta}))
+
+    with pytest.raises(WopanBusinessError) as exc_info:
+        client.delete_many([("file-1", WopanItemKind.FILE)])
+
+    assert exc_info.value.code == expected_code
+    assert exc_info.value.message == expected_message
+
+
+@pytest.mark.parametrize(
+    "response",
+    [
+        httpx.Response(200, json={"meta": {"code": "10002404", "message": "用户未登录"}}),
+        httpx.Response(200, json={"meta": {"code": "10002404"}}),
+    ],
+)
+def test_delete_many_maps_unlogged_code_to_auth_error(response: httpx.Response) -> None:
+    client = _bff_client(lambda _r: response)
+
+    with pytest.raises(WopanAuthenticationError):
+        client.delete_many([("file-1", WopanItemKind.FILE)])
+
+
+@pytest.mark.parametrize("status", [401, 403])
+def test_delete_many_maps_unauthorized_http_status_to_auth_error(status: int) -> None:
+    client = _bff_client(lambda _r: httpx.Response(status))
+
+    with pytest.raises(WopanAuthenticationError):
+        client.delete_many([("file-1", WopanItemKind.FILE)])
+
+
+def test_delete_many_reraises_server_http_error() -> None:
+    client = _bff_client(lambda _r: httpx.Response(500, json={"meta": {"code": "200"}}))
+
+    with pytest.raises(httpx.HTTPStatusError):
+        client.delete_many([("file-1", WopanItemKind.FILE)])
+
+
+def test_delete_many_reraises_transport_error() -> None:
+    def handler(_request: httpx.Request) -> httpx.Response:
+        raise httpx.ConnectError("offline")
+
+    with pytest.raises(httpx.HTTPError):
+        _bff_client(handler).delete_many([("file-1", WopanItemKind.FILE)])
+
+
+def test_delete_many_logs_omit_credentials_and_item_ids(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    client = _bff_client(lambda _r: _batch_success_response())
+
+    with caplog.at_level(logging.INFO, logger=client_module.LOGGER.name):
+        client.delete_many(
+            [
+                ("secret-folder-id", WopanItemKind.FOLDER),
+                ("secret-file-id", WopanItemKind.FILE),
+            ]
         )
-    ]
+
+    messages = " ".join(record.getMessage() for record in caplog.records)
+    assert "wopan.delete_many.success" in messages
+    assert "wopan.batch_task.success" in messages
+    for forbidden in (TOKEN, "secret-folder-id", "secret-file-id"):
+        assert forbidden not in messages
 
 
-def test_move_many_sends_one_request_with_dir_and_file_lists() -> None:
-    client, captured = _client_and_captured_params([_success_response("")])
+def test_delete_many_failure_log_omits_server_message(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    client = _bff_client(
+        lambda _r: _batch_success_response(success=False, failMessage="secret fail detail")
+    )
 
-    client.move_many(
+    with caplog.at_level(logging.INFO, logger=client_module.LOGGER.name):
+        with pytest.raises(WopanResponseError, match="secret fail detail"):
+            client.delete_many([("secret-file-id", WopanItemKind.FILE)])
+
+    messages = " ".join(record.getMessage() for record in caplog.records)
+    assert "wopan.batch_task.failed" in messages
+    for forbidden in (TOKEN, "secret-file-id", "secret fail detail"):
+        assert forbidden not in messages
+
+
+def test_move_many_sends_one_batch_move_request_with_target_fields() -> None:
+    captured: list[httpx.Request] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        captured.append(request)
+        return _batch_success_response()
+
+    _bff_client(handler).move_many(
         [("file-1", WopanItemKind.FILE), ("folder-1", WopanItemKind.FOLDER)],
         "folder-2",
     )
 
-    assert captured == [
+    assert len(captured) == 1
+    assert json.loads(captured[0].content) == {
+        "taskType": "MOVE",
+        "sourceSpaceType": "0",
+        "sourceFileIds": ["file-1"],
+        "sourceDirectoryIds": ["folder-1"],
+        "deviceNo": "1001000021",
+        "targetSpaceType": "0",
+        "targetDirectoryId": "folder-2",
+        "targetFamilyId": "",
+        "sourceFamilyId": "",
+    }
+
+
+@pytest.mark.parametrize(
+    "overrides",
+    [
+        {},
+        {"failMessage": ""},
+        {"wcFileResp": None},
+        {
+            "wcFileResp": [
+                {"fid": "fid-1", "name": "report.txt", "size": "12", "fileVersion": 3},
+            ]
+        },
+    ],
+    ids=[
+        "minimal-result",
+        "empty-fail-message",
+        "null-wc-file-resp",
+        "populated-wc-file-resp",
+    ],
+)
+def test_move_many_accepts_completed_batch_task(overrides: dict[str, object]) -> None:
+    _bff_client(lambda _r: _batch_success_response(**overrides)).move_many(
+        [("file-1", WopanItemKind.FILE)], "folder-2"
+    )
+
+
+@pytest.mark.parametrize(
+    ("overrides", "match"),
+    [
+        ({"success": False, "failMessage": "部分文件移动失败"}, "部分文件移动失败"),
+        ({"failMessage": "部分文件移动失败"}, "部分文件移动失败"),
+        ({"success": False}, "批量任务失败"),
+        ({"finish": False}, "批量任务处理中"),
+    ],
+    ids=[
+        "failed-with-message",
+        "success-with-message",
+        "failed-without-message",
+        "not-finished",
+    ],
+)
+def test_move_many_rejects_failed_or_unfinished_batch_task(
+    overrides: dict[str, object], match: str
+) -> None:
+    client = _bff_client(lambda _r: _batch_success_response(**overrides))
+
+    with pytest.raises(WopanResponseError, match=match):
+        client.move_many([("file-1", WopanItemKind.FILE)], "folder-2")
+
+
+@pytest.mark.parametrize(
+    ("payload", "match"),
+    [
+        ({"meta": {"code": "200"}}, "missing result"),
+        ({"meta": {"code": "200"}, "result": []}, "missing result"),
+        ({"meta": {"code": "200"}, "result": {"finish": True}}, "result.success is not a boolean"),
+        ({"meta": {"code": "200"}, "result": {"success": True}}, "result.finish is not a boolean"),
         (
-            "MoveFile",
             {
-                "targetDirId": "folder-2",
-                "sourceType": "0",
-                "targetType": "0",
-                "dirList": ["folder-1"],
-                "fileList": ["file-1"],
-                "secret": False,
-                "clientId": "1001000021",
+                "meta": {"code": "200"},
+                "result": {"success": True, "finish": True, "failMessage": 1},
             },
+            "result.failMessage is not a string",
+        ),
+        (
+            {
+                "meta": {"code": "200"},
+                "result": {"success": True, "finish": True, "wcFileResp": "nope"},
+            },
+            "result.wcFileResp is not a list",
+        ),
+        (
+            {
+                "meta": {"code": "200"},
+                "result": {"success": True, "finish": True, "wcFileResp": [1]},
+            },
+            "result.wcFileResp item is not an object",
+        ),
+        (
+            {
+                "meta": {"code": "200"},
+                "result": {
+                    "success": True,
+                    "finish": True,
+                    "wcFileResp": [{"size": "abc"}],
+                },
+            },
+            "wcFileResp.size is not an integer",
+        ),
+    ],
+    ids=[
+        "missing-result",
+        "list-result",
+        "missing-success",
+        "missing-finish",
+        "non-string-fail-message",
+        "non-list-wc-file-resp",
+        "non-object-wc-file-resp-item",
+        "invalid-wc-file-resp-size",
+    ],
+)
+def test_move_many_rejects_malformed_batch_response(payload: object, match: str) -> None:
+    client = _bff_client(lambda _r: httpx.Response(200, json=payload))
+
+    with pytest.raises(WopanResponseError, match=match):
+        client.move_many([("file-1", WopanItemKind.FILE)], "folder-2")
+
+
+def test_move_many_rejects_non_json_batch_response() -> None:
+    client = _bff_client(lambda _r: httpx.Response(200, content=b"not-json"))
+
+    with pytest.raises(WopanResponseError, match="not valid JSON"):
+        client.move_many([("file-1", WopanItemKind.FILE)], "folder-2")
+
+
+@pytest.mark.parametrize(
+    ("meta", "expected_code", "expected_message"),
+    [
+        ({"code": "400", "message": "参数错误"}, "400", "参数错误"),
+        (
+            {"code": "5057", "message": "其他设备已把当前目录设为同步盘"},
+            "5057",
+            "其他设备已把当前目录设为同步盘",
+        ),
+    ],
+)
+def test_move_many_maps_batch_business_error(
+    meta: dict[str, object], expected_code: str, expected_message: str
+) -> None:
+    client = _bff_client(lambda _r: httpx.Response(200, json={"meta": meta}))
+
+    with pytest.raises(WopanBusinessError) as exc_info:
+        client.move_many([("file-1", WopanItemKind.FILE)], "folder-2")
+
+    assert exc_info.value.code == expected_code
+    assert exc_info.value.message == expected_message
+
+
+@pytest.mark.parametrize(
+    "response",
+    [
+        httpx.Response(200, json={"meta": {"code": "10002404", "message": "用户未登录"}}),
+        httpx.Response(401),
+        httpx.Response(403),
+    ],
+    ids=["unlogged-code", "http-401", "http-403"],
+)
+def test_move_many_maps_auth_failure(response: httpx.Response) -> None:
+    client = _bff_client(lambda _r: response)
+
+    with pytest.raises(WopanAuthenticationError):
+        client.move_many([("file-1", WopanItemKind.FILE)], "folder-2")
+
+
+def test_move_many_reraises_server_http_error() -> None:
+    client = _bff_client(lambda _r: httpx.Response(500, json={"meta": {"code": "200"}}))
+
+    with pytest.raises(httpx.HTTPStatusError):
+        client.move_many([("file-1", WopanItemKind.FILE)], "folder-2")
+
+
+def test_move_many_reraises_transport_error() -> None:
+    def handler(_request: httpx.Request) -> httpx.Response:
+        raise httpx.ConnectError("offline")
+
+    with pytest.raises(httpx.HTTPError):
+        _bff_client(handler).move_many([("file-1", WopanItemKind.FILE)], "folder-2")
+
+
+def test_move_many_logs_omit_credentials_and_item_ids(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    client = _bff_client(lambda _r: _batch_success_response())
+
+    with caplog.at_level(logging.INFO, logger=client_module.LOGGER.name):
+        client.move_many(
+            [
+                ("secret-folder-id", WopanItemKind.FOLDER),
+                ("secret-file-id", WopanItemKind.FILE),
+            ],
+            "folder-2",
         )
-    ]
+
+    messages = " ".join(record.getMessage() for record in caplog.records)
+    assert "wopan.move_many.success" in messages
+    assert "wopan.batch_task.success" in messages
+    for forbidden in (TOKEN, "secret-folder-id", "secret-file-id"):
+        assert forbidden not in messages
 
 
-def test_copy_many_sends_one_request_with_dir_and_file_lists() -> None:
-    client, captured = _client_and_captured_params([_success_response("")])
+def test_move_many_failure_log_omits_server_message(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    client = _bff_client(
+        lambda _r: _batch_success_response(success=False, failMessage="secret fail detail")
+    )
 
-    client.copy_many(
+    with caplog.at_level(logging.INFO, logger=client_module.LOGGER.name):
+        with pytest.raises(WopanResponseError, match="secret fail detail"):
+            client.move_many([("secret-file-id", WopanItemKind.FILE)], "folder-2")
+
+    messages = " ".join(record.getMessage() for record in caplog.records)
+    assert "wopan.batch_task.failed" in messages
+    for forbidden in (TOKEN, "secret-file-id", "secret fail detail"):
+        assert forbidden not in messages
+
+
+def test_copy_file_posts_windows_batch_copy_task() -> None:
+    captured: list[httpx.Request] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        captured.append(request)
+        return _batch_success_response()
+
+    _bff_client(handler).copy("file-1", WopanItemKind.FILE, "folder-2")
+
+    assert len(captured) == 1
+    request = captured[0]
+    assert request.method == "POST"
+    assert str(request.url) == "https://panservice.mail.wo.cn/wohome/pass/file/batch/createTask"
+    assert request.headers["X-YP-Access-Token"] == TOKEN
+    assert request.headers["X-YP-Client-Id"] == "1001000021"
+    assert request.headers["X-YP-App-Version"] == "2.8.13"
+    assert request.headers["pc-version"] == "2.8.13"
+    assert request.headers["pc-os"] == "win"
+    assert request.headers["Content-Type"] == "application/json"
+    assert json.loads(request.content) == {
+        "taskType": "COPY",
+        "sourceSpaceType": "0",
+        "sourceFileIds": ["file-1"],
+        "sourceDirectoryIds": [],
+        "deviceNo": "1001000021",
+        "targetSpaceType": "0",
+        "targetDirectoryId": "folder-2",
+        "targetFamilyId": "",
+        "sourceFamilyId": "",
+    }
+
+
+def test_copy_many_sends_one_batch_copy_request_with_target_fields() -> None:
+    captured: list[httpx.Request] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        captured.append(request)
+        return _batch_success_response()
+
+    _bff_client(handler).copy_many(
         [("file-1", WopanItemKind.FILE), ("folder-1", WopanItemKind.FOLDER)],
         "folder-2",
     )
 
-    assert captured == [
+    assert len(captured) == 1
+    request = captured[0]
+    assert request.method == "POST"
+    assert str(request.url) == "https://panservice.mail.wo.cn/wohome/pass/file/batch/createTask"
+    assert request.headers["X-YP-Access-Token"] == TOKEN
+    assert request.headers["X-YP-Client-Id"] == "1001000021"
+    assert request.headers["X-YP-App-Version"] == "2.8.13"
+    assert request.headers["pc-version"] == "2.8.13"
+    assert request.headers["pc-os"] == "win"
+    assert json.loads(request.content) == {
+        "taskType": "COPY",
+        "sourceSpaceType": "0",
+        "sourceFileIds": ["file-1"],
+        "sourceDirectoryIds": ["folder-1"],
+        "deviceNo": "1001000021",
+        "targetSpaceType": "0",
+        "targetDirectoryId": "folder-2",
+        "targetFamilyId": "",
+        "sourceFamilyId": "",
+    }
+
+
+@pytest.mark.parametrize(
+    "overrides",
+    [
+        {},
+        {"failMessage": ""},
+        {"failMessage": "  "},
+        {"wcFileResp": None},
+        {"wcFileResp": []},
+        {
+            "wcFileResp": [
+                {"fid": "fid-1", "name": "report.txt", "size": "12", "fileVersion": 3},
+                {},
+            ]
+        },
+    ],
+    ids=[
+        "minimal-result",
+        "empty-fail-message",
+        "blank-fail-message",
+        "null-wc-file-resp",
+        "empty-wc-file-resp",
+        "populated-wc-file-resp",
+    ],
+)
+def test_copy_many_accepts_completed_batch_task(overrides: dict[str, object]) -> None:
+    _bff_client(lambda _r: _batch_success_response(**overrides)).copy_many(
+        [("file-1", WopanItemKind.FILE)], "folder-2"
+    )
+
+
+@pytest.mark.parametrize(
+    ("overrides", "match"),
+    [
+        ({"success": False, "failMessage": "部分文件复制失败"}, "部分文件复制失败"),
+        ({"failMessage": "部分文件复制失败"}, "部分文件复制失败"),
+        ({"success": False}, "批量任务失败"),
+        ({"finish": False}, "批量任务处理中"),
+    ],
+    ids=["failed-with-message", "success-with-message", "failed-without-message", "not-finished"],
+)
+def test_copy_many_rejects_failed_or_unfinished_batch_task(
+    overrides: dict[str, object], match: str
+) -> None:
+    client = _bff_client(lambda _r: _batch_success_response(**overrides))
+
+    with pytest.raises(WopanResponseError, match=match):
+        client.copy_many([("file-1", WopanItemKind.FILE)], "folder-2")
+
+
+@pytest.mark.parametrize(
+    ("payload", "match"),
+    [
+        ({"meta": {"code": "200"}}, "missing result"),
+        ({"meta": {"code": "200"}, "result": []}, "missing result"),
+        ({"meta": {"code": "200"}, "result": {"finish": True}}, "result.success is not a boolean"),
+        ({"meta": {"code": "200"}, "result": {"success": True}}, "result.finish is not a boolean"),
         (
-            "CopyFile",
             {
-                "targetDirId": "folder-2",
-                "sourceType": "0",
-                "targetType": "0",
-                "dirList": ["folder-1"],
-                "fileList": ["file-1"],
-                "secret": False,
-                "clientId": "1001000021",
+                "meta": {"code": "200"},
+                "result": {"success": 1, "finish": True},
             },
+            "result.success is not a boolean",
+        ),
+        (
+            {
+                "meta": {"code": "200"},
+                "result": {"success": True, "finish": True, "failMessage": 1},
+            },
+            "result.failMessage is not a string",
+        ),
+        (
+            {
+                "meta": {"code": "200"},
+                "result": {"success": True, "finish": True, "wcFileResp": "nope"},
+            },
+            "result.wcFileResp is not a list",
+        ),
+        (
+            {
+                "meta": {"code": "200"},
+                "result": {"success": True, "finish": True, "wcFileResp": [1]},
+            },
+            "result.wcFileResp item is not an object",
+        ),
+        (
+            {
+                "meta": {"code": "200"},
+                "result": {
+                    "success": True,
+                    "finish": True,
+                    "wcFileResp": [{"size": "abc"}],
+                },
+            },
+            "wcFileResp.size is not an integer",
+        ),
+    ],
+    ids=[
+        "missing-result",
+        "list-result",
+        "missing-success",
+        "missing-finish",
+        "non-bool-success",
+        "non-string-fail-message",
+        "non-list-wc-file-resp",
+        "non-object-wc-file-resp-item",
+        "invalid-wc-file-resp-size",
+    ],
+)
+def test_copy_many_rejects_malformed_batch_response(payload: object, match: str) -> None:
+    client = _bff_client(lambda _r: httpx.Response(200, json=payload))
+
+    with pytest.raises(WopanResponseError, match=match):
+        client.copy_many([("file-1", WopanItemKind.FILE)], "folder-2")
+
+
+def test_copy_many_rejects_non_json_batch_response() -> None:
+    client = _bff_client(lambda _r: httpx.Response(200, content=b"not-json"))
+
+    with pytest.raises(WopanResponseError, match="not valid JSON"):
+        client.copy_many([("file-1", WopanItemKind.FILE)], "folder-2")
+
+
+@pytest.mark.parametrize(
+    ("meta", "expected_code", "expected_message"),
+    [
+        ({"code": "400", "message": "参数错误"}, "400", "参数错误"),
+        (
+            {"code": "5057", "message": "当前目录已被其他设备设为同步盘"},
+            "5057",
+            "当前目录已被其他设备设为同步盘",
+        ),
+    ],
+)
+def test_copy_many_maps_batch_business_error(
+    meta: dict[str, object], expected_code: str, expected_message: str
+) -> None:
+    client = _bff_client(lambda _r: httpx.Response(200, json={"meta": meta}))
+
+    with pytest.raises(WopanBusinessError) as exc_info:
+        client.copy_many([("file-1", WopanItemKind.FILE)], "folder-2")
+
+    assert exc_info.value.code == expected_code
+    assert exc_info.value.message == expected_message
+
+
+@pytest.mark.parametrize(
+    "response",
+    [
+        httpx.Response(200, json={"meta": {"code": "10002404", "message": "用户未登录"}}),
+        httpx.Response(401),
+        httpx.Response(403),
+    ],
+    ids=["unlogged-code", "http-401", "http-403"],
+)
+def test_copy_many_maps_auth_failure(response: httpx.Response) -> None:
+    client = _bff_client(lambda _r: response)
+
+    with pytest.raises(WopanAuthenticationError):
+        client.copy_many([("file-1", WopanItemKind.FILE)], "folder-2")
+
+
+def test_copy_many_reraises_server_http_error() -> None:
+    client = _bff_client(lambda _r: httpx.Response(500, json={"meta": {"code": "200"}}))
+
+    with pytest.raises(httpx.HTTPStatusError):
+        client.copy_many([("file-1", WopanItemKind.FILE)], "folder-2")
+
+
+def test_copy_many_reraises_transport_error() -> None:
+    def handler(_request: httpx.Request) -> httpx.Response:
+        raise httpx.ConnectError("offline")
+
+    with pytest.raises(httpx.HTTPError):
+        _bff_client(handler).copy_many([("file-1", WopanItemKind.FILE)], "folder-2")
+
+
+def test_copy_many_logs_omit_credentials_and_item_ids(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    client = _bff_client(lambda _r: _batch_success_response())
+
+    with caplog.at_level(logging.INFO, logger=client_module.LOGGER.name):
+        client.copy_many(
+            [
+                ("secret-folder-id", WopanItemKind.FOLDER),
+                ("secret-file-id", WopanItemKind.FILE),
+            ],
+            "folder-2",
         )
-    ]
+
+    messages = " ".join(record.getMessage() for record in caplog.records)
+    assert "wopan.copy_many.success" in messages
+    assert "wopan.batch_task.success" in messages
+    for forbidden in (TOKEN, "secret-folder-id", "secret-file-id"):
+        assert forbidden not in messages
+
+
+def test_copy_many_failure_log_omits_server_message(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    client = _bff_client(
+        lambda _r: _batch_success_response(success=False, failMessage="secret fail detail")
+    )
+
+    with caplog.at_level(logging.INFO, logger=client_module.LOGGER.name):
+        with pytest.raises(WopanResponseError, match="secret fail detail"):
+            client.copy_many([("secret-file-id", WopanItemKind.FILE)], "folder-2")
+
+    messages = " ".join(record.getMessage() for record in caplog.records)
+    assert "wopan.batch_task.failed" in messages
+    for forbidden in (TOKEN, "secret-file-id", "secret fail detail"):
+        assert forbidden not in messages
 
 
 def test_search_files_sends_request_and_maps_items() -> None:
+    captured_headers: list[httpx.Headers] = []
     client, captured = _client_and_captured_params(
         [
             _success_response(
                 {
-                    "personalResult": [
+                    "result": [
                         {
                             "id": "file-1",
                             "fileName": "report.txt",
@@ -404,26 +1292,31 @@ def test_search_files_sends_request_and_maps_items() -> None:
                             "type": "0",
                         },
                     ],
-                    "familyResult": [],
+                    "dirNumber": 0,
+                    "total": 2,
                 }
             )
-        ]
+        ],
+        captured_headers=captured_headers,
     )
 
     items = client.search_files("report", page_no=2, page_size=10)
 
     assert captured == [
         (
-            "SearchFile",
+            "SearchFileV3",
             {
-                "searchType": "2",
+                "searchType": "0",
                 "keyWord": "report",
                 "pageNo": 2,
                 "pageSize": 10,
+                "sortRule": 0,
+                "dirNumber": 0,
                 "clientId": "1001000021",
             },
         )
     ]
+    assert captured_headers[0]["platform"] == "4"
     assert [item.name for item in items] == ["report.txt", "docs"]
     assert [item.kind for item in items] == [
         WopanItemKind.FILE,
@@ -436,19 +1329,26 @@ def test_search_files_sends_request_and_maps_items() -> None:
     assert items[0].updated_at is None
 
 
-def test_search_files_returns_empty_list_without_personal_result() -> None:
-    client, captured = _client_and_captured_params([_success_response({})])
+@pytest.mark.parametrize(
+    "data",
+    [
+        {},
+        {"result": [], "dirNumber": 0, "total": 0},
+    ],
+)
+def test_search_files_returns_empty_list_without_results(data: dict[str, object]) -> None:
+    client, captured = _client_and_captured_params([_success_response(data)])
 
     items = client.search_files("nothing")
 
     assert items == []
-    assert captured[0][0] == "SearchFile"
+    assert captured[0][0] == "SearchFileV3"
 
 
-def test_search_files_rejects_non_list_personal_result() -> None:
-    client, _captured = _client_and_captured_params([_success_response({"personalResult": "nope"})])
+def test_search_files_rejects_non_list_result() -> None:
+    client, _captured = _client_and_captured_params([_success_response({"result": "nope"})])
 
-    with pytest.raises(WopanResponseError, match="personalResult is not a list"):
+    with pytest.raises(WopanResponseError, match="result is not a list"):
         client.search_files("kw")
 
 
@@ -457,12 +1357,14 @@ def test_search_files_rejects_non_list_personal_result() -> None:
     [
         ({"fileName": "a.txt", "type": "1"}, "missing id"),
         ({"id": "file-1", "type": "1"}, "missing fileName"),
+        (
+            {"id": "file-1", "fileName": "a.txt", "type": "1", "fileSize": "bad"},
+            "fileSize is not an integer",
+        ),
     ],
 )
 def test_search_files_rejects_malformed_items(raw_item: dict[str, object], match: str) -> None:
-    client, _captured = _client_and_captured_params(
-        [_success_response({"personalResult": [raw_item]})]
-    )
+    client, _captured = _client_and_captured_params([_success_response({"result": [raw_item]})])
 
     with pytest.raises(WopanResponseError, match=match):
         client.search_files("kw")
@@ -470,7 +1372,7 @@ def test_search_files_rejects_malformed_items(raw_item: dict[str, object], match
 
 def test_search_files_rejects_non_dict_item() -> None:
     client, _captured = _client_and_captured_params(
-        [_success_response({"personalResult": ["str-item"]})]
+        [_success_response({"result": ["str-item"]})]
     )
 
     with pytest.raises(WopanResponseError, match="item is not an object"):
@@ -482,7 +1384,7 @@ def test_search_files_falls_back_to_size_field() -> None:
         [
             _success_response(
                 {
-                    "personalResult": [
+                    "result": [
                         {"id": "file-1", "fileName": "a.txt", "type": "1", "size": 4096}
                     ]
                 }
@@ -493,6 +1395,190 @@ def test_search_files_falls_back_to_size_field() -> None:
     items = client.search_files("a")
 
     assert items[0].size == 4096
+
+
+def test_search_files_maps_business_error() -> None:
+    client, _captured = _client_and_captured_params([_rsp_code_response("1000", {})])
+
+    with pytest.raises(WopanBusinessError) as exc_info:
+        client.search_files("kw")
+
+    assert exc_info.value.code == "1000"
+
+
+def test_search_files_maps_login_expired() -> None:
+    client, _captured = _client_and_captured_params([_rsp_code_response("1001", {})])
+
+    with pytest.raises(WopanAuthenticationError):
+        client.search_files("kw")
+
+
+@pytest.mark.parametrize("status", [401, 500])
+def test_search_files_reraises_http_error(status: int) -> None:
+    client, _captured = _client_and_captured_params([httpx.Response(status)])
+
+    with pytest.raises(httpx.HTTPStatusError):
+        client.search_files("kw")
+
+
+def test_dispatch_wohome_extra_headers_preserve_reserved_headers() -> None:
+    captured_headers: list[httpx.Headers] = []
+    client, _captured = _client_and_captured_params(
+        [_success_response({"result": []})], captured_headers=captured_headers
+    )
+
+    data = client._dispatch_wohome(
+        "SearchFileV3",
+        {"searchType": "0"},
+        extra_headers={
+            "Content-Type": "text/plain",
+            "content-type": "application/x-www-form-urlencoded",
+            "Accesstoken": "bad-token",
+            "accesstoken": "bad-token-2",
+            "platform": "4",
+            "X-Trace": "kept",
+        },
+    )
+
+    assert data == {"result": []}
+    assert captured_headers[0]["Content-Type"] == "application/json"
+    assert captured_headers[0]["Accesstoken"] == TOKEN
+    assert captured_headers[0]["platform"] == "4"
+    assert captured_headers[0]["X-Trace"] == "kept"
+
+
+def test_search_files_reuses_dir_number_cursor_for_next_page() -> None:
+    client, captured = _client_and_captured_params(
+        [
+            _success_response(
+                {"result": [{"id": "file-1", "fileName": "a.txt"}], "dirNumber": 7}
+            ),
+            _success_response(
+                {"result": [{"id": "file-2", "fileName": "b.txt"}], "dirNumber": 9}
+            ),
+            _success_response(
+                {"result": [{"id": "file-3", "fileName": "c.txt"}], "dirNumber": 11}
+            ),
+        ]
+    )
+
+    first = client.search_files("kw")
+    second = client.search_files("kw", page_no=2)
+    third = client.search_files("kw", page_no=3)
+
+    assert [param["dirNumber"] for _, param in captured] == [0, 7, 9]
+    assert [param["pageNo"] for _, param in captured] == [1, 2, 3]
+    assert [item.item_id for item in first + second + third] == [
+        "file-1",
+        "file-2",
+        "file-3",
+    ]
+
+
+def test_search_files_resets_and_isolates_dir_number_cursors() -> None:
+    client, captured = _client_and_captured_params(
+        [
+            _success_response({"result": [], "dirNumber": 10}),
+            _success_response({"result": [], "dirNumber": 20}),
+            _success_response({"result": [], "dirNumber": 30}),
+            _success_response({"result": [], "dirNumber": 40}),
+            _success_response({"result": [], "dirNumber": 50}),
+            _success_response({"result": [], "dirNumber": 60}),
+        ]
+    )
+
+    client.search_files("alpha")
+    client.search_files("beta")
+    client.search_files("alpha", page_no=2)
+    client.search_files("beta", page_no=2)
+    client.search_files("alpha")
+    client.search_files("alpha", page_no=2)
+
+    assert [param["dirNumber"] for _, param in captured] == [0, 0, 10, 20, 0, 50]
+
+
+def test_search_files_isolation_by_page_size() -> None:
+    client, captured = _client_and_captured_params(
+        [
+            _success_response({"result": [], "dirNumber": 7}),
+            _success_response({"result": [], "dirNumber": 9}),
+            _success_response({"result": [], "dirNumber": 11}),
+        ]
+    )
+
+    client.search_files("kw")
+    client.search_files("kw", page_no=2, page_size=25)
+    client.search_files("kw", page_no=2)
+
+    assert [param["dirNumber"] for _, param in captured] == [0, 0, 7]
+
+
+def test_search_files_defaults_dir_number_for_non_consecutive_page() -> None:
+    client, captured = _client_and_captured_params(
+        [
+            _success_response({"result": [], "dirNumber": 7}),
+            _success_response({"result": [], "dirNumber": 9}),
+            _success_response({"result": [], "dirNumber": 11}),
+        ]
+    )
+
+    client.search_files("kw", page_no=2)
+    client.search_files("kw", page_no=4)
+    client.search_files("kw", page_no=5)
+
+    assert [param["dirNumber"] for _, param in captured] == [0, 0, 9]
+
+
+@pytest.mark.parametrize(
+    "data",
+    [
+        {"result": []},
+        {"result": [], "dirNumber": "7"},
+        {"result": [], "dirNumber": None},
+        {"result": [], "dirNumber": -1},
+        {"result": [], "dirNumber": True},
+        {"result": [], "dirNumber": 1.5},
+    ],
+)
+def test_search_files_handles_invalid_dir_number(data: dict[str, object]) -> None:
+    client, captured = _client_and_captured_params(
+        [
+            _success_response(data),
+            _success_response(
+                {"result": [{"id": "file-1", "fileName": "a.txt"}], "dirNumber": 0}
+            ),
+        ]
+    )
+
+    assert client.search_files("kw") == []
+    items = client.search_files("kw", page_no=2)
+
+    assert [item.item_id for item in items] == ["file-1"]
+    assert captured[0][1]["dirNumber"] == 0
+    assert captured[1][1]["dirNumber"] == 0
+
+
+def test_search_files_cursor_cache_evicts_oldest_entry() -> None:
+    limit = client_module.SEARCH_CURSOR_CACHE_LIMIT
+    responses = [
+        _success_response({"result": [], "dirNumber": index + 1})
+        for index in range(limit + 1)
+    ]
+    responses.extend(
+        [
+            _success_response({"result": []}),
+            _success_response({"result": []}),
+        ]
+    )
+    client, captured = _client_and_captured_params(responses)
+
+    for index in range(limit + 1):
+        client.search_files(f"kw-{index}")
+    client.search_files("kw-0", page_no=2)
+    client.search_files(f"kw-{limit}", page_no=2)
+
+    assert captured[limit + 1][1]["dirNumber"] == 0
+    assert captured[limit + 2][1]["dirNumber"] == limit + 1
 
 
 def test_get_directory_path_sends_request_and_orders_root_first() -> None:
@@ -1272,6 +2358,7 @@ def test_get_download_info_rejects_malformed_response(data: object, match: str) 
             lambda client: client.copy_many([("item-1", WopanItemKind.FILE)], ""),
             "target_parent_id",
         ),
+        (lambda client: client.copy_many([], ""), "target_parent_id"),
         (
             lambda client: client.copy_many([("", WopanItemKind.FILE)], "0"),
             "item_id",

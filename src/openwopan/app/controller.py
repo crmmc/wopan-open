@@ -10,7 +10,6 @@ from openwopan.app.bootstrap import AppDependencies
 from openwopan.app.file_browser import FileBrowserBackend
 from openwopan.auth.session import AuthSession
 from openwopan.auth.web_login import RestoredWebLogin, WebLoginError, WebLoginResult
-from openwopan.ui.main_window import MainWindow
 
 LOGGER = logging.getLogger(__name__)
 
@@ -27,6 +26,20 @@ class DialogFinishedSignal(Protocol):
 
     def connect(self, slot: Callable[[int], None]) -> object:
         """Connect a dialog-finished callback."""
+
+
+class VoidSignal(Protocol):
+    """Minimal parameterless Qt signal surface used by orchestration."""
+
+    def connect(self, slot: Callable[[], None]) -> object:
+        """Connect a parameterless callback."""
+
+
+class LoginRequiredSignal(Protocol):
+    """Minimal Qt signal surface carrying a login-required message."""
+
+    def connect(self, slot: Callable[[str], None]) -> object:
+        """Connect a login-required callback."""
 
 
 class LoginWindowBoundary(Protocol):
@@ -57,6 +70,38 @@ class LoginWindowBoundary(Protocol):
         """Activate the login window."""
 
 
+class MainWindowBoundary(Protocol):
+    """Main-window methods and signals used by app orchestration."""
+
+    login_required: LoginRequiredSignal
+    logout_requested: VoidSignal
+    close_started: VoidSignal
+
+    def show(self) -> None:
+        """Show the main window."""
+
+    def hide(self) -> None:
+        """Hide the main window."""
+
+    def set_auth_session(self, session: AuthSession) -> None:
+        """Attach the authenticated session summary."""
+
+    def set_file_browser(self, file_browser: FileBrowserBackend) -> None:
+        """Attach the authenticated file browser backend."""
+
+    def auth_session(self) -> AuthSession | None:
+        """Return the current safe session summary."""
+
+    def detach_file_browser(self) -> None:
+        """Drop the authenticated backend and return to the login state."""
+
+    def clear_auth_session(self) -> None:
+        """Clear the authenticated session summary."""
+
+    def isVisible(self) -> bool:
+        """Whether the main window is currently visible."""
+
+
 class ControllerOperationWorker(QObject):
     """Run one blocking controller operation outside the GUI thread."""
 
@@ -71,6 +116,9 @@ class ControllerOperationWorker(QObject):
         # the terminal signals stay parameterless and the connections can remain
         # bound GUI-thread methods (see qt-threading contract 1).
         self.origin_window: object | None = None
+        # None for manually constructed workers in tests; real launches stamp
+        # the controller session generation so late results can be dropped.
+        self.session_generation: int | None = None
 
     def run(self) -> None:
         """Run the operation and emit exactly one terminal signal."""
@@ -95,7 +143,7 @@ class ApplicationController(QObject):
     def __init__(
         self,
         dependencies: AppDependencies,
-        main_window: MainWindow,
+        main_window: MainWindowBoundary,
         login_window_factory: Callable[[], LoginWindowBoundary],
         quit_application: Callable[[], None] = _noop_quit,
     ) -> None:
@@ -109,12 +157,29 @@ class ApplicationController(QObject):
         self._restore_worker: ControllerOperationWorker | None = None
         self._login_thread: QThread | None = None
         self._login_worker: ControllerOperationWorker | None = None
+        self._session_generation = 0
+        self._accepting = True
         self._main_window.login_required.connect(self.prompt_login)
         self._main_window.logout_requested.connect(self.logout)
+        self._main_window.close_started.connect(self.stop_accepting)
+
+    def stop_accepting(self) -> None:
+        """Closing token: reject new commands and drop stale in-flight results."""
+        if not self._accepting:
+            return
+        self._accepting = False
+        self._session_generation += 1
+        LOGGER.info("controller.stop_accepting")
 
     def start(self) -> None:
         """Start the app by restoring a persisted login or opening the login window."""
+        if not self._accepting:
+            LOGGER.debug("controller.start.rejected_closing")
+            return
         LOGGER.info("controller.start")
+        # First window paints immediately in the login placeholder state; no
+        # private data is loaded before the remote validation finishes.
+        self._main_window.show()
         if not self._dependencies.settings.stay_logged_in:
             LOGGER.info("controller.restore.disabled_by_settings")
             self.prompt_login()
@@ -124,6 +189,7 @@ class ApplicationController(QObject):
             return
 
         worker = ControllerOperationWorker(self._restore_session)
+        worker.session_generation = self._session_generation
         thread = QThread(self)
         worker.moveToThread(thread)
         thread.started.connect(worker.run)
@@ -154,7 +220,17 @@ class ApplicationController(QObject):
             return "file_browser_failed", None, None
         return "success", restored_login, file_browser
 
+    def _restore_result_is_current(self) -> bool:
+        worker = self.sender()
+        generation = getattr(worker, "session_generation", None)
+        return self._accepting and (
+            generation is None or generation == self._session_generation
+        )
+
     def _on_restore_succeeded(self, result: object) -> None:
+        if not self._restore_result_is_current():
+            LOGGER.info("controller.restore.stale_result")
+            return
         outcome, restored_login, file_browser = cast(
             tuple[str, RestoredWebLogin | None, FileBrowserBackend | None], result
         )
@@ -177,6 +253,9 @@ class ApplicationController(QObject):
         LOGGER.info("controller.restore.success")
 
     def _on_restore_failed(self) -> None:
+        if not self._restore_result_is_current():
+            LOGGER.info("controller.restore.stale_result")
+            return
         LOGGER.info("controller.restore.failed")
         self.prompt_login("登录已过期，请重新登录")
 
@@ -184,11 +263,16 @@ class ApplicationController(QObject):
         thread = self.sender()
         if isinstance(thread, QThread):
             thread.deleteLater()
+        if thread is not self._restore_thread:
+            return
         self._restore_worker = None
         self._restore_thread = None
 
     def prompt_login(self, message: str = "") -> None:
         """Open or focus the official login window."""
+        if not self._accepting:
+            LOGGER.debug("controller.prompt_login.rejected_closing")
+            return
         LOGGER.info("controller.prompt_login has_message=%s", bool(message))
         self._main_window.hide()
         login_window = self._login_window
@@ -208,6 +292,9 @@ class ApplicationController(QObject):
 
     def complete_login(self, cookie_header: str) -> None:
         """Validate a captured Cookie header and attach file browsing on success."""
+        if not self._accepting:
+            LOGGER.debug("controller.complete_login.rejected_closing")
+            return
         LOGGER.info("controller.complete_login.start")
         if self._login_thread is not None:
             # Duplicate suppression is per window: a run still winding down for a
@@ -239,6 +326,7 @@ class ApplicationController(QObject):
 
         worker = ControllerOperationWorker(complete)
         worker.origin_window = self._login_window
+        worker.session_generation = self._session_generation
         thread = QThread(self)
         worker.moveToThread(thread)
         thread.started.connect(worker.run)
@@ -269,9 +357,17 @@ class ApplicationController(QObject):
         """
         return origin_window is None or origin_window is self._login_window
 
+    def _is_current_login_worker(self, origin_window: LoginWindowBoundary | None) -> bool:
+        """Whether a login result still belongs to the active session attempt."""
+        if not self._is_current_login_window(origin_window):
+            return False
+        worker = self.sender()
+        generation = getattr(worker, "session_generation", None)
+        return generation is None or generation == self._session_generation
+
     def _on_login_succeeded(self, result: object) -> None:
         origin_window = self._login_worker_origin()
-        if not self._is_current_login_window(origin_window):
+        if not self._accepting or not self._is_current_login_worker(origin_window):
             LOGGER.info("controller.complete_login.stale_result")
             return
         session, file_browser, login_result = cast(
@@ -303,7 +399,7 @@ class ApplicationController(QObject):
 
     def _retry_login_after_failure(self, origin_window: LoginWindowBoundary | None) -> None:
         """Show the failure and re-arm capture so the same window can retry."""
-        if not self._is_current_login_window(origin_window):
+        if not self._is_current_login_worker(origin_window):
             LOGGER.info("controller.complete_login.stale_result")
             return
         if origin_window is None:
@@ -329,8 +425,13 @@ class ApplicationController(QObject):
         browser keeps the official page logged in. Both have to go, or the next
         login window opens already authenticated and never reports a new login.
         """
+        if not self._accepting:
+            LOGGER.debug("controller.logout.rejected_closing")
+            return
         session = self._main_window.auth_session()
         LOGGER.info("controller.logout.start has_session=%s", session is not None)
+        # Invalidate in-flight restore/login results of the old session.
+        self._session_generation += 1
         if self._login_thread is not None:
             # The discarded window's worker keeps running; its result is dropped by
             # the origin check rather than waited on, which would block the GUI.

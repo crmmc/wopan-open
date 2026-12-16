@@ -20,6 +20,15 @@ from PySide6.QtWidgets import QHeaderView
 # distinct from each page's genuine "list is empty" wording.
 NO_MATCH_TEXT = "无匹配项"
 
+# Shared framed-container chrome used by the main-window pages.
+FRAME_STYLE = (
+    "QFrame#frame, QFrame#listFrame {"
+    "border: 1px solid rgba(0, 0, 0, 15);"
+    "border-radius: 5px;"
+    "background: transparent;"
+    "}"
+)
+
 
 @dataclass(frozen=True, slots=True)
 class TableSortState:

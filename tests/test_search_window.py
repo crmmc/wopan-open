@@ -3,12 +3,11 @@
 from __future__ import annotations
 
 from collections.abc import Sequence
+from types import SimpleNamespace
 
 import pytest
-from conftest import SyncQThread
 from PySide6.QtWidgets import QApplication
 
-import openwopan.ui.main_window as main_window_module
 import openwopan.ui.search_window as search_window_module
 from openwopan.ui.main_window import MainWindow
 from openwopan.ui.search_window import (
@@ -22,19 +21,24 @@ from openwopan.wopan.models import WopanItem, WopanItemKind, WopanRecycleItem
 
 
 @pytest.fixture(autouse=True)
-def _sync_search_threads(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Run window worker threads synchronously, mirroring workers tests."""
-    monkeypatch.setattr(main_window_module, "QThread", SyncQThread)
-    monkeypatch.setattr(search_window_module, "QThread", SyncQThread)
-    monkeypatch.setattr(
-        main_window_module.BrowserOperationWorker, "moveToThread", lambda self, t: None
-    )
-    monkeypatch.setattr(
-        search_window_module.SearchResultsWindow, "moveToThread", lambda self, t: None
-    )
-    # 页/解析 worker 是 QObject 子类，同步线程下无需跨线程投递
-    for worker_cls in (search_window_module._PageWorker, search_window_module._ResolveWorker):
-        monkeypatch.setattr(worker_cls, "moveToThread", lambda self, t: None)
+def _sync_search_threads(sync_threads: None) -> None:
+    """Run window worker tasks synchronously, mirroring workers tests."""
+
+
+def _set_search_busy(window: SearchResultsWindow) -> None:
+    window._tasks._entries[("search", None)] = SimpleNamespace(tag="search", key=None)
+
+
+def _clear_search_busy(window: SearchResultsWindow) -> None:
+    window._tasks._entries.pop(("search", None), None)
+
+
+def _set_resolve_busy(window: SearchResultsWindow) -> None:
+    window._tasks._entries[("resolve", None)] = SimpleNamespace(tag="resolve", key=None)
+
+
+def _clear_resolve_busy(window: SearchResultsWindow) -> None:
+    window._tasks._entries.pop(("resolve", None), None)
 
 
 class _MainBrowser:
@@ -294,12 +298,11 @@ def test_start_search_skips_while_page_in_flight(
     backend.pages[1] = []
     window.start_search("a")
 
-    sentinel = object()
-    window._search_thread = sentinel
+    _set_search_busy(window)
     window.start_search("b")
 
     assert backend.searched == [("a", 1, 50)]
-    window._search_thread = None
+    _clear_search_busy(window)
 
 
 def test_page_worker_reports_failure_message(
@@ -345,7 +348,6 @@ def test_invalid_page_result_reports_error(qapp: QApplication, backend: _FakeSea
     window = _make_window(backend, qapp)
     window.start_search("kw")
     # 模拟 worker 送达非列表结果
-    window._search_thread = None
     window._on_page_succeeded("not-a-list")
 
     assert window.status_label.text() == "搜索结果无效：搜索结果无效" or (
@@ -413,10 +415,10 @@ def test_scroll_ignored_while_page_loading_or_exhausted(
     # 有更多页但请求进行中：同样忽略
     backend.pages[2] = [_file_item(f"f{index}", f"f{index}.txt") for index in range(50)]
     window._has_more = True
-    window._search_thread = object()
+    _set_search_busy(window)
     window._on_table_scrolled(10**6)
     assert backend.searched == [("a", 1, 50)]
-    window._search_thread = None
+    _clear_search_busy(window)
 
 
 def test_context_menu_skips_folder_and_empty_rows(
@@ -565,10 +567,10 @@ def test_resolve_dedupes_and_skips_resolved(
 
     # 解析线程占用时再次请求：直接忽略
     window._resolved_paths.clear()
-    window._resolve_thread = object()
+    _set_resolve_busy(window)
     window._resolve_locations()
     assert backend.resolved == ["folder-9"]
-    window._resolve_thread = None
+    _clear_resolve_busy(window)
 
 
 def test_scroll_triggers_next_page_at_bottom(

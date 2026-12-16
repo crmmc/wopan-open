@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+import pytest
 from PySide6.QtCore import Qt
-from PySide6.QtWidgets import QApplication, QHeaderView
+from PySide6.QtWidgets import QApplication, QHeaderView, QTableWidget, QTableWidgetItem
 
+import openwopan.ui.table_cells as table_cells_module
 from openwopan.ui.table_view import (
     TableSortState,
     cycle_sort_state,
@@ -106,3 +108,45 @@ def test_sync_sort_indicator_clears_when_inactive(qapp: QApplication) -> None:
 def test_sync_sort_indicator_tolerates_missing_header() -> None:
     # Defensive None guard: horizontalHeader() is typed optional.
     sync_sort_indicator(None, TableSortState(column=1, order=Qt.SortOrder.AscendingOrder))
+
+
+def test_fixed_column_widths_evicts_text_cache_and_matches_content(
+    qapp: QApplication, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(table_cells_module, "TEXT_WIDTH_CACHE_LIMIT", 1)
+    table = QTableWidget(2, 1)
+    table.setItem(0, 0, QTableWidgetItem("short"))
+    table.setItem(1, 0, QTableWidgetItem("a much wider text"))
+    tracker = table_cells_module.FixedColumnWidths((0,))
+
+    tracker.sync(table, [("short",), ("a much wider text",)])
+
+    assert table.horizontalHeader().sectionSize(0) == table.sizeHintForColumn(0)
+
+
+def test_fixed_column_widths_invalidates_on_grid_and_font_changes(
+    qapp: QApplication,
+) -> None:
+    table = QTableWidget(2, 1)
+    table.setItem(0, 0, QTableWidgetItem("short"))
+    table.setItem(1, 0, QTableWidgetItem("a much wider text"))
+    rows = [("short",), ("a much wider text",)]
+    tracker = table_cells_module.FixedColumnWidths((0,))
+    header = table.horizontalHeader()
+
+    tracker.sync(table, rows)
+    assert header.sectionSize(0) == table.sizeHintForColumn(0)
+
+    table.setShowGrid(False)
+    tracker.sync(table, rows)
+    assert header.sectionSize(0) == table.sizeHintForColumn(0)
+
+    table.setShowGrid(True)
+    tracker.sync(table, rows)
+    assert header.sectionSize(0) == table.sizeHintForColumn(0)
+
+    font = table.font()
+    font.setPointSizeF(font.pointSizeF() + 4)
+    table.setFont(font)
+    tracker.sync(table, rows)
+    assert header.sectionSize(0) == table.sizeHintForColumn(0)

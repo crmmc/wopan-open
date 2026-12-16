@@ -1,20 +1,26 @@
 from __future__ import annotations
 
+import time
 from collections.abc import Callable, Sequence
 from datetime import datetime
 from pathlib import Path
+from types import SimpleNamespace
 from typing import cast
 
 import pytest
-from PySide6.QtCore import Qt, QThread
+from PySide6.QtCore import Qt
 from PySide6.QtGui import QCloseEvent
 from PySide6.QtWidgets import QAbstractItemView, QApplication, QDialog, QFrame
 from qfluentwidgets import TableWidget
+from upload_engine_double import EngineBackedUploads
 
 import openwopan.ui.main_window as main_window_module
+import openwopan.ui.transfer_table as transfer_table_module
 from openwopan.app.file_browser import FileBrowserError, FileBrowserLoginRequiredError
 from openwopan.auth.session import AuthSession
 from openwopan.storage.settings import AppSettings
+from openwopan.tasks.scheduler import DownloadTaskEvent
+from openwopan.tasks.transfer_record import TransferRecord
 from openwopan.ui.main_window import (
     DOWNLOAD_STATUS_FILTERS,
     FILE_COL_KIND,
@@ -35,7 +41,6 @@ from openwopan.ui.main_window import (
     UPLOAD_STATUS_FILTERS,
     MainWindow,
     TransferInterface,
-    TransferRecord,
 )
 from openwopan.ui.table_view import NO_MATCH_TEXT
 from openwopan.ui.target_folder_dialog import TargetEntry, TargetFolderDialog
@@ -48,7 +53,15 @@ def _sync_main_window_threads(sync_threads: None) -> None:
     """Keep legacy synchronous MainWindow assertions deterministic."""
 
 
-class FakeFileBrowser:
+def _set_task_busy(window: MainWindow, tag: str) -> None:
+    window._tasks._entries[(tag, None)] = SimpleNamespace(tag=tag, key=None)
+
+
+def _clear_task_busy(window: MainWindow, tag: str) -> None:
+    window._tasks._entries.pop((tag, None), None)
+
+
+class FakeFileBrowser(EngineBackedUploads):
     def __init__(self) -> None:
         self.requested_parent_ids: list[str] = []
         self.created_folders: list[tuple[str, str]] = []
@@ -57,6 +70,8 @@ class FakeFileBrowser:
         self.moved_items: list[tuple[str, str]] = []
         self.copied_items: list[tuple[str, str]] = []
         self.downloaded_items: list[tuple[str, Path]] = []
+        self._download_event_callback: Callable[[DownloadTaskEvent], None] | None = None
+        self._download_sequence = 0
         self.uploaded_files: list[tuple[str, Path]] = []
         self.usage_account_ids: list[str] = []
         self.listed_recycle_bin = False
@@ -64,6 +79,7 @@ class FakeFileBrowser:
         self.restored_delete_nos: list[tuple[str, ...]] = []
         self.purged_delete_nos: list[tuple[str, ...]] = []
         self.emptied_recycle_bin = False
+        self._init_uploads()
         self.items_by_parent = {
             ROOT_DIRECTORY_ID: [
                 WopanItem(
@@ -154,13 +170,28 @@ class FakeFileBrowser:
         for item in items:
             self.copy_item(item, target_parent_id)
 
-    def download_file(
-        self,
-        item: WopanItem,
-        local_path: Path,
-        progress_callback: object | None = None,
+    def set_download_event_callback(
+        self, callback: Callable[[DownloadTaskEvent], None] | None
     ) -> None:
+        self._download_event_callback = callback
+
+    def _emit_download_event(self, event: DownloadTaskEvent) -> None:
+        if self._download_event_callback is not None:
+            self._download_event_callback(event)
+
+    def submit_download(self, item: WopanItem, local_path: Path) -> str:
+        self._download_sequence += 1
+        task_id = f"download-{self._download_sequence}"
         self.downloaded_items.append((item.item_id, local_path))
+        self._emit_download_event(
+            DownloadTaskEvent(
+                task_id=task_id,
+                status="已完成",
+                bytes_done=item.size or 0,
+                total_bytes=item.size,
+            )
+        )
+        return task_id
 
     def upload_file(
         self,
@@ -228,14 +259,6 @@ class LoginExpiredFileBrowser:
     def copy_items(self, items: Sequence[WopanItem], target_parent_id: str) -> None:
         raise FileBrowserLoginRequiredError("登录已过期，请重新登录")
 
-    def download_file(
-        self,
-        item: WopanItem,
-        local_path: Path,
-        progress_callback: object | None = None,
-    ) -> None:
-        raise FileBrowserLoginRequiredError("登录已过期，请重新登录")
-
     def upload_file(
         self,
         parent_id: str,
@@ -297,27 +320,32 @@ class DelayedUploadedFileBrowser(FakeFileBrowser):
 
 
 class ProgressFileBrowser(FakeFileBrowser):
-    def download_file(
-        self,
-        item: WopanItem,
-        local_path: Path,
-        progress_callback: object | None = None,
-    ) -> None:
+    def submit_download(self, item: WopanItem, local_path: Path) -> str:
+        self._download_sequence += 1
+        task_id = f"download-{self._download_sequence}"
         self.downloaded_items.append((item.item_id, local_path))
-        if callable(progress_callback):
-            progress_callback(1024, 2048)
-            progress_callback(2048, 2048)
+        self._emit_download_event(
+            DownloadTaskEvent(
+                task_id=task_id, status="下载中", bytes_done=1024, total_bytes=2048
+            )
+        )
+        self._emit_download_event(
+            DownloadTaskEvent(
+                task_id=task_id, status="已完成", bytes_done=2048, total_bytes=2048
+            )
+        )
+        return task_id
 
 
 class FailingDownloadFileBrowser(FakeFileBrowser):
-    def download_file(
-        self,
-        item: WopanItem,
-        local_path: Path,
-        progress_callback: object | None = None,
-    ) -> None:
+    def submit_download(self, item: WopanItem, local_path: Path) -> str:
+        self._download_sequence += 1
+        task_id = f"download-{self._download_sequence}"
         self.downloaded_items.append((item.item_id, local_path))
-        raise FileBrowserError("network down")
+        self._emit_download_event(
+            DownloadTaskEvent(task_id=task_id, status="失败", error="network down")
+        )
+        return task_id
 
 
 def test_main_window_without_browser_shows_login_state(qapp: QApplication) -> None:
@@ -503,12 +531,14 @@ def test_recycle_restore_clears_visited_directory_cache(qapp: QApplication) -> N
 
     window.refresh_current_directory()
     window.enter_displayed_folder(0)
-    assert window._directory_cache  # 已访问目录进入缓存
+    coordinator = window._directory_requests
+    assert coordinator is not None
+    assert coordinator.cached_directories()  # 已访问目录进入缓存
 
     window._on_recycle_restore_succeeded(None)
 
     assert window._recycle_dirty is True
-    assert window._directory_cache == {}
+    assert coordinator.cached_directories() == ()
 
 
 def test_switch_back_to_file_page_consumes_dirty_flag(qapp: QApplication) -> None:
@@ -627,8 +657,8 @@ def test_detach_file_browser_clears_ui_state(
     assert window._file_browser is None
     assert window.displayed_items() == ()
     assert window.breadcrumb_names() == (ROOT_DISPLAY_NAME,)
-    assert window._directory_cache == {}
-    assert window._after_refresh is None
+    assert window._directory_requests is None
+    assert window._pending_refresh_callbacks == {}
 
 
 def test_detach_file_browser_resets_download_recovery(
@@ -681,7 +711,13 @@ def test_close_event_survives_detached_backend(
 
     window.closeEvent(event)
 
-    assert event.isAccepted()
+    assert not event.isAccepted()
+    for _ in range(500):
+        qapp.processEvents()
+        if window._shutdown_complete:
+            break
+        time.sleep(0.005)
+    assert window._shutdown_complete
     assert window._file_browser is None
 
 
@@ -881,10 +917,10 @@ def test_main_window_direct_download_delegates_to_browser(
     local_path = tmp_path / "report.txt"
 
     window.refresh_current_directory()
-    window.download_displayed_item(1, local_path, run_in_background=False)
+    window.download_displayed_item(1, local_path)
 
     assert browser.downloaded_items == [("file-1", local_path)]
-    assert window.status_message() == "下载完成：report.txt"
+    assert window.status_message() == "下载完成"
 
 
 def test_transfer_center_records_direct_download_progress_and_completion(
@@ -896,7 +932,7 @@ def test_transfer_center_records_direct_download_progress_and_completion(
     local_path = tmp_path / "report.txt"
 
     window.refresh_current_directory()
-    window.download_displayed_item(1, local_path, run_in_background=False)
+    window.download_displayed_item(1, local_path)
 
     records = window.transfer_interface.download_records
     assert len(records) == 1
@@ -914,7 +950,7 @@ def test_transfer_center_records_direct_download_failure(
     window = MainWindow(browser)
 
     window.refresh_current_directory()
-    window.download_displayed_item(1, tmp_path / "report.txt", run_in_background=False)
+    window.download_displayed_item(1, tmp_path / "report.txt")
 
     records = window.transfer_interface.download_records
     assert len(records) == 1
@@ -939,9 +975,7 @@ def test_main_window_auto_download_uses_default_path_without_prompt(
     )
 
     window.refresh_current_directory()
-    local_path = window._resolve_automatic_download_path("report.txt")
-    assert local_path is not None
-    window.download_displayed_item(1, local_path, run_in_background=False)
+    window.prompt_download_item(1)
 
     assert browser.downloaded_items == [("file-1", download_dir / "report.txt")]
     assert download_dir.exists()
@@ -964,9 +998,7 @@ def test_main_window_auto_download_avoids_existing_file_name(
     )
 
     window.refresh_current_directory()
-    local_path = window._resolve_automatic_download_path("report.txt")
-    assert local_path is not None
-    window.download_displayed_item(1, local_path, run_in_background=False)
+    window.prompt_download_item(1)
 
     assert browser.downloaded_items == [("file-1", download_dir / "report (1).txt")]
 
@@ -981,7 +1013,7 @@ def test_main_window_direct_upload_delegates_to_browser_and_refreshes(
     local_path.write_bytes(b"upload-content")
 
     window.refresh_current_directory()
-    window.upload_file_to_current_directory(local_path, run_in_background=False)
+    window.upload_file_to_current_directory(local_path)
 
     assert browser.uploaded_files == [(ROOT_DIRECTORY_ID, local_path)]
     assert browser.requested_parent_ids == [ROOT_DIRECTORY_ID, ROOT_DIRECTORY_ID, ROOT_DIRECTORY_ID]
@@ -1004,7 +1036,7 @@ def test_transfer_center_deletes_terminal_records(qapp: QApplication, tmp_path: 
     local_path.write_text("content")
 
     window.refresh_current_directory()
-    window.upload_file_to_current_directory(local_path, run_in_background=False)
+    window.upload_file_to_current_directory(local_path)
     window.transfer_interface.upload_table.selectRow(0)
     window.transfer_interface._request_delete_selected("upload")
 
@@ -1023,7 +1055,7 @@ def test_transfer_record_removal_clears_stale_selection(
     for index in range(3):
         local_path = tmp_path / f"upload-{index}.txt"
         local_path.write_text("content")
-        window.upload_file_to_current_directory(local_path, run_in_background=False)
+        window.upload_file_to_current_directory(local_path)
 
     interface = window.transfer_interface
     table = interface.upload_table
@@ -1135,7 +1167,7 @@ def test_main_window_rejects_folder_download(qapp: QApplication, tmp_path: Path)
     window = MainWindow(browser)
 
     window.refresh_current_directory()
-    window.download_displayed_item(0, tmp_path / "Folder", run_in_background=False)
+    window.download_displayed_item(0, tmp_path / "Folder")
 
     assert browser.downloaded_items == []
     assert window.status_message() == "只能下载文件"
@@ -1230,7 +1262,7 @@ def test_main_window_upload_login_required_emits_signal(
     window = MainWindow(LoginExpiredFileBrowser())
     window.login_required.connect(messages.append)
 
-    window.upload_file_to_current_directory(local_path, run_in_background=False)
+    window.upload_file_to_current_directory(local_path)
 
     assert window.status_message() == "登录已过期，请重新登录"
     assert messages == ["登录已过期，请重新登录"]
@@ -1259,7 +1291,7 @@ def test_main_window_upload_reports_when_refresh_does_not_show_item(
     local_path.write_text("content")
 
     window.refresh_current_directory()
-    window.upload_file_to_current_directory(local_path, run_in_background=False)
+    window.upload_file_to_current_directory(local_path)
 
     assert browser.uploaded_files == [(ROOT_DIRECTORY_ID, local_path)]
     assert "刷新后未在当前目录看到" in window.status_message()
@@ -1422,8 +1454,7 @@ def test_target_dialog_create_folder_runs_on_worker_and_selects_new_folder(
     assert dialog._create_in_flight is False
     assert dialog._load_in_flight is False
     assert dialog._create_folder_button.isEnabled()
-    assert window._target_create_thread is None
-    assert window._target_create_worker is None
+    assert not window._tasks.busy("target_create")
     window._target_dialog = None
     dialog.deleteLater()
 
@@ -1445,7 +1476,7 @@ def test_target_dialog_create_folder_failure_shows_error_and_reenables(
     assert dialog._create_in_flight is False
     assert dialog._create_folder_button.isEnabled()
     assert dialog.current_target() == TargetEntry(item_id=ROOT_DIRECTORY_ID, name="/")
-    assert window._target_create_thread is None
+    assert not window._tasks.busy("target_create")
     window._target_dialog = None
     dialog.deleteLater()
 
@@ -1463,7 +1494,7 @@ def test_target_dialog_create_folder_login_required_rejects_dialog(
 
     assert messages == ["登录已过期，请重新登录"]
     assert dialog.result() == QDialog.DialogCode.Rejected
-    assert window._target_create_thread is None
+    assert not window._tasks.busy("target_create")
     window._target_dialog = None
     dialog.deleteLater()
 
@@ -1475,13 +1506,13 @@ def test_target_dialog_create_folder_skips_while_previous_create_in_flight(
     window = MainWindow(browser)
     dialog = _make_target_dialog(window)
     window._target_dialog = dialog
-    window._target_create_thread = QThread(window)
+    _set_task_busy(window, "target_create")
 
     window._on_target_create_folder_requested(ROOT_DIRECTORY_ID, "新目录")
 
     assert browser.created_folders == []
     assert dialog._status_label.text() == "创建失败：已有创建任务进行中，请稍候"
-    window._target_create_thread = None
+    _clear_task_busy(window, "target_create")
     window._target_dialog = None
     dialog.deleteLater()
 
@@ -1505,7 +1536,7 @@ def test_target_dialog_create_folder_without_dialog_is_ignored(qapp: QApplicatio
     window._on_target_create_folder_requested(ROOT_DIRECTORY_ID, "新目录")
 
     assert browser.created_folders == []
-    assert window._target_create_thread is None
+    assert not window._tasks.busy("target_create")
 
 
 def test_target_dialog_create_terminal_results_guarded(qapp: QApplication) -> None:
@@ -1557,9 +1588,9 @@ def test_move_copy_delete_while_busy_show_visible_warning(
     window.refresh_current_directory()
     monkeypatch.setattr(main_window_module, "InfoBar", _RecordingInfoBar)
     _RecordingInfoBar.calls = []
-    window._move_thread = QThread(window)
-    window._copy_thread = QThread(window)
-    window._delete_thread = QThread(window)
+    _set_task_busy(window, "move")
+    _set_task_busy(window, "copy")
+    _set_task_busy(window, "delete")
 
     window.move_displayed_items([1], "folder-2")
     window.copy_displayed_items([1], "folder-2")
@@ -2004,7 +2035,11 @@ def test_transfer_batch_updates_renders_once_per_direction(
 
     with transfer.batch_updates():
         for index in range(20):
-            transfer.add_upload_record(_upload_record(f"u-{index}", f"u{index}.txt"))
+            # Non-terminal start: the test exercises render coalescing, and a
+            # terminal row would correctly refuse the later status transitions.
+            transfer.add_upload_record(
+                _upload_record(f"u-{index}", f"u{index}.txt", status="上传中")
+            )
             transfer.add_download_record(
                 _upload_record(f"d-{index}", f"d{index}.txt", direction="download")
             )
@@ -2102,14 +2137,14 @@ def test_render_fast_path_diffs_without_item_reallocation(
     assert len(transfer.upload_table.selectionModel().selectedRows()) == 1
 
     created = [0]
-    original_item = main_window_module.QTableWidgetItem
+    original_item = transfer_table_module.QTableWidgetItem
 
     class _CountingItem(original_item):  # type: ignore[misc, valid-type]
         def __init__(self, *args: object) -> None:
             created[0] += 1
             super().__init__(*args)
 
-    monkeypatch.setattr(main_window_module, "QTableWidgetItem", _CountingItem)
+    monkeypatch.setattr(transfer_table_module, "QTableWidgetItem", _CountingItem)
 
     transfer.update_record("upload", "u-5", bytes_done=50, total_bytes=100)
     transfer.update_record("upload", "u-6", status="已暂停", can_resume=True)

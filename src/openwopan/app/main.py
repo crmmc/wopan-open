@@ -14,9 +14,13 @@ from PySide6.QtWidgets import QApplication
 from qfluentwidgets import FluentTranslator, Theme, setTheme
 
 from openwopan.app.bootstrap import AppDependencies, build_dependencies
-from openwopan.app.controller import ApplicationController, LoginWindowBoundary
+from openwopan.app.controller import (
+    ApplicationController,
+    LoginWindowBoundary,
+    MainWindowBoundary,
+)
 from openwopan.app.logging_config import configure_logging, install_crash_reporting
-from openwopan.storage.settings import ensure_app_settings_file, load_app_settings
+from openwopan.storage.settings import APP_NAME, ensure_app_settings_file, load_app_settings
 from openwopan.ui.crash_dialog import show_crash_dialog, show_unclean_shutdown_notice
 from openwopan.ui.login_window import LoginWindow
 from openwopan.ui.main_window import MainWindow
@@ -31,9 +35,9 @@ def _build_login_window() -> LoginWindowBoundary:
 
 def _application_args(argv: Sequence[str] | None) -> list[str]:
     args = list(argv) if argv is not None else list(sys.argv)
-    if not args:
-        return ["openwopan"]
-    return args
+    # macOS 应用菜单（About/Hide/Quit）用 argv[0] 基名作应用名；
+    # python -m openwopan 时 argv[0] 是 __main__.py，统一替换为产品名。
+    return [APP_NAME, *args[1:]]
 
 
 def session_marker_path(log_path: Path) -> Path:
@@ -108,12 +112,17 @@ def main(argv: Sequence[str] | None = None) -> int:
         log_path=log_path,
         transfer_record_store=dependencies.transfer_record_store,
     )
-    controller = ApplicationController(dependencies, window, _build_login_window, app.quit)
+    controller = ApplicationController(
+        dependencies, cast(MainWindowBoundary, window), _build_login_window, app.quit
+    )
 
     is_smoke_test = os.environ.get(SMOKE_TEST_ENV) == "1"
     if is_smoke_test:
         QTimer.singleShot(0, app.quit)
     else:
+        # First window paints in the login placeholder state before any
+        # remote validation result is required.
+        window.show()
         QTimer.singleShot(0, controller.start)
         if unclean_previous_session:
             # 注册顺序即触发顺序：主窗口先显示，提示随后非阻塞浮出——

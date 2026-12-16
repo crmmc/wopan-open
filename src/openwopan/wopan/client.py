@@ -7,6 +7,7 @@ import json
 import logging
 import mimetypes
 import time
+from collections import OrderedDict
 from collections.abc import Callable, Iterable, Sequence
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass
@@ -27,6 +28,8 @@ from openwopan.wopan.errors import (
     WopanUploadCancelledError,
 )
 from openwopan.wopan.models import (
+    BatchTaskFileResult,
+    BatchTaskResult,
     DownloadInfo,
     WopanCloudUsage,
     WopanItem,
@@ -77,10 +80,17 @@ DEFAULT_UPLOAD_ZONE_URL = "https://tjupload.pan.wo.cn"
 BYTES_PER_MB = 1024 * 1024
 TOKEN_COOKIE_NAME = "WoCloud-Web-Token"
 PERSONAL_SPACE_TYPE = "0"
-PERSONAL_SEARCH_TYPE = "2"
+# Windows 客户端 SearchFileV3 个人空间 searchType（与个人空间类型同为 "0"）。
+PERSONAL_SEARCH_TYPE = "0"
 SEARCH_DEFAULT_PAGE_SIZE = 50
+SEARCH_CURSOR_CACHE_LIMIT = 32
 PERSONAL_FAMILY_ID = "0"
-DEFAULT_VIP_LEVEL = "0"
+BFF_STORAGE_PATH = "/api/bff/member/info/card/storage"
+BFF_BATCH_TASK_PATH = "/wohome/pass/file/batch/createTask"
+WINDOWS_CLIENT_VERSION = "2.8.13"
+WINDOWS_PC_OS = "win"
+# Windows 渲染层请求拦截器固定携带 platform="4"；SearchFileV3 缺此头返回 1000。
+WINDOWS_PLATFORM = "4"
 QUICK_TRANSFER_API = "https://b.smartont.net:443/openapi/transfer/quickTransfer"
 # 官方客户端阈值：小于 3MB 的文件不做秒传探测，直接分片上传。
 QUICK_TRANSFER_MIN_FILE_SIZE = 3 * 1024 * 1024
@@ -113,6 +123,7 @@ class WopanClient:
             raise ValueError("cookie_header must not be empty")
         self._cookie_header = cookie_header
         self._access_token = _extract_token_from_cookie_header(cookie_header)
+        self._search_cursors: OrderedDict[tuple[str, int], tuple[int, int]] = OrderedDict()
         self._http_client = http_client or httpx.Client(
             headers={"Origin": ORIGIN, "Referer": REFERER},
             follow_redirects=True,
@@ -141,34 +152,110 @@ class WopanClient:
             raise ValueError("account_id must not be empty")
 
         LOGGER.info("wopan.query_cloud_usage.start account_id_present=%s", bool(account_id))
-        data = self._dispatch_wohome(
-            "QueryCloudUsageInfo",
-            {
-                "phoneNum": account_id,
-                "clientId": CLIENT_ID,
-            },
-        )
-        usage_info = data.get("usageInfo")
-        if not isinstance(usage_info, dict):
-            raise WopanResponseError("QueryCloudUsageInfo response missing usageInfo")
+        result = self._post_bff(BFF_STORAGE_PATH, {})
         usage = WopanCloudUsage(
             used_bytes=_read_required_non_negative_int(
-                usage_info.get("byteUsedSize"),
-                "QueryCloudUsageInfo usageInfo.byteUsedSize",
+                result.get("usedSpace"),
+                "card/storage result.usedSpace",
             ),
             total_bytes=_read_required_positive_int(
-                usage_info.get("byteTotalSize"),
-                "QueryCloudUsageInfo usageInfo.byteTotalSize",
+                result.get("allSpace"),
+                "card/storage result.allSpace",
             ),
-            vip_level=_read_optional_text(data.get("vipLevel")),
-            expire_time=_read_optional_text(data.get("expireTime")),
+            vip_level=_read_optional_text(result.get("memberLevel"))
+            or _read_optional_text(result.get("vipLevel")),
+            expire_time=_read_optional_text(result.get("validDate")),
         )
-        LOGGER.info(
-            "wopan.query_cloud_usage.success used_bytes=%s total_bytes=%s",
-            usage.used_bytes,
-            usage.total_bytes,
-        )
+        LOGGER.info("wopan.query_cloud_usage.success")
         return usage
+
+    def _post_bff(self, path: str, payload: dict[str, Any]) -> dict[str, Any]:
+        headers = {
+            "X-YP-Access-Token": self._access_token,
+            "X-YP-Client-Id": CLIENT_ID,
+            "X-YP-App-Version": WINDOWS_CLIENT_VERSION,
+            "pc-version": WINDOWS_CLIENT_VERSION,
+            "pc-os": WINDOWS_PC_OS,
+        }
+        LOGGER.debug("wopan.bff.start path=%s", path)
+        try:
+            response = self._http_client.post(f"{BASE_URL}{path}", json=payload, headers=headers)
+            response.raise_for_status()
+            try:
+                raw = response.json()
+            except ValueError as exc:
+                raise WopanResponseError("WoPan BFF response is not valid JSON") from exc
+            if not isinstance(raw, dict):
+                raise WopanResponseError("WoPan BFF response is not an object")
+            meta = raw.get("meta")
+            if not isinstance(meta, dict):
+                raise WopanResponseError("WoPan BFF response missing meta")
+            code = str(meta.get("code") or "")
+            message = str(meta.get("message") or "")
+            if code == "10002404":
+                raise WopanAuthenticationError(message or "WoPan login expired")
+            if code != "200":
+                raise WopanBusinessError(code, message or "WoPan business error")
+            result = raw.get("result")
+            if not isinstance(result, dict):
+                raise WopanResponseError("WoPan BFF response missing result")
+        except WopanAuthenticationError:
+            LOGGER.info("wopan.bff.auth_failed path=%s", path)
+            raise
+        except WopanBusinessError as exc:
+            LOGGER.warning("wopan.bff.business_error path=%s code=%s", path, exc.code)
+            raise
+        except WopanResponseError:
+            LOGGER.warning("wopan.bff.response_error path=%s", path)
+            raise
+        except httpx.HTTPStatusError as exc:
+            status = exc.response.status_code
+            if status in (401, 403):
+                LOGGER.info("wopan.bff.auth_failed path=%s status=%s", path, status)
+                raise WopanAuthenticationError("WoPan login expired") from exc
+            LOGGER.warning("wopan.bff.http_error path=%s status=%s", path, status)
+            raise
+        except httpx.HTTPError:
+            LOGGER.warning("wopan.bff.http_error path=%s", path)
+            raise
+        LOGGER.debug("wopan.bff.success path=%s", path)
+        return result
+
+    def _create_file_batch_task(
+        self,
+        task_type: str,
+        *,
+        source_file_ids: Sequence[str],
+        source_directory_ids: Sequence[str],
+        extra_fields: dict[str, Any] | None = None,
+    ) -> BatchTaskResult:
+        payload: dict[str, Any] = {
+            "taskType": task_type,
+            "sourceSpaceType": PERSONAL_SPACE_TYPE,
+            "sourceFileIds": list(source_file_ids),
+            "sourceDirectoryIds": list(source_directory_ids),
+            "deviceNo": CLIENT_ID,
+        }
+        if extra_fields:
+            payload.update(extra_fields)
+        LOGGER.info("wopan.batch_task.start task_type=%s", task_type)
+        result = _read_batch_task_result(
+            self._post_bff(BFF_BATCH_TASK_PATH, payload),
+            task_type,
+        )
+        if result.fail_message is not None or not result.success:
+            LOGGER.warning(
+                "wopan.batch_task.failed task_type=%s success=%s finish=%s",
+                task_type,
+                result.success,
+                result.finish,
+            )
+            raise WopanResponseError(result.fail_message or "批量任务失败，请稍后重试")
+        if not result.finish:
+            LOGGER.warning("wopan.batch_task.not_finished task_type=%s", task_type)
+            raise WopanResponseError("批量任务处理中，请稍后刷新查看")
+        LOGGER.info("wopan.batch_task.success task_type=%s", task_type)
+        return result
 
     def _dispatch_api_user(self, key: str, param: dict[str, Any], token: str) -> dict[str, Any]:
         now = int(time.time() * 1000)
@@ -203,9 +290,14 @@ class WopanClient:
         *,
         body_extra: dict[str, Any] | None = None,
         accepted_codes: tuple[str, ...] = (),
+        extra_headers: dict[str, str] | None = None,
     ) -> dict[str, Any]:
         data = self._dispatch_wohome_payload(
-            key, param, body_extra=body_extra, accepted_codes=accepted_codes
+            key,
+            param,
+            body_extra=body_extra,
+            accepted_codes=accepted_codes,
+            extra_headers=extra_headers,
         )
         if not isinstance(data, dict):
             raise WopanResponseError("WoPan response DATA is not an object")
@@ -218,6 +310,7 @@ class WopanClient:
         *,
         body_extra: dict[str, Any] | None = None,
         accepted_codes: tuple[str, ...] = (),
+        extra_headers: dict[str, str] | None = None,
     ) -> Any:
         token_key = _wohome_crypto_key(self._access_token)
         now = int(time.time() * 1000)
@@ -239,11 +332,17 @@ class WopanClient:
             },
             "body": body,
         }
+        headers = {"Content-Type": "application/json", "Accesstoken": self._access_token}
+        if extra_headers is not None:
+            for name, value in extra_headers.items():
+                if name.lower() in ("content-type", "accesstoken"):
+                    continue
+                headers[name] = value
         return self._post_dispatch_payload(
             channel=CHANNEL_WOHOME,
             key=key,
             payload=payload,
-            headers={"Content-Type": "application/json", "Accesstoken": self._access_token},
+            headers=headers,
             decrypt_key=token_key,
             accepted_codes=accepted_codes,
         )
@@ -378,30 +477,60 @@ class WopanClient:
             page_no,
             page_size,
         )
+        dir_number = self._search_page_dir_number(keyword, page_size, page_no)
         data = self._dispatch_wohome(
-            "SearchFile",
+            "SearchFileV3",
             {
                 "searchType": PERSONAL_SEARCH_TYPE,
                 "keyWord": keyword,
                 "pageNo": page_no,
                 "pageSize": page_size,
+                "sortRule": 0,
+                "dirNumber": dir_number,
                 "clientId": CLIENT_ID,
             },
+            extra_headers={"platform": WINDOWS_PLATFORM},
         )
-        raw_items = data.get("personalResult") or []
+        raw_items = data.get("result") or []
         if not isinstance(raw_items, list):
-            raise WopanResponseError("SearchFile personalResult is not a list")
+            raise WopanResponseError("SearchFileV3 result is not a list")
         items: list[WopanItem] = []
         for raw_item in raw_items:
             if not isinstance(raw_item, dict):
-                raise WopanResponseError("SearchFile item is not an object")
+                raise WopanResponseError("SearchFileV3 item is not an object")
             items.append(_read_search_item(raw_item))
+        self._record_search_cursor(
+            keyword,
+            page_size,
+            page_no,
+            _read_search_dir_number(data.get("dirNumber")),
+        )
         LOGGER.info(
             "wopan.search_files.success keyword_length=%s item_count=%s",
             len(keyword),
             len(items),
         )
         return items
+
+    def _search_page_dir_number(self, keyword: str, page_size: int, page_no: int) -> int:
+        # Windows search sends the previous RSP.DATA.dirNumber for the next page.
+        cache_key = (keyword, page_size)
+        if page_no == 1:
+            self._search_cursors.pop(cache_key, None)
+            return 0
+        cursor = self._search_cursors.get(cache_key)
+        if cursor is None or cursor[0] != page_no - 1:
+            return 0
+        return cursor[1]
+
+    def _record_search_cursor(
+        self, keyword: str, page_size: int, page_no: int, dir_number: int
+    ) -> None:
+        cache_key = (keyword, page_size)
+        self._search_cursors.pop(cache_key, None)
+        self._search_cursors[cache_key] = (page_no, dir_number)
+        while len(self._search_cursors) > SEARCH_CURSOR_CACHE_LIMIT:
+            self._search_cursors.popitem(last=False)
 
     def get_directory_path(self, directory_id: str) -> list[tuple[str, str]]:
         """Resolve a directory id to its root-relative id/name path in one call."""
@@ -532,15 +661,10 @@ class WopanClient:
         file_ids = [item_id for item_id, kind in items if kind is WopanItemKind.FILE]
 
         LOGGER.info("wopan.delete_many.start folders=%s files=%s", len(dir_ids), len(file_ids))
-        self._dispatch_wohome(
-            "DeleteFile",
-            {
-                "spaceType": PERSONAL_SPACE_TYPE,
-                "vipLevel": DEFAULT_VIP_LEVEL,
-                "dirList": dir_ids,
-                "fileList": file_ids,
-                "clientId": CLIENT_ID,
-            },
+        self._create_file_batch_task(
+            "DELETE",
+            source_file_ids=file_ids,
+            source_directory_ids=dir_ids,
         )
         LOGGER.info("wopan.delete_many.success folders=%s files=%s", len(dir_ids), len(file_ids))
 
@@ -567,16 +691,15 @@ class WopanClient:
             len(file_ids),
             target_parent_id,
         )
-        self._dispatch_wohome(
-            "MoveFile",
-            {
-                "targetDirId": target_parent_id,
-                "sourceType": PERSONAL_SPACE_TYPE,
-                "targetType": PERSONAL_SPACE_TYPE,
-                "dirList": dir_ids,
-                "fileList": file_ids,
-                "secret": False,
-                "clientId": CLIENT_ID,
+        self._create_file_batch_task(
+            "MOVE",
+            source_file_ids=file_ids,
+            source_directory_ids=dir_ids,
+            extra_fields={
+                "targetSpaceType": PERSONAL_SPACE_TYPE,
+                "targetDirectoryId": target_parent_id,
+                "targetFamilyId": "",
+                "sourceFamilyId": "",
             },
         )
         LOGGER.info(
@@ -609,16 +732,15 @@ class WopanClient:
             len(file_ids),
             target_parent_id,
         )
-        self._dispatch_wohome(
-            "CopyFile",
-            {
-                "targetDirId": target_parent_id,
-                "sourceType": PERSONAL_SPACE_TYPE,
-                "targetType": PERSONAL_SPACE_TYPE,
-                "dirList": dir_ids,
-                "fileList": file_ids,
-                "secret": False,
-                "clientId": CLIENT_ID,
+        self._create_file_batch_task(
+            "COPY",
+            source_file_ids=file_ids,
+            source_directory_ids=dir_ids,
+            extra_fields={
+                "targetSpaceType": PERSONAL_SPACE_TYPE,
+                "targetDirectoryId": target_parent_id,
+                "targetFamilyId": "",
+                "sourceFamilyId": "",
             },
         )
         LOGGER.info(
@@ -1594,24 +1716,30 @@ def _read_wopan_item(raw: dict[str, Any], fallback_parent_id: str) -> WopanItem:
     )
 
 
+def _read_search_dir_number(value: Any) -> int:
+    """Read the SearchFileV3 pagination cursor; malformed values fall back to 0."""
+    if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+        return 0
+    return value
+
+
 def _read_search_item(raw: dict[str, Any]) -> WopanItem:
     item_id = str(raw.get("id") or "")
     name = str(raw.get("fileName") or raw.get("name") or "")
     if not item_id:
-        raise WopanResponseError("SearchFile item missing id")
+        raise WopanResponseError("SearchFileV3 item missing id")
     if not name:
-        raise WopanResponseError("SearchFile item missing fileName")
-    # Live-verified (2026-09-29): SearchFile results carry an EMPTY `type` and
-    # only ever match files, so empty/absent type maps to FILE; "0" stays a
-    # folder for forward compatibility.
+        raise WopanResponseError("SearchFileV3 item missing fileName")
+    # SearchFileV3 items reuse the shared item fields; empty/absent `type`
+    # maps to FILE, while "0" stays a folder for forward compatibility.
     raw_type = _read_wopan_item_type(raw)
     if raw_type == "0":
         kind = WopanItemKind.FOLDER
     else:
         kind = WopanItemKind.FILE
-    size = _read_optional_int(raw.get("fileSize"))
+    size = _read_optional_int(raw.get("fileSize"), "SearchFileV3 item fileSize")
     if size is None:
-        size = _read_optional_int(raw.get("size"))
+        size = _read_optional_int(raw.get("size"), "SearchFileV3 item size")
     parent_id_value = raw.get("directoryId")
     return WopanItem(
         item_id=item_id,
@@ -1657,6 +1785,48 @@ def _read_recycle_item(raw: dict[str, Any]) -> WopanRecycleItem:
         deleted_at=deleted_at,
         keep_days=_read_optional_int(raw.get("keepDays"), "QueryRecycleData item keepDays"),
         file_type=_read_optional_text(raw.get("fileType")),
+    )
+
+
+def _read_batch_task_result(result: dict[str, Any], task_type: str) -> BatchTaskResult:
+    success = result.get("success")
+    if not isinstance(success, bool):
+        raise WopanResponseError(f"{task_type} batch task result.success is not a boolean")
+    finish = result.get("finish")
+    if not isinstance(finish, bool):
+        raise WopanResponseError(f"{task_type} batch task result.finish is not a boolean")
+    raw_fail_message = result.get("failMessage")
+    if raw_fail_message is not None and not isinstance(raw_fail_message, str):
+        raise WopanResponseError(f"{task_type} batch task result.failMessage is not a string")
+    fail_message = (raw_fail_message or "").strip() or None
+    raw_wc_file_resp = result.get("wcFileResp")
+    if raw_wc_file_resp is None:
+        wc_file_resp: tuple[BatchTaskFileResult, ...] = ()
+    elif not isinstance(raw_wc_file_resp, list):
+        raise WopanResponseError(f"{task_type} batch task result.wcFileResp is not a list")
+    else:
+        entries: list[BatchTaskFileResult] = []
+        for raw_entry in raw_wc_file_resp:
+            if not isinstance(raw_entry, dict):
+                raise WopanResponseError(
+                    f"{task_type} batch task result.wcFileResp item is not an object"
+                )
+            entries.append(_read_batch_task_file_result(raw_entry))
+        wc_file_resp = tuple(entries)
+    return BatchTaskResult(
+        success=success,
+        finish=finish,
+        fail_message=fail_message,
+        wc_file_resp=wc_file_resp,
+    )
+
+
+def _read_batch_task_file_result(raw: dict[str, Any]) -> BatchTaskFileResult:
+    return BatchTaskFileResult(
+        fid=_read_optional_text(raw.get("fid")),
+        name=_read_optional_text(raw.get("name")),
+        size=_read_optional_int(raw.get("size"), "batch task wcFileResp.size"),
+        file_version=_read_optional_text(raw.get("fileVersion")),
     )
 
 
@@ -1744,10 +1914,6 @@ def guess_upload_file_type(name: str) -> str:
     if suffix in {"doc", "docx", "xls", "xlsx", "ppt", "pptx", "pdf", "txt", "md"}:
         return "4"
     return "0"
-
-
-# Backwards-compatible private alias (existing tests reference the private name).
-_guess_upload_file_type = guess_upload_file_type
 
 
 def _read_wopan_timestamp(

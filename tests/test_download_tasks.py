@@ -4,11 +4,15 @@ import errno
 import hashlib
 import logging
 import os
+import socket
+import threading
+import time
 from pathlib import Path
 from typing import BinaryIO
 
 import httpx
 import pytest
+from stalled_http_source import StalledHTTPSource
 
 from openwopan.storage.settings import AppSettings
 from openwopan.tasks import download
@@ -530,6 +534,152 @@ def test_control_close_active_response_swallows_runtime_error() -> None:
     assert control.stop_result() == "paused"
 
 
+def test_control_close_active_response_shuts_down_network_socket_first() -> None:
+    control = DownloadTaskControl()
+    events: list[tuple[str, object]] = []
+
+    class _Sock:
+        def shutdown(self, how: int) -> None:
+            events.append(("shutdown", how))
+
+    class _Stream:
+        def get_extra_info(self, info: str) -> object:
+            return _Sock() if info == "socket" else None
+
+    class _Response:
+        extensions = {"network_stream": _Stream()}
+
+        def close(self) -> None:
+            events.append(("close", None))
+
+    control.set_active_response(_Response())  # type: ignore[arg-type]
+    control.request_pause()
+
+    assert events == [("shutdown", socket.SHUT_RDWR), ("close", None)]
+
+
+def test_control_close_active_response_tolerates_missing_or_closed_socket() -> None:
+    closed_sock = socket.socket()
+    closed_sock.close()
+
+    class _ClosedStream:
+        def get_extra_info(self, info: str) -> object:
+            return closed_sock if info == "socket" else None
+
+    class _ClosedSocketResponse:
+        extensions = {"network_stream": _ClosedStream()}
+
+        def close(self) -> None:
+            pass
+
+    class _NoExtensionResponse:
+        extensions = {"http_version": b"HTTP/1.1"}
+
+        def close(self) -> None:
+            pass
+
+    control = DownloadTaskControl()
+    control.set_active_response(_ClosedSocketResponse())  # type: ignore[arg-type]
+    control.request_pause()  # closed socket: must not raise
+    assert control.stop_result() == "paused"
+
+    control.set_active_response(_NoExtensionResponse())  # type: ignore[arg-type]
+    control.request_cancel()  # no network_stream: falls back to response.close()
+    assert control.stop_result() == "cancelled"
+
+
+class _TrackingControl(DownloadTaskControl):
+    def __init__(self) -> None:
+        super().__init__()
+        self.response_active = threading.Event()
+
+    def set_active_response(self, response: httpx.Response | None) -> None:
+        super().set_active_response(response)
+        if response is not None:
+            self.response_active.set()
+
+
+@pytest.mark.parametrize(
+    ("action", "expected_status"),
+    [("pause", "已暂停"), ("cancel", "已取消")],
+)
+def test_stalled_source_stop_unblocks_worker_without_read_timeout(
+    tmp_path: Path,
+    action: str,
+    expected_status: str,
+) -> None:
+    source = StalledHTTPSource()
+    client = httpx.Client(
+        timeout=httpx.Timeout(connect=5.0, read=None, write=5.0, pool=5.0),
+        trust_env=False,
+    )
+    store = DownloadTaskStore(tmp_path / "store")
+    local_path = tmp_path / "out.bin"
+    control = _TrackingControl()
+    results: list[object] = []
+
+    def run() -> None:
+        try:
+            results.append(
+                download_url(
+                    client,
+                    source.url,
+                    local_path,
+                    settings=_range_settings(),
+                    store=store,
+                    task_id="stalled",
+                    file_name="out.bin",
+                    control=control,
+                )
+            )
+        except DownloadError as exc:
+            results.append(exc)
+
+    thread = threading.Thread(target=run, daemon=True)
+    thread.start()
+    try:
+        assert source.partial_sent.wait(5)
+        assert control.response_active.wait(5)
+        partial = store.part_downloading_path("stalled", 0)
+        deadline = time.monotonic() + 5
+        while time.monotonic() < deadline and not (
+            partial.exists() and partial.stat().st_size > 0
+        ):
+            time.sleep(0.005)
+        assert partial.exists() and partial.stat().st_size > 0
+        partial_bytes = partial.stat().st_size
+
+        started = time.monotonic()
+        if action == "pause":
+            control.request_pause()
+        else:
+            control.request_cancel()
+        thread.join(1.0)
+        elapsed = time.monotonic() - started
+        assert not thread.is_alive()
+        assert elapsed < 1.0
+        print(
+            f"stalled_stop action={action} elapsed_ms={elapsed * 1000:.2f} "
+            f"status={expected_status} partial_bytes={partial_bytes}"
+        )
+    finally:
+        source.close()
+        client.close()
+        thread.join(1.0)
+
+    result = results[0]
+    assert result.status == expected_status  # type: ignore[attr-defined]
+    state = store.load("stalled")
+    assert state is not None and state.status == expected_status
+    assert not local_path.exists()
+    if action == "pause":
+        assert len(state.parts) == 1 and state.parts[0].actual_size > 0
+        assert partial.exists()
+    else:
+        assert state.parts == []
+        assert not partial.exists()
+
+
 # -- DownloadTaskStore -------------------------------------------------------
 
 
@@ -997,6 +1147,40 @@ def test_stop_during_stream_read_is_not_reported_as_failure(
     assert statuses[-1] == stop
     assert state is not None and state.status == stop
     assert not (tmp_path / "out.bin").exists()
+
+
+class _PauseOnPartRemovalStore(DownloadTaskStore):
+    """Requests pause while a failing part clears its checkpoint."""
+
+    def __init__(self, root: Path, control: DownloadTaskControl) -> None:
+        super().__init__(root)
+        self._control = control
+
+    def remove_part_record(self, task_id: str, index: int) -> None:
+        super().remove_part_record(task_id, index)
+        self._control.request_pause()
+
+
+def test_pause_wins_over_concurrent_part_failure(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The scheduler checks the stop state before turning a part error into failure."""
+    monkeypatch.setattr(download, "BYTES_PER_MB", 4)
+    control = DownloadTaskControl()
+    store = _PauseOnPartRemovalStore(tmp_path / "store", control)
+
+    result = _run_ranges(
+        tmp_path,
+        _range_handler({"bytes=0-15": 500}),
+        store=store,
+        settings=_range_settings(retries=0),
+        control=control,
+    )
+
+    assert result.status == "已暂停"
+    state = store.load("t1")
+    assert state is not None and state.status == "已暂停"
 
 
 def test_download_empty_chunks_are_skipped(
@@ -2325,3 +2509,101 @@ def test_download_url_persists_expected_sha256_from_caller(tmp_path: Path) -> No
     failed = store.load("t1")
     assert failed is not None
     assert failed.expected_sha256 == "0" * 64
+
+
+def test_part_retry_rewinds_total_while_another_part_resumes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """T06/N3：失败分片从片内 0 重下时回退其已报字节，另一分片按已存部分续传。
+
+    组合场景：part 0 第一次尝试读到 8 字节后连接中断（retry 从 0 重下该片）；
+    part 1 预置 8/16 字节的续传检查点，只请求剩余后缀。断言累计总量只回退
+    失败片已报的字节、随后重新增长到文件大小，且不出现负值或超过总量。
+    """
+    monkeypatch.setattr(download, "BYTES_PER_MB", 4)
+    monkeypatch.setattr(download, "DOWNLOAD_CHUNK_SIZE", 4)
+    monkeypatch.setattr(download.time, "sleep", lambda _seconds: None)
+    content = bytes(range(64))  # 4 个 16 字节分片
+    local_path = tmp_path / "retry-resume.bin"
+    store = DownloadTaskStore(tmp_path / "store")
+    state = DownloadTaskState(
+        task_id="t1", file_name=local_path.name, save_path=local_path, download_id="fid-1"
+    )
+    state.total_bytes = len(content)
+    state.part_size = 16
+    store.save(state)
+    partial = store.part_downloading_path("t1", 1)
+    partial.parent.mkdir(parents=True, exist_ok=True)
+    partial.write_bytes(content[16:24])
+    store.record_part(
+        "t1",
+        DownloadPartRecord(
+            index=1,
+            start=16,
+            end=31,
+            expected_size=16,
+            actual_size=8,
+            md5=hashlib.md5(content[16:24]).hexdigest(),
+            mtime_ns=partial.stat().st_mtime_ns,
+        ),
+    )
+    ranges: list[str] = []
+    part_zero_attempts = 0
+
+    class _InterruptedAfterEightBytes(httpx.SyncByteStream):
+        def __iter__(self):
+            yield content[0:4]
+            yield content[4:8]
+            raise httpx.ReadError("connection dropped")
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal part_zero_attempts
+        if request.method == "HEAD":
+            return httpx.Response(200, headers={"Content-Length": str(len(content))})
+        range_header = request.headers["Range"]
+        ranges.append(range_header)
+        start, end = _parse_range(range_header)
+        headers = {"Content-Range": f"bytes {start}-{end}/{len(content)}"}
+        if start == 0:
+            part_zero_attempts += 1
+            if part_zero_attempts == 1:
+                return httpx.Response(
+                    206, headers=headers, stream=_InterruptedAfterEightBytes()
+                )
+        return httpx.Response(206, headers=headers, content=content[start : end + 1])
+
+    values: list[int] = []
+    result = download_url(
+        httpx.Client(transport=httpx.MockTransport(handler)),
+        "https://download.example.test/file",
+        local_path,
+        settings=_range_settings(retries=1),
+        store=store,
+        task_id="t1",
+        file_name=local_path.name,
+        download_id="fid-1",
+        callbacks=DownloadCallbacks(
+            progress=lambda done, total: values.append(done)
+        ),
+        control=DownloadTaskControl(),
+    )
+
+    assert result.status == "已完成"
+    assert local_path.read_bytes() == content
+    assert _sha256_hex(local_path.read_bytes()) == _sha256_hex(content)
+    # 失败分片从片内 0 重下（同一 Range 请求两次）；续传分片只请求后缀。
+    assert part_zero_attempts == 2
+    assert ranges.count("bytes=0-15") == 2
+    assert "bytes=24-31" in ranges
+    assert "bytes=16-31" not in ranges
+    # 累计总量：初始 8（续传检查点）→ 16 后回退到 8 → 重新增长到 64。
+    assert values[-1] == len(content)
+    assert max(values) == len(content)
+    assert all(0 <= value <= len(content) for value in values)
+    drops = [
+        (previous, current)
+        for previous, current in zip(values, values[1:], strict=False)
+        if current < previous
+    ]
+    assert drops == [(16, 8)]
+    assert sorted(values[3:]) == values[3:]

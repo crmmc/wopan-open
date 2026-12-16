@@ -19,7 +19,11 @@ from openwopan.wopan.errors import (
     WopanResponseError,
     WopanUploadCancelledError,
 )
-from openwopan.wopan.models import WopanItemKind
+from openwopan.wopan.models import (
+    BatchTaskFileResult,
+    BatchTaskResult,
+    WopanItemKind,
+)
 
 TOKEN = "1234567890abcdef-token"
 COOKIE_HEADER = f"foo=bar; WoCloud-Web-Token={TOKEN}"
@@ -361,7 +365,7 @@ def test_dispatch_maps_non_200_status_without_message() -> None:
     wopan = _dispatch_client(lambda _r: httpx.Response(200, json={"STATUS": "500", "RSP": {}}))
 
     with pytest.raises(WopanResponseError, match="WoPan service call failed"):
-        wopan.query_cloud_usage("13800138000")
+        wopan.list_files("0")
 
 
 def test_dispatch_returns_empty_object_for_empty_data() -> None:
@@ -375,8 +379,8 @@ def test_dispatch_returns_empty_object_for_empty_data() -> None:
         )
     )
 
-    with pytest.raises(WopanResponseError, match="usageInfo"):
-        wopan.query_cloud_usage("13800138000")  # DATA={} parses, business check fails
+    with pytest.raises(WopanResponseError, match="missing id"):
+        wopan.create_folder("0", "Reports")  # DATA={} parses, business check fails
 
 
 def test_dispatch_rejects_undecodable_encrypted_data() -> None:
@@ -391,7 +395,7 @@ def test_dispatch_rejects_undecodable_encrypted_data() -> None:
     )
 
     with pytest.raises(WopanResponseError, match="cannot be decoded"):
-        wopan.query_cloud_usage("13800138000")
+        wopan.list_files("0")
 
 
 def test_dispatch_rejects_non_object_decrypted_data() -> None:
@@ -410,7 +414,7 @@ def test_dispatch_rejects_non_object_decrypted_data() -> None:
     )
 
     with pytest.raises(WopanResponseError, match="cannot be decoded"):
-        wopan.query_cloud_usage("13800138000")
+        wopan.list_files("0")
 
 
 def test_dispatch_reraises_http_error() -> None:
@@ -420,7 +424,7 @@ def test_dispatch_reraises_http_error() -> None:
     wopan = _dispatch_client(handler)
 
     with pytest.raises(httpx.HTTPError):
-        wopan.query_cloud_usage("13800138000")
+        wopan.list_files("0")
 
 
 # -- list_files item parsing edge cases ----------------------------------------
@@ -509,6 +513,142 @@ def test_read_dispatch_data_requires_object() -> None:
         client_module._read_dispatch_data(raw_list, "k" * 16)
 
 
+def test_read_batch_task_result_parses_completed_task_and_file_responses() -> None:
+    result = client_module._read_batch_task_result(
+        {
+            "success": True,
+            "finish": True,
+            "failMessage": "  ",
+            "wcFileResp": [
+                {"fid": "fid-1", "name": "report.txt", "size": "12", "fileVersion": 3},
+                {},
+            ],
+        },
+        "DELETE",
+    )
+
+    assert result == BatchTaskResult(
+        success=True,
+        finish=True,
+        fail_message=None,
+        wc_file_resp=(
+            BatchTaskFileResult(fid="fid-1", name="report.txt", size=12, file_version="3"),
+            BatchTaskFileResult(),
+        ),
+    )
+
+
+def test_read_batch_task_result_normalizes_fail_message_and_null_file_responses() -> None:
+    result = client_module._read_batch_task_result(
+        {"success": False, "finish": False, "failMessage": " 部分失败 ", "wcFileResp": None},
+        "MOVE",
+    )
+
+    assert result == BatchTaskResult(
+        success=False,
+        finish=False,
+        fail_message="部分失败",
+        wc_file_resp=(),
+    )
+
+
+@pytest.mark.parametrize(
+    ("raw", "match"),
+    [
+        ({"finish": True}, "result.success is not a boolean"),
+        ({"success": "true", "finish": True}, "result.success is not a boolean"),
+        ({"success": True}, "result.finish is not a boolean"),
+        ({"success": True, "finish": 1}, "result.finish is not a boolean"),
+        (
+            {"success": True, "finish": True, "failMessage": 0},
+            "result.failMessage is not a string",
+        ),
+        (
+            {"success": True, "finish": True, "wcFileResp": {}},
+            "result.wcFileResp is not a list",
+        ),
+        (
+            {"success": True, "finish": True, "wcFileResp": [None]},
+            "result.wcFileResp item is not an object",
+        ),
+        (
+            {"success": True, "finish": True, "wcFileResp": [{"size": "big"}]},
+            "wcFileResp.size is not an integer",
+        ),
+    ],
+    ids=[
+        "missing-success",
+        "non-bool-success",
+        "missing-finish",
+        "non-bool-finish",
+        "non-string-fail-message",
+        "non-list-wc-file-resp",
+        "non-object-wc-file-resp-item",
+        "invalid-wc-file-resp-size",
+    ],
+)
+def test_read_batch_task_result_rejects_malformed_result(
+    raw: dict[str, object], match: str
+) -> None:
+    with pytest.raises(WopanResponseError, match=match):
+        client_module._read_batch_task_result(raw, "DELETE")
+
+
+@pytest.mark.parametrize("task_type", ["MOVE", "COPY"])
+def test_create_file_batch_task_merges_extra_fields_and_returns_result(
+    task_type: str,
+) -> None:
+    captured: list[httpx.Request] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        captured.append(request)
+        return httpx.Response(
+            200,
+            json={
+                "meta": {"code": "200"},
+                "result": {
+                    "success": True,
+                    "finish": True,
+                    "wcFileResp": [{"fid": "fid-1", "fileVersion": "3"}],
+                },
+            },
+        )
+
+    client = WopanClient(
+        COOKIE_HEADER,
+        http_client=httpx.Client(transport=httpx.MockTransport(handler)),
+    )
+
+    result = client._create_file_batch_task(
+        task_type,
+        source_file_ids=["file-1"],
+        source_directory_ids=["folder-1"],
+        extra_fields={
+            "targetSpaceType": "0",
+            "targetDirectoryId": "folder-2",
+            "targetFamilyId": "",
+            "sourceFamilyId": "",
+        },
+    )
+
+    assert result == BatchTaskResult(
+        success=True,
+        finish=True,
+        wc_file_resp=(BatchTaskFileResult(fid="fid-1", file_version="3"),),
+    )
+    assert json.loads(captured[0].content) == {
+        "taskType": task_type,
+        "sourceSpaceType": "0",
+        "sourceFileIds": ["file-1"],
+        "sourceDirectoryIds": ["folder-1"],
+        "deviceNo": "1001000021",
+        "targetSpaceType": "0",
+        "targetDirectoryId": "folder-2",
+        "targetFamilyId": "",
+        "sourceFamilyId": "",
+    }
+
+
 @pytest.mark.parametrize(
     "cookie_header",
     [
@@ -583,6 +723,38 @@ def test_read_search_item_parses_sha256(
 
 
 @pytest.mark.parametrize(
+    ("raw_type", "expected_kind"),
+    [
+        ("", WopanItemKind.FILE),
+        ("1", WopanItemKind.FILE),
+        ("0", WopanItemKind.FOLDER),
+        (0, WopanItemKind.FOLDER),
+        (1, WopanItemKind.FILE),
+    ],
+)
+def test_read_search_item_maps_v3_fields(
+    raw_type: object, expected_kind: WopanItemKind
+) -> None:
+    raw: dict[str, object] = {
+        "id": "1",
+        "fileName": "n",
+        "fileSize": "2048",
+        "type": raw_type,
+        "fid": "fid-1",
+        "directoryId": "dir-1",
+        "createTime": "20261216010203",
+    }
+
+    item = client_module._read_search_item(raw)
+
+    assert item.kind is expected_kind
+    assert item.size == 2048
+    assert item.download_id == "fid-1"
+    assert item.parent_id == "dir-1"
+    assert item.updated_at == datetime(2026, 12, 16, 1, 2, 3)
+
+
+@pytest.mark.parametrize(
     ("value", "expected"),
     [
         (None, None),
@@ -650,8 +822,8 @@ def test_wopan_kind_value() -> None:
         ("noext", "0"),
     ],
 )
-def test_guess_upload_file_type(name: str, expected: str) -> None:
-    assert client_module._guess_upload_file_type(name) == expected
+def test_guess_upload_type_by_extension(name: str, expected: str) -> None:
+    assert client_module.guess_upload_file_type(name) == expected
 
 
 def test_read_wopan_timestamp_falls_back_through_fields() -> None:
@@ -679,21 +851,21 @@ def test_dispatch_wohome_rejects_non_object_data() -> None:
     wopan = _dispatch_client(lambda _r: _success_response([1, 2]))
 
     with pytest.raises(WopanResponseError, match="DATA is not an object"):
-        wopan.query_cloud_usage("13800138000")
+        wopan.list_files("0")
 
 
 def test_dispatch_rejects_non_object_response_body() -> None:
     wopan = _dispatch_client(lambda _r: httpx.Response(200, json=[1, 2]))
 
     with pytest.raises(WopanResponseError, match="response is not an object"):
-        wopan.query_cloud_usage("13800138000")
+        wopan.list_files("0")
 
 
 def test_dispatch_rejects_missing_rsp() -> None:
     wopan = _dispatch_client(lambda _r: httpx.Response(200, json={"STATUS": "200"}))
 
     with pytest.raises(WopanResponseError, match="missing RSP"):
-        wopan.query_cloud_usage("13800138000")
+        wopan.list_files("0")
 
 
 def _decrypt_payload(encrypted: str, key: bytes) -> object:

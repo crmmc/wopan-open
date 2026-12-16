@@ -1,30 +1,24 @@
 from __future__ import annotations
 
 import logging
-import math
 import os
 import re
 import threading
-import time
-from collections import OrderedDict
-from collections.abc import Callable, Iterable, Iterator, Sequence
-from contextlib import contextmanager
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass, replace
 from functools import partial
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Literal, Protocol, cast
+from typing import TYPE_CHECKING, Any, Literal, cast
 
 from PySide6.QtCore import (
-    QItemSelectionModel,
     QObject,
     QPoint,
     Qt,
-    QThread,
     QTimer,
     QUrl,
     Signal,
 )
-from PySide6.QtGui import QAction, QCloseEvent, QDesktopServices, QResizeEvent, QShowEvent
+from PySide6.QtGui import QAction, QCloseEvent, QDesktopServices
 from PySide6.QtWidgets import (
     QAbstractItemView,
     QDialog,
@@ -39,7 +33,6 @@ from PySide6.QtWidgets import (
     QRadioButton,
     QSplitter,
     QStackedWidget,
-    QTableWidgetItem,
     QTreeWidgetItem,
     QVBoxLayout,
     QWidget,
@@ -68,7 +61,6 @@ from qfluentwidgets import (
     RoundMenu,
     ScrollArea,
     SearchLineEdit,
-    SegmentedWidget,
     SettingCard,
     SettingCardGroup,
     SpinBox,
@@ -80,25 +72,34 @@ from qfluentwidgets import (
 )
 
 from openwopan import __version__
+from openwopan.app.directory_requests import DirectoryCoordinator, DirectoryResponse
 from openwopan.app.file_browser import (
     FileBrowserBackend,
     FileBrowserError,
     FileBrowserLoginRequiredError,
-    FileBrowserUploadCancelledError,
     plan_transfer_batch,
 )
 from openwopan.app.logging_config import app_log_path, set_logging_level
+from openwopan.app.shutdown import SHUTDOWN_TIMEOUT_MS, ShutdownCoordinator
+from openwopan.app.window_tasks import WindowTaskRunner
 from openwopan.auth.session import AuthSession
 from openwopan.storage.settings import AppSettings, app_settings_path, save_app_settings
 from openwopan.storage.transfer_records import TransferRecordStore
-from openwopan.tasks.download import DownloadTaskControl, DownloadTaskRecord
+from openwopan.tasks.download import DownloadTaskRecord
 from openwopan.tasks.scheduler import DownloadTaskEvent
-from openwopan.tasks.transfer_rate import TransferRateEstimator
+from openwopan.tasks.transfer_record import (
+    TERMINAL_TRANSFER_STATUSES as _TERMINAL_TRANSFER_STATUSES,
+)
+from openwopan.tasks.transfer_record import TransferRecord as _TransferRecord
+from openwopan.tasks.transfer_record import (
+    TransferRecordPersistence as _TransferRecordPersistence,
+)
 from openwopan.tasks.upload import (
     FolderUploadJob,
     MergeUploadEstimate,
     UploadBatchSummary,
     UploadConflictResolution,
+    UploadTarget,
     UploadTaskRecord,
     find_upload_conflicts,
     format_upload_summary,
@@ -108,14 +109,16 @@ from openwopan.tasks.upload import (
     scan_upload_inputs,
     server_file_name,
 )
+from openwopan.tasks.upload_types import UploadTaskEvent, UploadTaskSnapshot
 from openwopan.ui.formatting import format_bytes as _format_bytes
 from openwopan.ui.formatting import format_items_summary as _format_items_summary
 from openwopan.ui.formatting import format_kind as _format_kind
-from openwopan.ui.formatting import format_optional_bytes as _format_optional_bytes
 from openwopan.ui.formatting import format_size as _format_size
 from openwopan.ui.recycle_interface import RecycleInterface
 from openwopan.ui.search_window import SearchResultsWindow
+from openwopan.ui.table_cells import FixedColumnWidths, set_row_cells
 from openwopan.ui.table_view import (
+    FRAME_STYLE,
     NO_MATCH_TEXT,
     TableSortState,
     cycle_sort_state,
@@ -129,8 +132,77 @@ from openwopan.ui.target_folder_dialog import (
     TransferMode,
     mode_label,
 )
+from openwopan.ui.transfer_center import TransferInterface
+from openwopan.ui.transfer_records import (
+    ACTIVE_DOWNLOAD_STATUSES,
+    ACTIVE_UPLOAD_STATUSES,
+    DOWNLOAD_STATUS_FILTERS,
+    TRANSFER_STATUS_SORT_RANK,
+    TRANSFER_STATUS_SORT_UNKNOWN_RANK,
+    UPLOAD_ACTIVE_FILTER_STATUSES,
+    UPLOAD_STATUS_FILTERS,
+)
+from openwopan.ui.transfer_table import (
+    TRANSFER_ACTION_BUTTON_SIZE,
+    TRANSFER_ACTION_COLUMN_WIDTH,
+    TRANSFER_COL_ACTION,
+    TRANSFER_COL_NAME,
+    TRANSFER_COL_PROGRESS,
+    TRANSFER_COL_SIZE,
+    TRANSFER_COL_SPEED,
+    TRANSFER_COL_STATUS,
+    TRANSFER_TABLE_HEADERS,
+)
 from openwopan.wopan.client import ROOT_DIRECTORY_ID
 from openwopan.wopan.models import WopanCloudUsage, WopanItem, WopanItemKind, WopanRecycleItem
+
+# Public surface of the window module. The transfer domain model lives in
+# ``openwopan.tasks.transfer_record``; it is intentionally not re-exported here
+# (private ``_TransferRecord`` aliases keep the old import path unavailable).
+__all__ = [
+    "ACTIVE_DOWNLOAD_STATUSES",
+    "ACTIVE_UPLOAD_STATUSES",
+    "AccountInterface",
+    "BreadcrumbEntry",
+    "DOWNLOAD_STATUS_FILTERS",
+    "DownloadConflictDialog",
+    "DroppableTableWidget",
+    "FILE_COL_KIND",
+    "FILE_COL_NAME",
+    "FILE_COL_SIZE",
+    "FILE_SPLITTER_STRETCH_FACTORS",
+    "FILE_TYPE_FILTER_ALL",
+    "FILE_TYPE_FILTER_FILES",
+    "FILE_TYPE_FILTER_FOLDERS",
+    "FILE_TYPE_FILTERS",
+    "FileInterface",
+    "MainWindow",
+    "MAIN_WINDOW_DEFAULT_SIZE",
+    "MAIN_WINDOW_MINIMUM_SIZE",
+    "NameInputDialog",
+    "PendingFolderUpload",
+    "PlaceholderInterface",
+    "ROOT_DISPLAY_NAME",
+    "SettingsInterface",
+    "SHUTDOWN_TIMEOUT_MS",
+    "TRANSFER_ACTION_BUTTON_SIZE",
+    "TRANSFER_ACTION_COLUMN_WIDTH",
+    "TRANSFER_COL_ACTION",
+    "TRANSFER_COL_NAME",
+    "TRANSFER_COL_PROGRESS",
+    "TRANSFER_COL_SIZE",
+    "TRANSFER_COL_SPEED",
+    "TRANSFER_COL_STATUS",
+    "TRANSFER_STATUS_SORT_RANK",
+    "TRANSFER_STATUS_SORT_UNKNOWN_RANK",
+    "TRANSFER_TABLE_HEADERS",
+    "TransferInterface",
+    "UPLOAD_ACTIVE_FILTER_STATUSES",
+    "UPLOAD_STATUS_FILTERS",
+    "UploadConflictDialog",
+    "UploadScanWorker",
+    "UploadSummaryDialog",
+]
 
 MAIN_WINDOW_DEFAULT_SIZE = (900, 600)
 MAIN_WINDOW_MINIMUM_SIZE = (800, 600)
@@ -148,77 +220,17 @@ def _join_distinct_errors(*errors: str | None) -> str:
 
 FILE_SPLITTER_STRETCH_FACTORS = (1, 6)
 ROOT_DISPLAY_NAME = "/"
-TRANSFER_TABLE_HEADERS = ("名称", "大小", "进度", "速度", "状态", "操作")
-TRANSFER_COL_NAME = 0
-TRANSFER_COL_SIZE = 1
-TRANSFER_COL_PROGRESS = 2
-TRANSFER_COL_SPEED = 3
-TRANSFER_COL_STATUS = 4
-TRANSFER_COL_ACTION = 5
-TRANSFER_ACTION_COLUMN_WIDTH = 156
-TRANSFER_ACTION_BUTTON_SIZE = (32, 24)
-# Precomputed once: per-item flag ORs cost ~25% of a full-table render
-# (cProfile on 157-row renders).
-_TRANSFER_RIGHT_COLUMNS = frozenset(
-    {TRANSFER_COL_SIZE, TRANSFER_COL_PROGRESS, TRANSFER_COL_SPEED, TRANSFER_COL_STATUS}
-)
-_TRANSFER_RIGHT_ALIGNMENT = Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignRight
-# Action widgets (4 styled ToolButtons each, ~3.8ms/row with QSS rendering)
-# are only installed for rows near the viewport; scrolling re-installs them
-# via the coalesced progress render.
-ACTION_WIDGET_WINDOW_OVERHANG_ROWS = 20
-# A hidden table (background page / offscreen tests) has no viewport, so
-# small row counts keep the old install-everything semantics for direct
-# cellWidget reads; larger hidden tables skip widgets entirely — building
-# 157-500 of them took 0.6-1.9s at startup — and the show/segment hooks
-# install the visible window when the page appears.
-HIDDEN_TABLE_FULL_WIDGET_ROW_LIMIT = 100
 FILE_COL_NAME = 0
 FILE_COL_KIND = 1
 FILE_COL_SIZE = 2
+_FILE_RIGHT_COLUMNS = frozenset({FILE_COL_KIND, FILE_COL_SIZE})
+_MISSING_ITEM_STATUS = "目标对象不在当前列表中（可能已被移动或删除）"
 FILE_TYPE_FILTER_ALL = "全部"
 FILE_TYPE_FILTER_FOLDERS = "仅文件夹"
 FILE_TYPE_FILTER_FILES = "仅文件"
 FILE_TYPE_FILTERS = (FILE_TYPE_FILTER_ALL, FILE_TYPE_FILTER_FOLDERS, FILE_TYPE_FILTER_FILES)
-THREAD_JOIN_TIMEOUT_MS = 3000
-# B24：已访问目录 LRU 缓存上限（目录数）；写操作成功后整体失效。
-DIRECTORY_CACHE_MAX_ENTRIES = 128
-# 过滤项对齐 qBittorrent 的状态栏设计：只暴露用户心智状态，内部管线
-# 阶段（等待中/上传中/创建目录中/校验中/合并中）聚合为「进行中」，
-# 细粒度状态仍显示在表格状态列。选中值经 itemData 传递——显示文本
-# 带实时计数（"失败 (1)"），不能直接当过滤键比较。
-UPLOAD_STATUS_FILTERS = (
-    "全部",
-    "进行中",
-    "已暂停",
-    "已完成",
-    "失败",
-    "已取消",
-)
-DOWNLOAD_STATUS_FILTERS = (
-    "全部",
-    "进行中",
-    "已暂停",
-    "已完成",
-    "失败",
-    "已取消",
-)
-UPLOAD_ACTIVE_FILTER_STATUSES = frozenset({"等待中", "上传中", "创建目录中"})
-TERMINAL_TRANSFER_STATUSES = frozenset({"已完成", "失败", "已取消"})
-ACTIVE_DOWNLOAD_STATUSES = frozenset({"等待中", "校验中", "下载中", "合并中"})
-ACTIVE_UPLOAD_STATUSES = frozenset({"等待中", "上传中"})
 DownloadConflictResolution = Literal["skip", "copy"]
-FRAME_STYLE = (
-    "QFrame#frame, QFrame#listFrame {"
-    "border: 1px solid rgba(0, 0, 0, 15);"
-    "border-radius: 5px;"
-    "background: transparent;"
-    "}"
-)
 LOGGER = logging.getLogger(__name__)
-# Keep abandoned (unjoinable) worker threads alive: dropping the last Python
-# reference would delete a still-running QThread and abort the process.
-_THREAD_KEEP_ALIVE: set[QThread] = set()
 # Finished handlers release worker wrappers on the GUI thread; avoid direct
 # finished -> worker.deleteLater, which can destroy PySide wrappers on macOS.
 FIF = FluentIcon
@@ -306,100 +318,6 @@ class NameInputDialog(QDialog):
             self.accept()
 
 
-class BrowserOperationWorker(QObject):
-    """Run one blocking file-browser operation in a worker thread."""
-
-    succeeded = Signal(object)
-    failed = Signal(str)
-    login_required = Signal(str)
-
-    def __init__(self, operation: Callable[[], object]) -> None:
-        super().__init__()
-        self._operation = operation
-
-    def run(self) -> None:
-        """Run the operation and emit exactly one terminal signal."""
-        try:
-            result = self._operation()
-        except FileBrowserLoginRequiredError as exc:
-            self.login_required.emit(str(exc))
-        except FileBrowserError as exc:
-            self.failed.emit(str(exc))
-        except Exception as exc:
-            LOGGER.exception("main_window.operation.unexpected_error")
-            self.failed.emit(str(exc))
-        else:
-            self.succeeded.emit(result)
-
-
-class DownloadWorker(QObject):
-    """Background worker for one ordinary file download."""
-
-    progress = Signal(object, object, str)
-    status_changed = Signal(str, str)
-    connections_changed = Signal(int, int, str)
-    succeeded = Signal(str, str, str)
-    stopped = Signal(str, str)
-    failed = Signal(str, str)
-    login_required = Signal(str, str)
-
-    def __init__(
-        self,
-        file_browser: FileBrowserBackend,
-        item: WopanItem,
-        local_path: Path,
-        task_id: str,
-        control: DownloadTaskControl,
-    ) -> None:
-        super().__init__()
-        self._file_browser = file_browser
-        self._item = item
-        self._local_path = local_path
-        self._task_id = task_id
-        self._control = control
-
-    def run(self) -> None:
-        """Run the blocking download in a worker thread."""
-        try:
-            try:
-                result = self._file_browser.download_file(
-                    self._item,
-                    self._local_path,
-                    lambda bytes_done, total_bytes: self.progress.emit(
-                        bytes_done, total_bytes, self._task_id
-                    ),
-                    status_callback=lambda status: self.status_changed.emit(status, self._task_id),
-                    connection_callback=lambda active, maximum: self.connections_changed.emit(
-                        active, maximum, self._task_id
-                    ),
-                    control=self._control,
-                    task_id=self._task_id,
-                )
-            except TypeError as exc:
-                if "unexpected keyword argument" not in str(exc):
-                    raise
-                result = self._file_browser.download_file(
-                    self._item,
-                    self._local_path,
-                    lambda bytes_done, total_bytes: self.progress.emit(
-                        bytes_done, total_bytes, self._task_id
-                    ),
-                )
-        except FileBrowserLoginRequiredError as exc:
-            self.login_required.emit(str(exc), self._task_id)
-        except FileBrowserError as exc:
-            self.failed.emit(str(exc), self._task_id)
-        except Exception as exc:
-            LOGGER.exception("main_window.download.unexpected_error")
-            self.failed.emit(str(exc), self._task_id)
-        else:
-            status = getattr(result, "status", "已完成")
-            if status == "已完成":
-                self.succeeded.emit(self._item.name, str(self._local_path), self._task_id)
-                return
-            self.stopped.emit(str(status), self._task_id)
-
-
 class UploadScanWorker(QObject):
     """Scan dropped local paths without touching the GUI thread."""
 
@@ -409,6 +327,7 @@ class UploadScanWorker(QObject):
     def __init__(self, paths: tuple[Path, ...]) -> None:
         super().__init__()
         self._paths = paths
+        self.session_generation: int | None = None
 
     def run(self) -> None:
         try:
@@ -638,164 +557,6 @@ class DroppableTableWidget(TableWidget):
             event.ignore()  # type: ignore[attr-defined]
 
 
-class UploadWorker(QObject):
-    """Background worker for one ordinary file upload."""
-
-    progress = Signal(object, object, str)
-    succeeded = Signal(object, str)
-    failed = Signal(str, str)
-    login_required = Signal(str, str)
-    cancelled = Signal(str)
-
-    def __init__(
-        self,
-        file_browser: FileBrowserBackend,
-        parent_id: str,
-        local_path: Path,
-        task_id: str,
-        upload_name: str | None = None,
-    ) -> None:
-        super().__init__()
-        self._file_browser = file_browser
-        self._parent_id = parent_id
-        self._local_path = local_path
-        self._task_id = task_id
-        self._upload_name = upload_name
-        self._cancel_requested = threading.Event()
-        self._pause_requested = threading.Event()
-        self._resume_requested = threading.Event()
-        self._abandon_requested = threading.Event()
-        self._resume_requested.set()
-        self._cancel_hook: Callable[[], bool] | None = None
-
-    def request_pause(self) -> None:
-        """Pause after the current upload request reaches a safe check."""
-        self._pause_requested.set()
-        self._resume_requested.clear()
-
-    def request_resume(self) -> None:
-        """Allow a paused upload to continue."""
-        self._pause_requested.clear()
-        self._resume_requested.set()
-
-    def request_cancel(self) -> None:
-        self._cancel_requested.set()
-        self._resume_requested.set()
-
-    def request_abandon(self) -> None:
-        """Stop a paused upload at application close, keeping its session.
-
-        Unlike cancel, the persisted session (completed parts) is preserved
-        and no terminal event is emitted: the row keeps its「已暂停」status
-        so the next start resumes from the stored parts.
-        """
-        self._abandon_requested.set()
-        self._cancel_requested.set()
-        self._resume_requested.set()
-        hook = self._cancel_hook
-        if hook is not None:
-            hook.preserve_session = True  # type: ignore[attr-defined]
-
-    def _upload_stop_requested(self) -> bool:
-        while self._pause_requested.is_set() and not self._cancel_requested.is_set():
-            self._resume_requested.wait()
-        return self._cancel_requested.is_set()
-
-    def _upload_progress_callback(self, bytes_done: int, total_bytes: int) -> None:
-        self._upload_stop_requested()
-        self.progress.emit(bytes_done, total_bytes, self._task_id)
-
-    def _make_cancel_hook(self) -> Callable[[], bool]:
-        # 独立函数对象而非绑定方法：request_abandon 通过 preserve_session
-        # 属性告知服务层「关闭退出，保留会话分片」（绑定方法无法挂属性）。
-        def cancel_requested() -> bool:
-            return self._upload_stop_requested()
-
-        cancel_requested.preserve_session = False  # type: ignore[attr-defined]
-        return cancel_requested
-
-    def run(self) -> None:
-        """Run the blocking upload in a worker thread."""
-        cancel_hook = self._make_cancel_hook()
-        self._cancel_hook = cancel_hook
-        try:
-            if self._upload_stop_requested():
-                raise FileBrowserUploadCancelledError("上传已取消")
-
-            def progress_callback(bytes_done: int, total_bytes: int) -> None:
-                self._upload_progress_callback(bytes_done, total_bytes)
-
-            try:
-                try:
-                    if self._upload_name is None:
-                        item = self._file_browser.upload_file(
-                            self._parent_id,
-                            self._local_path,
-                            progress_callback=progress_callback,
-                            cancel_requested=cancel_hook,
-                        )
-                    else:
-                        item = self._file_browser.upload_file(
-                            self._parent_id,
-                            self._local_path,
-                            upload_name=self._upload_name,
-                            progress_callback=progress_callback,
-                            cancel_requested=cancel_hook,
-                        )
-                except TypeError as exc:
-                    if "unexpected keyword argument 'cancel_requested'" not in str(exc):
-                        raise
-                    if self._upload_name is None:
-                        item = self._file_browser.upload_file(
-                            self._parent_id, self._local_path, progress_callback=progress_callback
-                        )
-                    else:
-                        item = self._file_browser.upload_file(
-                            self._parent_id,
-                            self._local_path,
-                            upload_name=self._upload_name,
-                            progress_callback=progress_callback,
-                        )
-            except TypeError as exc:
-                if "unexpected keyword argument 'progress_callback'" not in str(exc):
-                    raise
-                if self._upload_name is None:
-                    item = self._file_browser.upload_file(self._parent_id, self._local_path)
-                else:
-                    item = self._file_browser.upload_file(
-                        self._parent_id, self._local_path, upload_name=self._upload_name
-                    )
-            if self._upload_stop_requested():
-                raise FileBrowserUploadCancelledError("上传已取消")
-        except FileBrowserUploadCancelledError:
-            if self._abandon_requested.is_set():
-                # 关闭退出：保留已暂停状态与持久化会话，不发终态事件。
-                return
-            self.cancelled.emit(self._task_id)
-        except FileBrowserLoginRequiredError as exc:
-            if self._abandon_requested.is_set():
-                # 关闭退出与登录过期的竞态：行保持原状态（重启后续传时
-                # 服务层会再次报登录过期），不在关闭途中改写状态。
-                return
-            self.login_required.emit(str(exc), self._task_id)
-        except FileBrowserError as exc:
-            if self._abandon_requested.is_set():
-                # 关闭退出与网络错误的竞态：会话已由服务层按 preserve 语义
-                # 标记（失败时保留分片），行保持原状态，不发终态事件。
-                return
-            if self._upload_stop_requested():
-                self.cancelled.emit(self._task_id)
-            else:
-                self.failed.emit(str(exc), self._task_id)
-        except Exception as exc:
-            LOGGER.exception("main_window.upload.unexpected_error")
-            if self._abandon_requested.is_set():
-                return
-            self.failed.emit(str(exc), self._task_id)
-        else:
-            self.succeeded.emit(item, self._task_id)
-
-
 class PlaceholderInterface(QWidget):
     """Navigation placeholder for stages that are visible but not implemented yet."""
 
@@ -814,97 +575,6 @@ class PlaceholderInterface(QWidget):
         layout.addStretch(1)
 
 
-@dataclass(slots=True)
-class PendingUploadTask:
-    """One upload waiting for an ordinary upload worker slot."""
-
-    parent_id: str
-    local_path: Path
-    task_id: str
-    upload_name: str | None
-    show_enqueue_status: bool
-
-
-@dataclass(slots=True)
-class TransferRecord:
-    """UI-owned in-memory transfer task row."""
-
-    task_id: str
-    direction: str
-    name: str
-    size: int | None
-    target_path: Path | None = None
-    status: str = "等待中"
-    bytes_done: int = 0
-    total_bytes: int | None = None
-    speed_bps: float = 0.0
-    active_connections: int = 0
-    max_connections: int = 1
-    can_resume: bool = False
-    error: str = ""
-    upload_parent_id: str | None = None
-    upload_name: str | None = None
-    upload_retryable: bool = False
-    created_at: float = 0.0
-    updated_at: float = 0.0
-    # Wall-clock epochs persisted by the history store; the monotonic fields
-    # above stay process-local and keep serving the speed sampler.
-    created_at_epoch: float = 0.0
-    updated_at_epoch: float = 0.0
-
-    def __post_init__(self) -> None:
-        now = time.monotonic()
-        if self.created_at <= 0:
-            self.created_at = now
-        if self.updated_at <= 0:
-            self.updated_at = self.created_at
-        wall_now = time.time()
-        if self.created_at_epoch <= 0:
-            self.created_at_epoch = wall_now
-        if self.updated_at_epoch <= 0:
-            self.updated_at_epoch = self.created_at_epoch
-
-    @property
-    def progress_percent(self) -> int:
-        if self.status == "已完成":
-            return 100
-        total = self.total_bytes or self.size
-        if not total or total <= 0:
-            return 0
-        return max(0, min(100, int(self.bytes_done * 100 / total)))
-
-
-class TransferRecordPersistence(Protocol):
-    """Persistence contract for transfer records (UI-side, Qt-free boundary).
-
-    Implementations live in the app layer and must never raise: persistence is
-    best-effort, and a failed write degrades to the in-memory row.
-    """
-
-    def save_record(self, record: TransferRecord) -> None:
-        """Upsert one full record row."""
-
-    def update_record_progress(
-        self,
-        direction: str,
-        task_id: str,
-        *,
-        bytes_done: int,
-        active_connections: int,
-        updated_at: float,
-    ) -> None:
-        """Persist progress-only fields of one row (no-op when the row is gone)."""
-
-    def delete_records(self, direction: str, task_ids: Iterable[str]) -> None:
-        """Delete rows by (direction, task id)."""
-
-    def load_history(self) -> tuple[TransferRecord, ...]:
-        """Load all persisted rows ordered by update time ascending."""
-
-    def purge_stale_records(self, max_age_days: int = ...) -> tuple[tuple[str, str], ...]:
-        """Delete retention-expired terminal rows; return their (direction, task_id) keys."""
-
-
 def _file_kind_rank(item: WopanItem) -> int:
     return 0 if item.kind is WopanItemKind.FOLDER else 1
 
@@ -917,38 +587,6 @@ FILE_TABLE_SORT_KEYS: dict[int, Callable[[WopanItem], object]] = {
     FILE_COL_SIZE: lambda item: item.size or 0,
 }
 
-# Transfer-page status sort rank: active transfers first, then waiting and
-# intermediate stages, then paused/failed, terminal statuses last. Unknown
-# statuses (future vocabulary) sort after every known one.
-TRANSFER_STATUS_SORT_RANK = {
-    "上传中": 0,
-    "下载中": 0,
-    "等待中": 1,
-    "创建目录中": 2,
-    "校验中": 2,
-    "合并中": 2,
-    "已暂停": 3,
-    "失败": 4,
-    "已完成": 5,
-    "已取消": 6,
-}
-TRANSFER_STATUS_SORT_UNKNOWN_RANK = len(TRANSFER_STATUS_SORT_RANK)
-
-
-def _transfer_record_status_rank(record: TransferRecord) -> int:
-    return TRANSFER_STATUS_SORT_RANK.get(record.status, TRANSFER_STATUS_SORT_UNKNOWN_RANK)
-
-
-# Transfer-page header-click sort keys: only static columns (name/size/status)
-# are sortable — progress/speed change every coalesced render and would
-# reshuffle rows, the action column holds widgets.
-TRANSFER_TABLE_SORT_KEYS: dict[int, Callable[[TransferRecord], object]] = {
-    TRANSFER_COL_NAME: lambda record: record.name.casefold(),
-    TRANSFER_COL_SIZE: lambda record: record.size or 0,
-    TRANSFER_COL_STATUS: _transfer_record_status_rank,
-}
-
-
 @dataclass(frozen=True, slots=True)
 class PendingFolderUpload:
     """One folder upload waiting for its preparation slot."""
@@ -958,1193 +596,6 @@ class PendingFolderUpload:
     root_name: str | None
     record_id: str
     merge: bool = False
-
-
-class TransferInterface(QWidget):
-    """Transfer center aligned with the sibling Fluent client."""
-
-    PROGRESS_RENDER_INTERVAL_MS = 150
-    SPEED_SAMPLE_INTERVAL_MS = 1000
-    PROGRESS_PERSIST_INTERVAL_MS = 2000
-    # Statuses during which bytes are expected to flow; only these are sampled.
-    # Waiting/creating-dir/verifying/merging/paused/terminal tasks show no
-    # active speed (R5).
-    SAMPLING_STATUSES = frozenset({"上传中", "下载中"})
-
-    remove_records_requested = Signal(str, object)
-    open_download_folder_requested = Signal(object)
-    pause_download_requested = Signal(str)
-    resume_download_requested = Signal(str)
-    cancel_download_requested = Signal(str)
-    pause_uploads_requested = Signal(object)
-    resume_uploads_requested = Signal(object)
-    pause_downloads_requested = Signal(object)
-    resume_downloads_requested = Signal(object)
-    retry_upload_requested = Signal(object)
-    # 目录准备/排队批次没有列表行（qB/传统网盘语义），取消入口走这个信号。
-    folder_prepare_cancel_requested = Signal()
-
-    def __init__(
-        self,
-        parent: QWidget | None = None,
-        *,
-        persistence: TransferRecordPersistence | None = None,
-    ) -> None:
-        super().__init__(parent)
-        self.setObjectName("TransferInterface")
-        self.upload_records: list[TransferRecord] = []
-        self.download_records: list[TransferRecord] = []
-        self.upload_status_filter = "全部"
-        self.download_status_filter = "全部"
-        # Header-click sort state per table (session-persistent, not on disk);
-        # the rendered sequence is status-filter + sort over the backing list.
-        self._upload_sort_state = TableSortState()
-        self._download_sort_state = TableSortState()
-        self._active_direction = "download"
-        self._pending_progress_directions: set[str] = set()
-        self._progress_render_scheduled = False
-        # Batch render coalescing: >0 while batch_updates() is active.
-        self._batch_depth = 0
-        self._batch_render_directions: set[str] = set()
-        self._speed_estimators: dict[tuple[str, str], TransferRateEstimator] = {}
-        # Injectable for tests; must return a fresh TransferRateEstimator.
-        self._new_speed_estimator: Callable[[], TransferRateEstimator] = TransferRateEstimator
-        self._speed_sampler = QTimer(self)
-        self._speed_sampler.setInterval(self.SPEED_SAMPLE_INTERVAL_MS)
-        self._speed_sampler.timeout.connect(self._sample_speeds)
-        # History persistence: progress-only writes coalesce behind a 2 s tick;
-        # status/error/terminal/add/remove writes stay immediate (design.md 3).
-        self._persistence = persistence
-        self._persist_dirty: set[tuple[str, str]] = set()
-        self._persist_timer = QTimer(self)
-        self._persist_timer.setInterval(self.PROGRESS_PERSIST_INTERVAL_MS)
-        self._persist_timer.timeout.connect(self._flush_pending_record_persist)
-        self._main_layout = QVBoxLayout(self)
-        self._main_layout.setContentsMargins(24, 20, 24, 24)
-        self._main_layout.setSpacing(12)
-
-        self._build_top_bar()
-        self._build_content()
-        self._connect_signals()
-        self._render_all()
-        self._on_segment_changed("download")
-
-    def add_upload_record(
-        self, record: TransferRecord, *, render: bool = True, persist: bool = True
-    ) -> None:
-        """Add or replace an upload task row."""
-        self._on_record_added("upload", record)
-        self._upsert_record(self.upload_records, record)
-        if persist:
-            self._save_record(record)
-        if render:
-            self.flush_progress_render()
-            self._render_direction("upload")
-
-    def add_download_record(
-        self, record: TransferRecord, *, render: bool = True, persist: bool = True
-    ) -> None:
-        """Add or replace a download task row."""
-        self._on_record_added("download", record)
-        self._upsert_record(self.download_records, record)
-        if persist:
-            self._save_record(record)
-        if render:
-            self.flush_progress_render()
-            self._render_direction("download")
-
-    def _on_record_added(self, direction: str, record: TransferRecord) -> None:
-        """Reset speed state for a (re-)added record; recovered tasks re-baseline."""
-        self._speed_estimators.pop((direction, record.task_id), None)
-        if record.status in self.SAMPLING_STATUSES:
-            self._ensure_speed_sampler()
-
-    def update_record(
-        self,
-        direction: str,
-        task_id: str,
-        *,
-        status: str | None = None,
-        bytes_done: int | None = None,
-        total_bytes: int | None = None,
-        active_connections: int | None = None,
-        max_connections: int | None = None,
-        can_resume: bool | None = None,
-        error: str | None = None,
-    ) -> None:
-        """Update a visible transfer record."""
-        record = self._find_record(direction, task_id)
-        if record is None:
-            return
-        previous_status = record.status
-        now = time.monotonic()
-        # Progress-class fields (bytes/total/connections) display in the
-        # progress and speed columns only; classifying them as structural
-        # made every per-part progress callback render the whole table and
-        # commit sqlite synchronously (py-spy: GUI thread pegged in
-        # _render_table from _on_upload_progress; 4.24ms/signal vs 0.004ms
-        # coalesced). Status/error/resume/max-connections still render now.
-        progress_only = (
-            status is None and max_connections is None and can_resume is None and error is None
-        )
-        if status is not None:
-            record.status = status
-        if total_bytes is not None:
-            record.total_bytes = total_bytes
-            record.size = total_bytes
-        if active_connections is not None:
-            record.active_connections = max(0, active_connections)
-        if max_connections is not None:
-            record.max_connections = max(1, max_connections)
-        if can_resume is not None:
-            record.can_resume = can_resume
-        if bytes_done is not None:
-            # Progress callbacks only carry cumulative bytes; the speed comes
-            # from the 1-second sampler (R1/R2), never from callback intervals.
-            record.bytes_done = max(0, bytes_done)
-        if error is not None:
-            record.error = error
-        if record.status in TERMINAL_TRANSFER_STATUSES:
-            # Terminal: zero the speed and release estimator state (R5).
-            self._speed_estimators.pop((direction, task_id), None)
-            record.speed_bps = 0.0
-            record.active_connections = 0
-        elif status is not None and status != previous_status:
-            # Status transition (pause/resume/waiting/...): re-baseline so the
-            # paused or transitional span is never counted into a new rate.
-            estimator = self._speed_estimators.get((direction, task_id))
-            if estimator is not None:
-                estimator.reset()
-            record.speed_bps = 0.0
-            if record.status in self.SAMPLING_STATUSES:
-                self._ensure_speed_sampler()
-        record.updated_at = now
-        record.updated_at_epoch = time.time()
-        if record.status in TERMINAL_TRANSFER_STATUSES:
-            self._discard_pending_progress(direction)
-            self._save_record(record)
-            self._render_direction(direction)
-        elif progress_only:
-            self._mark_record_progress_dirty(direction, task_id)
-            self._schedule_progress_render(direction)
-        else:
-            self._discard_pending_progress(direction)
-            self._save_record(record)
-            self._render_direction(direction)
-
-    def _save_record(self, record: TransferRecord) -> None:
-        """Write one full record row through the persistence boundary (best-effort)."""
-        self._persist_dirty.discard((record.direction, record.task_id))
-        if self._persistence is not None:
-            self._persistence.save_record(record)
-
-    def _mark_record_progress_dirty(self, direction: str, task_id: str) -> None:
-        """Queue one progress-only write behind the 2-second persistence tick."""
-        if self._persistence is None:
-            return
-        self._persist_dirty.add((direction, task_id))
-        if not self._persist_timer.isActive():
-            self._persist_timer.start()
-
-    def _flush_pending_record_persist(self) -> None:
-        """Write every pending progress-only row through the persistence boundary."""
-        if not self._persist_dirty:
-            self._persist_timer.stop()
-            return
-        pending = tuple(self._persist_dirty)
-        self._persist_dirty.clear()
-        for direction, task_id in pending:
-            record = self._find_record(direction, task_id)
-            # A removed record's row is already deleted from the database by
-            # remove_records; a late flush must not resurrect it.
-            if record is None or self._persistence is None:
-                continue
-            self._persistence.update_record_progress(
-                direction,
-                task_id,
-                bytes_done=record.bytes_done,
-                active_connections=record.active_connections,
-                updated_at=record.updated_at_epoch,
-            )
-        if not self._persist_dirty:
-            self._persist_timer.stop()
-
-    def stop_record_persistence(self) -> None:
-        """Flush pending progress writes and stop the tick; called on window close."""
-        self._persist_timer.stop()
-        self._flush_pending_record_persist()
-
-    def _discard_pending_progress(self, direction: str) -> None:
-        """Drop one direction's pending coalesced render; the caller renders it now."""
-        self._pending_progress_directions.discard(direction)
-
-    def flush_progress_render(self) -> None:
-        """Render pending progress updates immediately; intended for tests and terminal updates."""
-        if not self._pending_progress_directions:
-            self._progress_render_scheduled = False
-            return
-        pending = tuple(self._pending_progress_directions)
-        self._pending_progress_directions.clear()
-        self._progress_render_scheduled = False
-        for direction in pending:
-            self._render_direction(direction)
-
-    def _schedule_progress_render(self, direction: str) -> None:
-        self._pending_progress_directions.add(direction)
-        if self._progress_render_scheduled:
-            return
-        self._progress_render_scheduled = True
-        QTimer.singleShot(self.PROGRESS_RENDER_INTERVAL_MS, self.flush_progress_render)
-
-    def _render_direction(self, direction: str) -> None:
-        # Defers while batch_updates() is active: record adds/removals/status
-        # changes each rebuild the whole table (and every row's action
-        # widgets), and a tight loop of N mutations inside one slot would
-        # create N table-loads of widgets whose deferred deletes can only run
-        # after the slot returns (the folder-upload batch freeze).
-        if self._batch_depth:
-            self._batch_render_directions.add(direction)
-            return
-        if direction == "upload":
-            self._render_upload_table()
-        else:
-            self._render_download_table()
-
-    @contextmanager
-    def batch_updates(self) -> Iterator[None]:
-        """Coalesce table renders across a batch of record mutations.
-
-        On exit each direction touched inside the batch renders exactly once,
-        so a batch of N mutations costs one render instead of N; nested
-        batches coalesce into the outermost one.
-        """
-        self._batch_depth += 1
-        try:
-            yield
-        finally:
-            self._batch_depth -= 1
-            if self._batch_depth == 0 and self._batch_render_directions:
-                directions = tuple(self._batch_render_directions)
-                self._batch_render_directions.clear()
-                for direction in directions:
-                    self._render_direction(direction)
-
-    def _ensure_speed_sampler(self) -> None:
-        """Start the 1-second speed tick; runs only while active tasks exist."""
-        if not self._speed_sampler.isActive():
-            self._speed_sampler.start()
-
-    def stop_speed_sampler(self) -> None:
-        """Stop the speed tick; called on window close so no timer outlives it."""
-        self._speed_sampler.stop()
-
-    def _sample_speeds(self) -> None:
-        """Sampler tick (GUI thread): advance each active task's estimator.
-
-        Updates only the speed cells and the direction total labels; it never
-        rebuilds the table (R6). Stops itself when no task is transferring.
-        """
-        has_active = False
-        for direction in ("upload", "download"):
-            records = self.upload_records if direction == "upload" else self.download_records
-            table = self.upload_table if direction == "upload" else self.download_table
-            visible = (
-                self._filtered_upload_records()
-                if direction == "upload"
-                else self._filtered_download_records()
-            )
-            for record in records:
-                if record.status not in self.SAMPLING_STATUSES:
-                    continue
-                has_active = True
-                key = (direction, record.task_id)
-                estimator = self._speed_estimators.get(key)
-                if estimator is None:
-                    estimator = self._new_speed_estimator()
-                    self._speed_estimators[key] = estimator
-                record.speed_bps = max(0.0, estimator.sample(record.bytes_done))
-            for row, record in enumerate(visible):
-                if record.status not in self.SAMPLING_STATUSES:
-                    continue
-                speed_item = table.item(row, TRANSFER_COL_SPEED)
-                if (
-                    speed_item is not None
-                    and speed_item.data(Qt.ItemDataRole.UserRole) == record.task_id
-                ):
-                    speed_item.setText(_format_speed(record.speed_bps))
-            self._update_total_speed(direction)
-        if not has_active:
-            self._speed_sampler.stop()
-
-    def remove_records(self, direction: str, task_ids: set[str]) -> None:
-        """Remove task rows by id."""
-        if task_ids:
-            # 审计日志：历史上传输列表曾出现整表行无端消失且无法溯源，
-            # 所有删除入口现在都留痕（方向/数量/样本 id）。
-            LOGGER.info(
-                "transfer.records.remove direction=%s count=%s ids_sample=%s",
-                direction,
-                len(task_ids),
-                sorted(task_ids)[:5],
-            )
-        if direction == "upload":
-            self.upload_records = [
-                record for record in self.upload_records if record.task_id not in task_ids
-            ]
-            self.flush_progress_render()
-            self._render_direction("upload")
-        else:
-            self.download_records = [
-                record for record in self.download_records if record.task_id not in task_ids
-            ]
-            self.flush_progress_render()
-            self._render_direction("download")
-        for task_id in task_ids:
-            self._speed_estimators.pop((direction, task_id), None)
-            self._persist_dirty.discard((direction, task_id))
-        if self._persistence is not None:
-            self._persistence.delete_records(direction, task_ids)
-
-    def active_download_folder(self) -> Path | None:
-        """Return selected download folder or the latest download folder."""
-        visible = self._filtered_download_records()
-        row = self.download_table.currentRow()
-        if 0 <= row < len(visible) and visible[row].target_path is not None:
-            return visible[row].target_path.parent
-        for record in reversed(self.download_records):
-            if record.target_path is not None:
-                return record.target_path.parent
-        return None
-
-    def _build_top_bar(self) -> None:
-        top_bar = QFrame(self)
-        top_bar.setObjectName("frame")
-        top_bar.setStyleSheet(FRAME_STYLE)
-        self.top_bar_frame = top_bar
-        top_layout = QHBoxLayout(top_bar)
-        top_layout.setContentsMargins(12, 10, 12, 10)
-        top_layout.setSpacing(8)
-
-        self.title_label = BodyLabel("传输管理", top_bar)
-        self.segmented_widget = SegmentedWidget(top_bar)
-        self.segmented_widget.addItem("upload", "上传", icon=FIF.UP.icon())
-        self.segmented_widget.addItem("download", "下载", icon=FIF.DOWNLOAD.icon())
-        self.segmented_widget.setCurrentItem("download")
-
-        self.upload_filter_label = BodyLabel("状态", top_bar)
-        self.upload_filter_combo = ComboBox(top_bar)
-        self.upload_filter_combo.addItems(list(UPLOAD_STATUS_FILTERS))
-        for index, name in enumerate(UPLOAD_STATUS_FILTERS):
-            self.upload_filter_combo.setItemData(index, name)
-        self.upload_filter_combo.setMinimumWidth(140)
-
-        self.download_filter_label = BodyLabel("状态", top_bar)
-        self.download_filter_combo = ComboBox(top_bar)
-        self.download_filter_combo.addItems(list(DOWNLOAD_STATUS_FILTERS))
-        for index, name in enumerate(DOWNLOAD_STATUS_FILTERS):
-            self.download_filter_combo.setItemData(index, name)
-        self.download_filter_combo.setMinimumWidth(140)
-        self.open_download_folder_button = PushButton(
-            FIF.FOLDER.icon(),
-            "打开下载文件夹",
-            top_bar,
-        )
-        self.cancel_folder_prepare_button = PushButton(
-            FIF.CANCEL.icon(),
-            "取消目录创建",
-            top_bar,
-        )
-        self.cancel_folder_prepare_button.hide()
-
-        top_layout.addWidget(self.title_label)
-        top_layout.addWidget(self.segmented_widget)
-        top_layout.addStretch(1)
-        top_layout.addWidget(self.upload_filter_label)
-        top_layout.addWidget(self.upload_filter_combo)
-        top_layout.addWidget(self.download_filter_label)
-        top_layout.addWidget(self.download_filter_combo)
-        top_layout.addWidget(self.cancel_folder_prepare_button)
-        top_layout.addWidget(self.open_download_folder_button)
-        self._main_layout.addWidget(top_bar)
-
-    def _build_content(self) -> None:
-        self.upload_frame = self._build_table_frame("upload")
-        self.download_frame = self._build_table_frame("download")
-        self._main_layout.addWidget(self.upload_frame, 1)
-        self._main_layout.addWidget(self.download_frame, 1)
-
-    def _build_table_frame(self, direction: str) -> QFrame:
-        frame = QFrame(self)
-        frame.setObjectName("frame")
-        frame.setStyleSheet(FRAME_STYLE)
-        layout = QVBoxLayout(frame)
-        layout.setContentsMargins(0, 8, 0, 0)
-        layout.setSpacing(0)
-
-        batch_bar, buttons = self._build_batch_toolbar(frame)
-        table = TableWidget(frame)
-        table.setColumnCount(len(TRANSFER_TABLE_HEADERS))
-        table.setHorizontalHeaderLabels(list(TRANSFER_TABLE_HEADERS))
-        table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
-        table.setSelectionMode(QAbstractItemView.SelectionMode.ExtendedSelection)
-        table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
-        table.setAlternatingRowColors(True)
-        table.setBorderRadius(8)
-        table.setBorderVisible(True)
-        vertical_header = table.verticalHeader()
-        if vertical_header is not None:  # pragma: no cover - docs/testing-exemptions.md
-            vertical_header.hide()
-        header = table.horizontalHeader()
-        if header is not None:  # pragma: no cover - docs/testing-exemptions.md
-            header.setSectionResizeMode(TRANSFER_COL_NAME, QHeaderView.ResizeMode.Stretch)
-            for column in range(1, len(TRANSFER_TABLE_HEADERS)):
-                if column == TRANSFER_COL_ACTION:
-                    header.setSectionResizeMode(column, QHeaderView.ResizeMode.Fixed)
-                    header.resizeSection(column, TRANSFER_ACTION_COLUMN_WIDTH)
-                else:
-                    header.setSectionResizeMode(column, QHeaderView.ResizeMode.ResizeToContents)
-            # Header-click sorting is data-level; the indicator is visual only
-            # (widget sorting stays disabled — formatted sizes and the fixed
-            # status rank must not go through Qt's text sort).
-            header.setSortIndicatorShown(True)
-            # QHeaderView's untouched indicator section is an out-of-range
-            # sentinel; clear it to -1 so "no sort" is always observable.
-            sync_sort_indicator(header, TableSortState())
-            header.sectionClicked.connect(partial(self._on_table_header_clicked, direction))
-        # Rows scrolled into view need their texts diffed and their action
-        # widgets installed (widgets are viewport-windowed); the coalesced
-        # 150ms progress render does both without a per-scroll storm.
-        table.verticalScrollBar().valueChanged.connect(
-            lambda _value, direction=direction: self._schedule_progress_render(direction)
-        )
-
-        layout.addWidget(batch_bar)
-        layout.addWidget(table)
-        buttons["retry"].setVisible(direction == "upload")
-        if direction == "upload":
-            self.upload_batch_bar = batch_bar
-            self.upload_batch_buttons = buttons
-            self.upload_table = table
-        else:
-            self.download_batch_bar = batch_bar
-            self.download_batch_buttons = buttons
-            self.download_table = table
-        return frame
-
-    def _build_batch_toolbar(self, parent: QWidget) -> tuple[QFrame, dict[str, Any]]:
-        frame = QFrame(parent)
-        layout = QHBoxLayout(frame)
-        layout.setContentsMargins(12, 4, 12, 4)
-        layout.setSpacing(6)
-        select_all_button = PushButton(FIF.CHECKBOX.icon(), "全选", frame)
-        invert_button = PushButton(FIF.SYNC.icon(), "反选", frame)
-        pause_button = PushButton(FIF.PAUSE.icon(), "暂停", frame)
-        resume_button = PushButton(FIF.PLAY.icon(), "继续", frame)
-        retry_button = PushButton(FIF.SYNC.icon(), "重试", frame)
-        delete_button = PushButton(FIF.DELETE.icon(), "删除", frame)
-        for button in (
-            select_all_button,
-            invert_button,
-            pause_button,
-            resume_button,
-            retry_button,
-            delete_button,
-        ):
-            button.setFixedHeight(28)
-            layout.addWidget(button)
-        layout.addStretch(1)
-        count_label = BodyLabel("已选 0 项", frame)
-        speed_label = BodyLabel("总速度: --", frame)
-        layout.addWidget(count_label)
-        layout.addSpacing(16)
-        layout.addWidget(speed_label)
-        return frame, {
-            "select_all": select_all_button,
-            "invert": invert_button,
-            "pause": pause_button,
-            "resume": resume_button,
-            "retry": retry_button,
-            "delete": delete_button,
-            "count": count_label,
-            "speed": speed_label,
-        }
-
-    def _connect_signals(self) -> None:
-        self.segmented_widget.currentItemChanged.connect(self._on_segment_changed)
-        self.upload_filter_combo.currentIndexChanged.connect(self._on_upload_filter_changed)
-        self.download_filter_combo.currentIndexChanged.connect(self._on_download_filter_changed)
-        self.open_download_folder_button.clicked.connect(self._request_open_download_folder)
-        self.cancel_folder_prepare_button.clicked.connect(self.folder_prepare_cancel_requested.emit)
-        self.upload_table.itemSelectionChanged.connect(lambda: self._update_batch_bar("upload"))
-        self.download_table.itemSelectionChanged.connect(lambda: self._update_batch_bar("download"))
-        self.upload_batch_buttons["select_all"].clicked.connect(
-            lambda: self._select_all(self.upload_table)
-        )
-        self.upload_batch_buttons["invert"].clicked.connect(
-            lambda: self._invert_selection(self.upload_table, len(self._filtered_upload_records()))
-        )
-        self.upload_batch_buttons["delete"].clicked.connect(
-            lambda: self._request_delete_selected("upload")
-        )
-        self.upload_batch_buttons["retry"].clicked.connect(self._request_retry_selected_uploads)
-        self.upload_batch_buttons["pause"].clicked.connect(
-            lambda: self._request_pause_selected("upload")
-        )
-        self.upload_batch_buttons["resume"].clicked.connect(
-            lambda: self._request_resume_selected("upload")
-        )
-        self.download_batch_buttons["select_all"].clicked.connect(
-            lambda: self._select_all(self.download_table)
-        )
-        self.download_batch_buttons["invert"].clicked.connect(
-            lambda: self._invert_selection(
-                self.download_table,
-                len(self._filtered_download_records()),
-            )
-        )
-        self.download_batch_buttons["delete"].clicked.connect(
-            lambda: self._request_delete_selected("download")
-        )
-        self.download_batch_buttons["pause"].clicked.connect(
-            lambda: self._request_pause_selected("download")
-        )
-        self.download_batch_buttons["resume"].clicked.connect(
-            lambda: self._request_resume_selected("download")
-        )
-
-    def _render_all(self) -> None:
-        self._render_upload_table()
-        self._render_download_table()
-
-    def _on_segment_changed(self, route_key: str) -> None:
-        self._active_direction = route_key
-        is_upload = route_key == "upload"
-        self.upload_frame.setVisible(is_upload)
-        self.download_frame.setVisible(not is_upload)
-        self.upload_filter_label.setVisible(is_upload)
-        self.upload_filter_combo.setVisible(is_upload)
-        self.download_filter_label.setVisible(not is_upload)
-        self.download_filter_combo.setVisible(not is_upload)
-        self.open_download_folder_button.setVisible(not is_upload)
-        # The freshly shown table may have skipped widgets while hidden
-        # (large-row windowing); install the visible window soon. Skip when
-        # this page is not visible (e.g. the __init__-time segment setup) so
-        # no stale render request waits around.
-        if self.isVisible():
-            self._schedule_progress_render(route_key)
-
-    def showEvent(self, event: QShowEvent) -> None:
-        super().showEvent(event)
-        # Same reason as the segment hook: rows changed while this page was
-        # hidden, so the visible window's widgets need one render.
-        self._schedule_progress_render(self._active_direction)
-
-    def resizeEvent(self, event: QResizeEvent) -> None:  # noqa: N802 - Qt naming
-        super().resizeEvent(event)
-        # 名称列的省略点是"绘制时"按列宽算的：窗口变宽后已绘制行若未被
-        # 重绘，省略号会停在旧位置、右侧留大片空白（真机 2026-10-07）。
-        # 强制两个表视口重绘一次，绘制期会用当前列宽重新省略；Qt 会对
-        # resize 事件做合并，成本是每次几何变化最多两次全视口重绘。
-        self.upload_table.viewport().update()
-        self.download_table.viewport().update()
-
-    def _on_upload_filter_changed(self, index: int) -> None:
-        data = self.upload_filter_combo.itemData(index)
-        # 文本带计数后缀（"已完成 (5)"），过滤键必须是 itemData 里的规范名。
-        self.upload_status_filter = data if isinstance(data, str) else "全部"
-        self.flush_progress_render()
-        self._render_upload_table()
-
-    def _on_download_filter_changed(self, index: int) -> None:
-        data = self.download_filter_combo.itemData(index)
-        self.download_status_filter = data if isinstance(data, str) else "全部"
-        self.flush_progress_render()
-        self._render_download_table()
-
-    def _render_upload_table(self) -> None:
-        self._refresh_upload_filter_counts()
-        self._render_table(
-            self.upload_table,
-            self._filtered_upload_records(),
-            "upload",
-        )
-        self._update_batch_bar("upload")
-
-    def _render_download_table(self) -> None:
-        self._refresh_download_filter_counts()
-        self._render_table(
-            self.download_table,
-            self._filtered_download_records(),
-            "download",
-        )
-        self._update_batch_bar("download")
-
-    def _render_table(
-        self,
-        table: TableWidget,
-        records: list[TransferRecord],
-        direction: str,
-    ) -> None:
-        # Contract 16 (transfer page): a refill that changes the row-to-task
-        # mapping (record removal/addition/reorder/filter change) shifts row
-        # numbers, so a stale row-number selection would silently point at
-        # another task. Progress-only renders keep the same id sequence and
-        # must preserve the user's selection, hence the conditional clear. It
-        # runs before setRowCount so the synchronous itemSelectionChanged ->
-        # _update_batch_bar reads the already-updated backing record list.
-        rendered_ids: list[object] = []
-        for row in range(table.rowCount()):
-            item = table.item(row, 0)
-            rendered_ids.append(item.data(Qt.ItemDataRole.UserRole) if item is not None else None)
-        expected_ids = [record.task_id for record in records]
-        structural = rendered_ids != expected_ids or table.rowCount() != len(records)
-        if structural:
-            if rendered_ids != expected_ids:
-                table.clearSelection()
-            if table.rowCount() != len(records):
-                self._clear_action_widgets(table)
-            table.setRowCount(len(records))
-        # Fast path: an unchanged id sequence only diffs cell texts in place
-        # (no 5N QTableWidgetItem reallocation, no selection touch); a full
-        # rebuild also diffs because the items above were recreated.
-        first_window_row, last_window_row = self._action_widget_window(table, len(records))
-        for row, record in enumerate(records):
-            values = (
-                record.name,
-                _format_optional_bytes(record.size),
-                self._format_record_progress(record),
-                _format_speed(record.speed_bps),
-                record.status,
-            )
-            in_window = first_window_row <= row <= last_window_row
-            for column, value in enumerate(values):
-                table_item = table.item(row, column)
-                if structural or table_item is None:
-                    # Structural rebuilds must recreate items: after a
-                    # reorder the item at this row belongs to another task,
-                    # so its UserRole id would poison the sequence compare.
-                    table_item = QTableWidgetItem(value)
-                    table_item.setData(Qt.ItemDataRole.UserRole, record.task_id)
-                    if column == TRANSFER_COL_NAME:
-                        # 无论省略位置如何，悬停始终能看到完整名称。
-                        table_item.setToolTip(record.name)
-                    if column in _TRANSFER_RIGHT_COLUMNS:
-                        table_item.setTextAlignment(_TRANSFER_RIGHT_ALIGNMENT)
-                    table.setItem(row, column, table_item)
-                    continue
-                if table_item.text() != value:
-                    table_item.setText(value)
-            self._ensure_row_action_widget(table, row, record, direction, in_window)
-        self._update_total_speed(direction)
-
-    def _action_widget_window(self, table: TableWidget, row_count: int) -> tuple[int, int]:
-        """Return the inclusive row range that keeps live action widgets.
-
-        A shown table materializes widgets only for the viewport plus an
-        overhang, because each row's 4 styled buttons cost ~3.8ms to build
-        and reinstall (measured: 68% of a 1.9s / 500-row history restore was
-        setCellWidget alone). Hidden tables follow
-        HIDDEN_TABLE_FULL_WIDGET_ROW_LIMIT.
-        """
-        if row_count <= 0:
-            return (0, -1)
-        if not table.isVisible():
-            if row_count <= HIDDEN_TABLE_FULL_WIDGET_ROW_LIMIT:
-                return (0, row_count - 1)
-            return (0, -1)
-        viewport = table.viewport()
-        first_row = table.indexAt(QPoint(0, 1)).row()
-        last_row = table.indexAt(QPoint(0, max(1, viewport.height() - 1))).row()
-        if first_row < 0:
-            first_row = 0
-        if last_row < 0:
-            last_row = row_count - 1
-        return (
-            max(0, first_row - ACTION_WIDGET_WINDOW_OVERHANG_ROWS),
-            min(row_count - 1, last_row + ACTION_WIDGET_WINDOW_OVERHANG_ROWS),
-        )
-
-    def _ensure_row_action_widget(
-        self,
-        table: TableWidget,
-        row: int,
-        record: TransferRecord,
-        direction: str,
-        in_window: bool,
-    ) -> None:
-        action_key = (record.task_id, record.status, record.can_resume, record.upload_retryable)
-        widget = table.cellWidget(row, TRANSFER_COL_ACTION)
-        if not in_window:
-            # Strict window: rows outside the viewport+overhang hold no
-            # action widgets — bounded memory, and scroll re-installs via the
-            # coalesced render. A kept widget would also survive row reorders
-            # pointing at another task's handlers.
-            if widget is not None:
-                widget.hide()
-                table.removeCellWidget(row, TRANSFER_COL_ACTION)
-                widget.setParent(None)
-                widget.deleteLater()
-            return
-        if widget is not None and widget.property("action_key") == action_key:
-            return
-        if widget is not None:
-            widget.hide()
-            table.removeCellWidget(row, TRANSFER_COL_ACTION)
-            widget.setParent(None)
-            widget.deleteLater()
-        widget = self._build_row_action_widget(record, direction, table)
-        widget.setProperty("action_key", action_key)
-        table.setCellWidget(row, TRANSFER_COL_ACTION, widget)
-
-    def _build_row_action_widget(
-        self,
-        record: TransferRecord,
-        direction: str,
-        parent: QWidget,
-    ) -> QWidget:
-        widget = QWidget(parent)
-        layout = QHBoxLayout(widget)
-        layout.setContentsMargins(4, 0, 4, 0)
-        layout.setSpacing(4)
-        layout.addStretch(1)
-        if direction == "download":
-            self._add_download_action_buttons(layout, record, widget)
-        else:
-            self._add_upload_action_buttons(layout, record, widget)
-        delete_button = self._build_action_button(FIF.DELETE, "删除", widget)
-        delete_button.setEnabled(
-            direction == "upload"
-            or record.status in TERMINAL_TRANSFER_STATUSES
-            or record.status == "已暂停"
-        )
-        delete_button.clicked.connect(
-            lambda _checked=False, task_id=record.task_id: self._request_delete_ids(
-                direction,
-                {task_id},
-            )
-        )
-        layout.addWidget(delete_button)
-        return widget
-
-    def _add_download_action_buttons(
-        self,
-        layout: QHBoxLayout,
-        record: TransferRecord,
-        parent: QWidget,
-    ) -> None:
-        pause_button = self._build_action_button(FIF.PAUSE, "暂停", parent)
-        pause_button.setEnabled(record.status in ACTIVE_DOWNLOAD_STATUSES)
-        pause_button.clicked.connect(
-            lambda _checked=False, task_id=record.task_id: self.pause_download_requested.emit(
-                task_id
-            )
-        )
-        resume_button = self._build_action_button(FIF.PLAY, "继续", parent)
-        resume_button.setEnabled(record.can_resume and record.status in {"已暂停", "失败"})
-        resume_button.clicked.connect(
-            lambda _checked=False, task_id=record.task_id: self.resume_download_requested.emit(
-                task_id
-            )
-        )
-        cancel_button = self._build_action_button(FIF.CANCEL, "取消", parent)
-        cancel_button.setEnabled(record.status in ACTIVE_DOWNLOAD_STATUSES)
-        cancel_button.clicked.connect(
-            lambda _checked=False, task_id=record.task_id: self.cancel_download_requested.emit(
-                task_id
-            )
-        )
-        layout.addWidget(pause_button)
-        layout.addWidget(resume_button)
-        layout.addWidget(cancel_button)
-
-    def _add_upload_action_buttons(
-        self,
-        layout: QHBoxLayout,
-        record: TransferRecord,
-        parent: QWidget,
-    ) -> None:
-        pause_button = self._build_action_button(FIF.PAUSE, "暂停", parent)
-        pause_button.setEnabled(record.upload_retryable and record.status in ACTIVE_UPLOAD_STATUSES)
-        pause_button.clicked.connect(
-            lambda _checked=False, task_id=record.task_id: self.pause_uploads_requested.emit(
-                {task_id}
-            )
-        )
-        resume_button = self._build_action_button(FIF.PLAY, "继续", parent)
-        resume_button.setEnabled(record.upload_retryable and record.status == "已暂停")
-        resume_button.clicked.connect(
-            lambda _checked=False, task_id=record.task_id: self.resume_uploads_requested.emit(
-                {task_id}
-            )
-        )
-        retry_button = self._build_action_button(FIF.SYNC, "重试", parent)
-        retry_button.setEnabled(record.upload_retryable and record.status == "失败")
-        retry_button.clicked.connect(
-            lambda _checked=False, task_id=record.task_id: self.retry_upload_requested.emit(
-                {task_id}
-            )
-        )
-        layout.addWidget(pause_button)
-        layout.addWidget(resume_button)
-        layout.addWidget(retry_button)
-
-    @staticmethod
-    def _build_action_button(icon: FluentIcon, tooltip: str, parent: QWidget) -> ToolButton:
-        button = ToolButton(icon, parent)
-        button.setToolTip(tooltip)
-        button.setFixedSize(*TRANSFER_ACTION_BUTTON_SIZE)
-        return button
-
-    @staticmethod
-    def _clear_action_widgets(table: TableWidget) -> None:
-        for row in range(table.rowCount()):
-            for column in range(table.columnCount()):
-                widget = table.cellWidget(row, column)
-                if widget is None:
-                    continue
-                widget.hide()
-                table.removeCellWidget(row, column)
-                widget.setParent(None)
-                widget.deleteLater()
-
-    def _filtered_upload_records(self) -> list[TransferRecord]:
-        """Upload render sequence: status filter, then the active column sort."""
-        if self.upload_status_filter == "全部":
-            visible = list(self.upload_records)
-        elif self.upload_status_filter == "进行中":
-            visible = [
-                record
-                for record in self.upload_records
-                if record.status in UPLOAD_ACTIVE_FILTER_STATUSES
-            ]
-        else:
-            visible = [
-                record
-                for record in self.upload_records
-                if record.status == self.upload_status_filter
-            ]
-        return sorted_view(visible, self._upload_sort_state, TRANSFER_TABLE_SORT_KEYS)
-
-    def _filtered_download_records(self) -> list[TransferRecord]:
-        """Download render sequence: status filter, then the active column sort."""
-        if self.download_status_filter == "全部":
-            visible = list(self.download_records)
-        elif self.download_status_filter == "进行中":
-            visible = [
-                record
-                for record in self.download_records
-                if record.status in ACTIVE_DOWNLOAD_STATUSES
-            ]
-        else:
-            visible = [
-                record
-                for record in self.download_records
-                if record.status == self.download_status_filter
-            ]
-        return sorted_view(visible, self._download_sort_state, TRANSFER_TABLE_SORT_KEYS)
-
-    def _filter_count_key_upload(self, status: str) -> str | None:
-        if status in UPLOAD_ACTIVE_FILTER_STATUSES:
-            return "进行中"
-        if status in ("已暂停", "已完成", "失败", "已取消"):
-            return status
-        return None
-
-    def _filter_count_key_download(self, status: str) -> str | None:
-        if status in ACTIVE_DOWNLOAD_STATUSES:
-            return "进行中"
-        if status in ("已暂停", "已完成", "失败", "已取消"):
-            return status
-        return None
-
-    def _refresh_upload_filter_counts(self) -> None:
-        """qB 风格计数：下拉项显示「失败 (2)」，每次表格渲染时同步。
-
-        setItemText 只改显示文本不动索引，不会触发选择变化。
-        """
-        counts = {"全部": len(self.upload_records)}
-        for record in self.upload_records:
-            key = self._filter_count_key_upload(record.status)
-            if key is not None:
-                counts[key] = counts.get(key, 0) + 1
-        combo = self.upload_filter_combo
-        for index in range(combo.count()):
-            name = combo.itemData(index)
-            if isinstance(name, str):
-                combo.setItemText(index, f"{name} ({counts.get(name, 0)})")
-
-    def _refresh_download_filter_counts(self) -> None:
-        counts = {"全部": len(self.download_records)}
-        for record in self.download_records:
-            key = self._filter_count_key_download(record.status)
-            if key is not None:
-                counts[key] = counts.get(key, 0) + 1
-        combo = self.download_filter_combo
-        for index in range(combo.count()):
-            name = combo.itemData(index)
-            if isinstance(name, str):
-                combo.setItemText(index, f"{name} ({counts.get(name, 0)})")
-
-    def _on_table_header_clicked(self, direction: str, column: int) -> None:
-        """Cycle one table's sort state; progress/speed/action never react."""
-        if column not in TRANSFER_TABLE_SORT_KEYS:
-            return
-        if direction == "upload":
-            self._upload_sort_state = cycle_sort_state(self._upload_sort_state, column)
-            state = self._upload_sort_state
-            header = self.upload_table.horizontalHeader()
-        else:
-            self._download_sort_state = cycle_sort_state(self._download_sort_state, column)
-            state = self._download_sort_state
-            header = self.download_table.horizontalHeader()
-        sync_sort_indicator(header, state)
-        self.flush_progress_render()
-        self._render_direction(direction)
-
-    def _request_open_download_folder(self) -> None:
-        self.open_download_folder_requested.emit(self.active_download_folder())
-
-    def _request_delete_selected(self, direction: str) -> None:
-        table = self.upload_table if direction == "upload" else self.download_table
-        visible = (
-            self._filtered_upload_records()
-            if direction == "upload"
-            else self._filtered_download_records()
-        )
-        rows = sorted({index.row() for index in table.selectionModel().selectedRows()})
-        task_ids = {
-            visible[row].task_id
-            for row in rows
-            if 0 <= row < len(visible)
-            and (
-                direction == "upload"
-                or visible[row].status in TERMINAL_TRANSFER_STATUSES
-                or visible[row].status == "已暂停"
-            )
-        }
-        if not task_ids and rows:
-            # 选中了不可删除的行（下载方向仅终态/已暂停可删）：明确提示，
-            # 不做无声吞掉操作的静默返回。
-            InfoBar.warning(
-                title="删除下载任务",
-                content="没有可删除的任务：仅已暂停/已完成/失败/已取消的下载可删除",
-                parent=self,
-            )
-            return
-        if len(task_ids) > 5:
-            # 批量删除确认：一次误操作不应静默清空整个传输列表。
-            confirm = MessageBox(
-                "确认删除",
-                f"将删除 {len(task_ids)} 条传输记录，删除后无法恢复。确定继续吗？",
-                self,
-            )
-            if not confirm.exec():
-                return
-        self._request_delete_ids(direction, task_ids)
-
-    def _request_delete_ids(self, direction: str, task_ids: set[str]) -> None:
-        if task_ids:
-            self.remove_records_requested.emit(direction, task_ids)
-
-    def _request_retry_selected_uploads(self) -> None:
-        visible = self._filtered_upload_records()
-        rows = sorted({index.row() for index in self.upload_table.selectionModel().selectedRows()})
-        task_ids = {
-            visible[row].task_id
-            for row in rows
-            if 0 <= row < len(visible)
-            and visible[row].status == "失败"
-            and visible[row].upload_retryable
-        }
-        if task_ids:
-            self.retry_upload_requested.emit(task_ids)
-
-    def _request_pause_selected(self, direction: str) -> None:
-        visible = (
-            self._filtered_upload_records()
-            if direction == "upload"
-            else self._filtered_download_records()
-        )
-        selected = self._selected_task_ids(direction)
-        task_ids = {
-            record.task_id
-            for record in visible
-            if record.task_id in selected
-            and (
-                (
-                    direction == "upload"
-                    and record.upload_retryable
-                    and record.status in ACTIVE_UPLOAD_STATUSES
-                )
-                or (direction == "download" and record.status in ACTIVE_DOWNLOAD_STATUSES)
-            )
-        }
-        if not task_ids:
-            return
-        if direction == "upload":
-            self.pause_uploads_requested.emit(task_ids)
-        else:
-            self.pause_downloads_requested.emit(task_ids)
-
-    def _request_resume_selected(self, direction: str) -> None:
-        visible = (
-            self._filtered_upload_records()
-            if direction == "upload"
-            else self._filtered_download_records()
-        )
-        selected = self._selected_task_ids(direction)
-        task_ids = {
-            record.task_id
-            for record in visible
-            if record.task_id in selected
-            and (
-                (direction == "upload" and record.upload_retryable and record.status == "已暂停")
-                or (
-                    direction == "download"
-                    and record.can_resume
-                    and record.status in {"已暂停", "失败"}
-                )
-            )
-        }
-        if not task_ids:
-            return
-        if direction == "upload":
-            self.resume_uploads_requested.emit(task_ids)
-        else:
-            self.resume_downloads_requested.emit(task_ids)
-
-    def _selected_task_ids(self, direction: str) -> set[str]:
-        table = self.upload_table if direction == "upload" else self.download_table
-        visible = (
-            self._filtered_upload_records()
-            if direction == "upload"
-            else self._filtered_download_records()
-        )
-        return {
-            visible[index.row()].task_id
-            for index in table.selectionModel().selectedRows()
-            if 0 <= index.row() < len(visible)
-        }
-
-    @staticmethod
-    def _select_all(table: TableWidget) -> None:
-        table.selectAll()
-
-    @staticmethod
-    def _invert_selection(table: TableWidget, row_count: int) -> None:
-        selection_model = table.selectionModel()
-        if selection_model is None:  # pragma: no cover - docs/testing-exemptions.md
-            return
-        selected = {index.row() for index in selection_model.selectedRows()}
-        table.blockSignals(True)
-        table.clearSelection()
-        for row in range(row_count):
-            if row in selected:
-                continue
-            index = table.model().index(row, 0)
-            selection_model.select(
-                index,
-                QItemSelectionModel.SelectionFlag.Select | QItemSelectionModel.SelectionFlag.Rows,
-            )
-        table.blockSignals(False)
-        table.itemSelectionChanged.emit()
-
-    def _update_batch_bar(self, direction: str) -> None:
-        if direction == "upload":
-            buttons = self.upload_batch_buttons
-            table = self.upload_table
-        else:
-            buttons = self.download_batch_buttons
-            table = self.download_table
-        count = len(table.selectionModel().selectedRows())
-        count_label = buttons["count"]
-        if isinstance(count_label, BodyLabel):  # pragma: no cover - docs/testing-exemptions.md
-            count_label.setText(f"已选 {count} 项")
-        if direction == "upload":
-            visible = self._filtered_upload_records()
-            rows = {index.row() for index in table.selectionModel().selectedRows()}
-            buttons["retry"].setEnabled(
-                any(
-                    0 <= row < len(visible)
-                    and visible[row].status == "失败"
-                    and visible[row].upload_retryable
-                    for row in rows
-                )
-            )
-            buttons["pause"].setEnabled(
-                any(
-                    0 <= row < len(visible)
-                    and visible[row].upload_retryable
-                    and visible[row].status in ACTIVE_UPLOAD_STATUSES
-                    for row in rows
-                )
-            )
-            buttons["resume"].setEnabled(
-                any(
-                    0 <= row < len(visible)
-                    and visible[row].upload_retryable
-                    and visible[row].status == "已暂停"
-                    for row in rows
-                )
-            )
-            return
-        visible = self._filtered_download_records()
-        rows = {index.row() for index in table.selectionModel().selectedRows()}
-        buttons["pause"].setEnabled(
-            any(
-                0 <= row < len(visible) and visible[row].status in ACTIVE_DOWNLOAD_STATUSES
-                for row in rows
-            )
-        )
-        buttons["resume"].setEnabled(
-            any(
-                0 <= row < len(visible)
-                and visible[row].can_resume
-                and visible[row].status in {"已暂停", "失败"}
-                for row in rows
-            )
-        )
-        # 与单行删除按钮同款门控：下载方向仅终态/已暂停可删。
-        buttons["delete"].setEnabled(
-            any(
-                0 <= row < len(visible)
-                and (
-                    visible[row].status in TERMINAL_TRANSFER_STATUSES
-                    or visible[row].status == "已暂停"
-                )
-                for row in rows
-            )
-        )
-
-    def _update_total_speed(self, direction: str) -> None:
-        records = self.upload_records if direction == "upload" else self.download_records
-        buttons = (
-            self.upload_batch_buttons if direction == "upload" else self.download_batch_buttons
-        )
-        total_speed = sum(record.speed_bps for record in records if record.speed_bps > 0)
-        speed_label = buttons["speed"]
-        if isinstance(speed_label, BodyLabel):  # pragma: no cover - docs/testing-exemptions.md
-            speed_label.setText(f"总速度: {_format_speed(total_speed)}")
-
-    def _find_record(self, direction: str, task_id: str) -> TransferRecord | None:
-        records = self.upload_records if direction == "upload" else self.download_records
-        return next((record for record in records if record.task_id == task_id), None)
-
-    @staticmethod
-    def _upsert_record(records: list[TransferRecord], record: TransferRecord) -> None:
-        for index, existing in enumerate(records):
-            if existing.task_id == record.task_id:
-                records[index] = record
-                return
-        records.append(record)
-
-    @staticmethod
-    def _format_record_progress(record: TransferRecord) -> str:
-        total = record.total_bytes or record.size
-        percent = record.progress_percent
-        if total and total > 0:
-            return f"{percent}% ({_format_bytes(record.bytes_done)} / {_format_bytes(total)})"
-        return f"{percent}%"
 
 
 class AccountInterface(QWidget):
@@ -2566,6 +1017,11 @@ class FileInterface(QWidget):
         # rendered sequence is type-filter + sort applied to the backing list.
         self._sort_state = TableSortState()
         self._type_filter = FILE_TYPE_FILTER_ALL
+        # 类型/大小列的实测最宽文本（字体度量）与列宽缓存。
+        self._column_widths = FixedColumnWidths((FILE_COL_KIND, FILE_COL_SIZE))
+        # 上次渲染的行身份与文本快照；追加式刷新只重建新增行。
+        self._rendered_ids: list[str] = []
+        self._rendered_values: list[tuple[str, str, str]] = []
 
         self._main_layout = QVBoxLayout(self)
         self._main_layout.setContentsMargins(24, 20, 24, 24)
@@ -2920,21 +1376,45 @@ class FileInterface(QWidget):
         # would silently point at a different entry; the window updates
         # ``self._items`` before rendering, so handlers read consistent state.
         self.file_table.clearSelection()
-        self.file_table.setRowCount(len(items))
-        for row, item in enumerate(items):
-            values = (
-                item.name,
-                _format_kind(item.kind),
-                _format_size(item.size, item.kind),
-            )
-            for column, value in enumerate(values):
-                table_item = QTableWidgetItem(value)
-                table_item.setData(Qt.ItemDataRole.UserRole, item.item_id)
-                if column in (1, 2):
-                    table_item.setTextAlignment(
-                        Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignRight
-                    )
-                self.file_table.setItem(row, column, table_item)
+        ids = [item.item_id for item in items]
+        values = [
+            (item.name, _format_kind(item.kind), _format_size(item.size, item.kind))
+            for item in items
+        ]
+        # Append-only refill (an upload lands at the end of the listing): keep
+        # the existing items and build rows only for the tail. A rebuilt
+        # 1 000-row table costs ~60 ms of QTableWidgetItem churn per upload
+        # refresh; the sequence check is a cheap list compare.
+        if ids[: len(self._rendered_ids)] != self._rendered_ids:
+            self._rebuild_rows(0, values, ids)
+        else:
+            self._rebuild_rows(len(self._rendered_ids), values, ids)
+        self._rendered_ids = ids
+        self._rendered_values = values
+        self._sync_column_widths(values)
+
+    def _rebuild_rows(
+        self, start: int, values: list[tuple[str, str, str]], ids: list[str]
+    ) -> None:
+        if self.file_table.rowCount() != len(values):
+            self.file_table.setRowCount(len(values))
+        if start == 0:
+            self._rendered_values = []
+        for row in range(0, start):
+            if values[row] != self._rendered_values[row]:
+                self._set_row_values(row, values[row], ids[row])
+        for row in range(start, len(values)):
+            self._set_row_values(row, values[row], ids[row])
+
+    def _set_row_values(
+        self, row: int, values: tuple[str, str, str], item_id: str
+    ) -> None:
+        set_row_cells(
+            self.file_table, row, values, identity=item_id, right_columns=_FILE_RIGHT_COLUMNS
+        )
+
+    def _sync_column_widths(self, values: list[tuple[str, str, str]]) -> None:
+        self._column_widths.sync(self.file_table, values)
 
     def _delete_selected_row(self) -> None:
         rows = self._window.selected_rows()
@@ -2954,12 +1434,67 @@ class FileInterface(QWidget):
         self._window.open_tree_path(ids, names)
 
 
+class _DirectoryResponseBridge(QObject):
+    """Thread-safe hop from directory daemon reads to GUI-thread window slots."""
+
+    response = Signal(object)
+
+    def __init__(self, receiver: Callable[[object], None]) -> None:
+        super().__init__()
+        self._lock = threading.Lock()
+        self._active = True
+        self._receiver: Callable[[object], None] | None = receiver
+        self._receiver_thread = threading.get_ident()
+        self.response.connect(receiver, Qt.ConnectionType.QueuedConnection)
+
+    @property
+    def active(self) -> bool:
+        with self._lock:
+            return self._active
+
+    def forward(self, response: object) -> None:
+        """Deliver on the GUI thread; same-thread cache hits stay synchronous."""
+        with self._lock:
+            if not self._active:
+                return
+            if threading.get_ident() != self._receiver_thread:
+                self.response.emit(response)
+                return
+            receiver = self._receiver
+        if receiver is not None:
+            receiver(response)
+
+    def disconnect_all(self) -> None:
+        """Mark inactive and drop the queued connection (idempotent, thread-safe)."""
+        with self._lock:
+            if not self._active:
+                return
+            self._active = False
+            self._receiver = None
+            try:
+                self.response.disconnect()
+            except (RuntimeError, TypeError):  # pragma: no cover - already gone
+                pass
+
+
 class MainWindow(_MainWindowBase):
     """Main OpenWoPan window aligned with the sibling Fluent desktop client."""
 
+    # 上传登记分块：每块最多 24 个目标（本机单条约 0.6 ms），块间让出事件循环，
+    # 单轮 GUI 停顿保持在心跳预算内（T07 千文件入队）。
+    ENQUEUE_CHUNK_SIZE = 16
+    # 批量上传成功后的文件页刷新窗口；最后一批完成时立即刷新（T07）。
+    UPLOAD_REFRESH_DEBOUNCE_MS = 250
+    # 批次仍开着时的兜底刷新间隔（长时间批次也要让页面跟上）。
+    UPLOAD_REFRESH_BATCH_QUIET_MS = 5000
+    # 每次事件循环轮次最多汇报多少个成功项（可见性检查 + 提示）。
+    UPLOAD_REPORT_CHUNK_SIZE = 24
+
     login_required = Signal(str)
     _download_event_signal = Signal(object)
+    _upload_event_signal = Signal(object)
     logout_requested = Signal()
+    close_started = Signal()
 
     def __init__(
         self,
@@ -2971,7 +1506,22 @@ class MainWindow(_MainWindowBase):
         transfer_record_store: TransferRecordStore | None = None,
     ) -> None:
         super().__init__()
+        self._tasks = WindowTaskRunner(self)
+        self._event_session_generation = 0
+        self._shutdown: ShutdownCoordinator | None = None
+        self._shutdown_complete = False
+        self._task_key_sequence = 0
         self._file_browser = file_browser
+        if file_browser is not None:
+            # Engine-backed uploads notify through this callback; the backend
+            # is attached directly at construction (tests and restored flows
+            # that bypass set_file_browser).
+            attach_uploads = getattr(file_browser, "set_upload_event_callback", None)
+            if callable(attach_uploads):
+                attach_uploads(self._receive_upload_event)
+            attach_downloads = getattr(file_browser, "set_download_event_callback", None)
+            if callable(attach_downloads):
+                attach_downloads(self._receive_download_event)
         self._auth_session: AuthSession | None = None
         self._cloud_usage: WopanCloudUsage | None = None
         self._settings = settings or AppSettings()
@@ -2980,122 +1530,94 @@ class MainWindow(_MainWindowBase):
         ]
         self._items: list[WopanItem] = []
         self._status_message = "请先登录"
-        self._directory_thread: QThread | None = None
-        self._directory_worker: BrowserOperationWorker | None = None
-        self._directory_parent_id: str | None = None
-        self._directory_refresh_pending = False
-        # B24：已访问目录缓存（LRU）。键为目录 item_id，值为该目录的文件夹+文件
-        # 完整列表（服务端原始顺序）。仅 GUI 线程读写；写操作成功后整体失效。
-        self._directory_cache: OrderedDict[str, tuple[WopanItem, ...]] = OrderedDict()
-        self._after_refresh: tuple[str, Callable[[list[WopanItem], bool], None]] | None = None
-        self._create_thread: QThread | None = None
-        self._create_worker: BrowserOperationWorker | None = None
+        self._directory_requests: DirectoryCoordinator | None = None
+        self._directory_bridge: _DirectoryResponseBridge | None = None
+        self._directory_session = 0
+        self._nav_seq = 0
+        self._pending_refresh_callbacks: dict[
+            int, tuple[str, Callable[[list[WopanItem], bool], None]]
+        ] = {}
+        self._pending_directory_responses: set[tuple[int, int]] = set()
         self._create_parent_id: str | None = None
         self._create_folder_name: str | None = None
-        self._rename_thread: QThread | None = None
-        self._rename_worker: BrowserOperationWorker | None = None
-        self._delete_thread: QThread | None = None
-        self._delete_worker: BrowserOperationWorker | None = None
-        self._move_thread: QThread | None = None
-        self._move_worker: BrowserOperationWorker | None = None
+        self._rename_parent_id: str | None = None
+        self._delete_parent_ids: tuple[str, ...] = ()
+        self._move_parent_ids: tuple[str, ...] = ()
         self._search_window: SearchResultsWindow | None = None
-        self._tree_sync_thread: QThread | None = None
-        self._tree_sync_worker: BrowserOperationWorker | None = None
         self._tree_sync_pending = False
         # 当前树同步缺失层的 (levels 下标, 目录 item_id) 列表；成功落地时据此写缓存。
         self._tree_sync_missing: tuple[tuple[int, str], ...] = ()
-        self._copy_thread: QThread | None = None
-        self._copy_worker: BrowserOperationWorker | None = None
-        self._recycle_list_thread: QThread | None = None
-        self._recycle_list_worker: BrowserOperationWorker | None = None
-        self._recycle_action_thread: QThread | None = None
-        self._recycle_action_worker: BrowserOperationWorker | None = None
+        self._tree_sync_versions: dict[str, int] = {}
+        self._tree_sync_session = 0
+        self._copy_target_id: str | None = None
+        if file_browser is not None:
+            self._directory_requests = DirectoryCoordinator(
+                lambda parent_id: file_browser.list_directory(parent_id)
+            )
+            self._directory_session = self._directory_requests.session
+            self._directory_bridge = _DirectoryResponseBridge(self._on_directory_response)
         # 回收站发生过影响云盘内容的操作后置位；切回文件页时消费一次完整刷新
         self._recycle_dirty = False
         self._target_dialog: TargetFolderDialog | None = None
-        self._target_load_thread: QThread | None = None
-        self._target_load_worker: BrowserOperationWorker | None = None
-        self._target_create_thread: QThread | None = None
-        self._target_create_worker: BrowserOperationWorker | None = None
-        self._transfer_check_thread: QThread | None = None
-        self._transfer_check_worker: BrowserOperationWorker | None = None
         self._transfer_pending: tuple[tuple[WopanItem, ...], str, TransferMode] | None = None
-        self._usage_thread: QThread | None = None
-        self._usage_worker: BrowserOperationWorker | None = None
-        self._download_thread: QThread | None = None
-        self._download_worker: DownloadWorker | None = None
-        self._download_item: WopanItem | None = None
-        self._download_task_id: str | None = None
-        self._download_controls: dict[str, DownloadTaskControl] = {}
-        self._download_items_by_task: dict[str, WopanItem] = {}
+        # task id -> owning account. Events and worker callbacks carry no
+        # account, so this map pins each task to the row it was created under.
+        self._download_task_accounts: dict[str, str] = {}
         self._pending_download_events: dict[str, DownloadTaskEvent] = {}
         self._removed_download_task_ids: set[str] = set()
-        self._download_target_thread: QThread | None = None
-        self._download_target_worker: BrowserOperationWorker | None = None
-        self._download_target_pending: list[tuple[list[tuple[WopanItem, Path]], bool, bool]] = []
-        self._download_submit_thread: QThread | None = None
-        self._download_submit_worker: BrowserOperationWorker | None = None
-        self._download_submit_threads: set[QThread] = set()
-        self._download_submit_workers: dict[QThread, BrowserOperationWorker] = {}
-        self._download_submit_paths: dict[QThread, set[Path]] = {}
+        self._download_target_pending: list[tuple[list[tuple[WopanItem, Path]], bool]] = []
         self._download_reserved_targets: set[Path] = set()
-        self._download_recovery_thread: QThread | None = None
         self._download_recovery_done = False
         self._download_recovery_failed = False
-        self._upload_recovery_thread: QThread | None = None
-        self._upload_recovery_worker: BrowserOperationWorker | None = None
         self._upload_recovery_done = False
-        self._download_recovery_worker: BrowserOperationWorker | None = None
-        self._download_close_thread: QThread | None = None
-        self._download_close_worker: BrowserOperationWorker | None = None
-        self._download_operation_thread: QThread | None = None
-        self._download_operation_worker: BrowserOperationWorker | None = None
         self._download_operations: list[tuple[str, str, Callable[[], object]]] = []
-        self._upload_thread: QThread | None = None
-        self._upload_worker: UploadWorker | None = None
-        self._upload_path: Path | None = None
         self._upload_task_id: str | None = None
-        self._upload_threads: dict[str, QThread] = {}
-        self._upload_workers: dict[str, UploadWorker] = {}
-        self._upload_pending: list[PendingUploadTask] = []
-        self._paused_uploads: dict[str, PendingUploadTask] = {}
+        # See _download_task_accounts.
+        self._upload_task_accounts: dict[str, str] = {}
         self._upload_removal_requested: set[str] = set()
         self._upload_delete_batch = False
-        self._folder_prepare_thread: QThread | None = None
-        self._folder_prepare_worker: BrowserOperationWorker | None = None
         self._folder_prepare_cancel: threading.Event | None = None
         self._folder_upload_record_id: str | None = None
-        # 文件夹批次与单文件共用 _upload_pending FIFO；批次只保留聚合记账。
+        # 文件夹批次只保留聚合记账；子文件任务由上传引擎承载。
         self._folder_upload_child_ids: set[str] = set()
         # 子任务是否已随 prepare 成功登记（空文件夹也会登记空集）：
         # 区分「prepare 进行中」与「批次可判定完成」。
         self._folder_children_registered = False
-        self._folder_upload_failed_ids: set[str] = set()
-        self._folder_upload_success_count = 0
-        self._folder_upload_failure_count = 0
-        self._folder_upload_cancel_count = 0
         self._folder_upload_target_dir_id: str | None = None
+        self._folder_batch_registering = False
+        # 登录失效后，同批次尚未提交的子任务不再入队（生产路径由登录
+        # 处理器取消排队项；内联执行时子任务尚未提交，用该标记拦截）。
+        self._folder_login_stopped = False
         self._folder_prepare_pending: list[PendingFolderUpload] = []
         self._closing = False
         self._transfer_sequence = 0
-        self._transfer_history: TransferRecordPersistence | None = None
-        self._transfer_history_thread: QThread | None = None
-        self._transfer_history_worker: BrowserOperationWorker | None = None
+        self._transfer_history: _TransferRecordPersistence | None = None
         self._transfer_history_loaded = False
-        self._transfer_purge_thread: QThread | None = None
-        self._transfer_purge_worker: BrowserOperationWorker | None = None
-        self._scan_thread: QThread | None = None
-        self._scan_worker: UploadScanWorker | None = None
         self._upload_scan_pending: list[tuple[tuple[Path, ...], str]] = []
         self._upload_scan_parent_id: str | None = None
-        self._upload_conflict_thread: QThread | None = None
-        self._upload_conflict_worker: BrowserOperationWorker | None = None
         self._upload_conflict_pending: list[
-            tuple[tuple[Path, ...], str, bool, UploadBatchSummary | None]
+            tuple[tuple[Path, ...], str, UploadBatchSummary | None]
         ] = []
         self._upload_conflict_dialog_open = False
+        # 分块入队的在途状态；关闭/登出时中止。
+        self._enqueue_chunk_timer: QTimer | None = None
+        self._enqueue_remaining: list[UploadTarget] | None = None
+        self._enqueue_parent_id: str | None = None
+        self._enqueue_existing_names: set[str] | None = None
+        self._enqueue_resolution: UploadConflictResolution | None = None
+        self._enqueue_single_status = False
+        self._enqueue_first_chunk = True
+        # 批量上传成功后的文件页刷新：250 ms 防抖，最后一批完成立即刷新。
+        self._upload_refresh_timer: QTimer | None = None
+        self._upload_refresh_pending = False
+        # 窗口侧在途上传（含排队）：成功事件本身已无法从引擎快照判断批次结尾。
+        self._unsettled_upload_ids: set[str] = set()
+        self._enqueue_chunk_active = False
+        self._enqueue_batch_held = False
+        self._last_upload_item: WopanItem | None = None
+        self._pending_upload_visibility: list[WopanItem] = []
         self._upload_conflict_current: (
-            tuple[tuple[Path, ...], str, bool, UploadBatchSummary | None] | None
+            tuple[tuple[Path, ...], str, UploadBatchSummary | None] | None
         ) = None
 
         self.setWindowTitle("OpenWoPan")
@@ -3107,11 +1629,14 @@ class MainWindow(_MainWindowBase):
 
         self.file_interface = FileInterface(self)
         if transfer_record_store is not None:
-            # Local import: app.transfer_history imports TransferRecord from this
-            # module, so a module-level import would be circular.
             from openwopan.app.transfer_history import TransferHistoryAdapter
 
-            self._transfer_history = TransferHistoryAdapter(transfer_record_store)
+            # 结构写（新增/状态/终态/删除）在 GUI 线程调用：只入队、立即返回，
+            # 绝不等磁盘（T03「慢写不阻塞 GUI」）。落盘由关窗
+            # stop_record_persistence → flush() 以及读路径的排空保证。
+            self._transfer_history = TransferHistoryAdapter(
+                transfer_record_store, await_structural_writes=False
+            )
         self.transfer_interface = TransferInterface(self, persistence=self._transfer_history)
         self.account_interface = AccountInterface(self)
         self.setting_interface = SettingsInterface(
@@ -3144,6 +1669,7 @@ class MainWindow(_MainWindowBase):
         self.recycle_interface.purge_requested.connect(self._purge_recycle_items)
         self.recycle_interface.empty_requested.connect(self._empty_recycle_bin)
         self._download_event_signal.connect(self._on_download_event)
+        self._upload_event_signal.connect(self._on_upload_event)
 
         self._stacked_widget: QStackedWidget | None = None
         self._navigation_interface: NavigationInterface | None = None
@@ -3151,127 +1677,172 @@ class MainWindow(_MainWindowBase):
 
         self._render_items()
 
+    def _detach_event_sinks(self) -> None:
+        """Synchronously stop backend transfer events from reaching this window.
+
+        The service reads its sink under a lock at delivery time, so clearing
+        it here guarantees a still-pending hub batch is dropped instead of
+        emitting a Qt signal after the window starts tearing down. Called
+        before any close thread starts (window close, logout, re-login).
+        """
+        file_browser = self._file_browser
+        if file_browser is None:
+            return
+        set_download = getattr(file_browser, "set_download_event_callback", None)
+        if callable(set_download):
+            set_download(None)
+        set_upload = getattr(file_browser, "set_upload_event_callback", None)
+        if callable(set_upload):
+            set_upload(None)
+
     def closeEvent(self, event: QCloseEvent) -> None:
-        """Stop active background work before the window destroys its threads."""
-        # Cooperative-stop and quit every running thread first, then wait for
-        # all of them against one shared budget — waiting per thread in turn
-        # would stack each THREAD_JOIN_TIMEOUT_MS on a pathological close.
-        running: list[tuple[QThread, str, str | None]] = []
+        """Start the asynchronous close sequence; the second close accepts."""
+        if self._shutdown_complete:
+            super().closeEvent(event)
+            return
+        event.ignore()
+        if self._closing:
+            return
         self._closing = True
+        self.close_started.emit()
+        coordinator = ShutdownCoordinator(
+            runner=self._tasks,
+            prepare=self._prepare_close,
+            request_stops=self._request_close_stops,
+            probe=self._transfer_activity_probe,
+            flush_history=self._flush_transfer_history,
+            release_session=self._release_close_session,
+            close_window=self._complete_close,
+            timeout_ms=SHUTDOWN_TIMEOUT_MS,
+            parent=self,
+        )
+        self._shutdown = coordinator
+        coordinator.begin_close()
+
+    def _prepare_close(self) -> None:
+        """GUI-thread preparation: detach sinks, timers, and pending work."""
+        self._end_directory_session()
+        self._detach_event_sinks()
         self.transfer_interface.stop_speed_sampler()
-        self.transfer_interface.stop_record_persistence()
+        stop_tick = getattr(self.transfer_interface, "stop_record_persistence_tick", None)
+        if callable(stop_tick):
+            stop_tick()
+        else:  # pragma: no cover - fallback for persistence doubles
+            self.transfer_interface.stop_record_persistence()
         if self._folder_prepare_cancel is not None:
             self._folder_prepare_cancel.set()
-        close_downloads = getattr(self._file_browser, "close_downloads", None)
-        if callable(close_downloads):
-            close_thread = QThread(self)
-            close_worker = BrowserOperationWorker(lambda: close_downloads(wait=False))
-            close_worker.moveToThread(close_thread)
-            close_thread.started.connect(close_worker.run)
-            close_worker.succeeded.connect(close_thread.quit)
-            close_worker.failed.connect(close_thread.quit)
-            close_worker.login_required.connect(close_thread.quit)
-            close_thread.finished.connect(self._clear_download_close)
-            self._download_close_thread = close_thread
-            self._download_close_worker = close_worker
-            close_thread.start()
         self._download_target_pending.clear()
         self._download_operations.clear()
         self._download_reserved_targets.clear()
         self._upload_conflict_pending.clear()
         self._upload_scan_pending.clear()
-        # 收尾逐条状态更新合并为一次渲染：表格即将销毁，逐条全渲染全部浪费。
-        with self.transfer_interface.batch_updates():
-            # 文件夹批次无列表行（目录创建属准备阶段）：排队批次直接作废，
-            # 其子文件行与独立任务的「已暂停/等待中」保持原状态落盘——
-            # 重启后由历史加载归一为「已暂停」并可手动继续，服务层按持久
-            # 会话断点续传。关闭不应把用户暂停/排队的任务变成已取消。
-            self._folder_prepare_pending.clear()
-            self._paused_uploads.clear()
-            self._upload_pending.clear()
-        thread_entries: list[tuple[QThread | None, str, str | None]] = [
-            (self._directory_thread, "directory", None),
-            (self._create_thread, "create", None),
-            (self._rename_thread, "rename", None),
-            (self._delete_thread, "delete", None),
-            (self._move_thread, "move", None),
-            (self._tree_sync_thread, "tree_sync", None),
-            (self._copy_thread, "copy", None),
-            (self._recycle_list_thread, "recycle_list", None),
-            (self._recycle_action_thread, "recycle_action", None),
-            (self._target_load_thread, "target_load", None),
-            (self._target_create_thread, "target_create", None),
-            (self._transfer_check_thread, "transfer_check", None),
-            (self._usage_thread, "usage", None),
-            (self._download_thread, "download", None),
-            (self._download_target_thread, "download_target", None),
-            (self._download_recovery_thread, "download_recovery", None),
-            (self._upload_recovery_thread, "upload_recovery", None),
-            (self._transfer_history_thread, "transfer_history", None),
-            (self._transfer_purge_thread, "transfer_purge", None),
-            (self._download_close_thread, "download_close", None),
-            (self._download_operation_thread, "download_operation", None),
-            (self._scan_thread, "upload_scan", None),
-            (self._upload_conflict_thread, "upload_conflict_check", None),
-            (self._folder_prepare_thread, "folder_upload", None),
-        ]
-        thread_entries.extend(
-            (thread, "download_submit", None) for thread in self._download_submit_threads
-        )
-        upload_threads: list[tuple[QThread, str, str | None]] = [
-            (thread, "upload", task_id) for task_id, thread in self._upload_threads.items()
-        ]
-        if not upload_threads and self._upload_thread is not None:
-            upload_threads.append((self._upload_thread, "upload", self._upload_task_id))
-        thread_entries.extend(upload_threads)
-        for thread, direction, upload_task_id in thread_entries:
-            if thread is None or not thread.isRunning():
-                continue
-            if direction == "download":
-                task_id = self._download_task_id
-                if task_id is not None:
-                    control = self._download_controls.get(task_id)
-                    if control is not None:
-                        control.request_cancel()
-            elif direction == "upload":
-                task_id = upload_task_id
-                worker = self._upload_workers.get(task_id) if task_id is not None else None
-                if worker is not None:
-                    # 关闭 ≠ 取消：存活的上传 worker 一律 abandon 退出——
-                    # 会话标记「已暂停（中断）」保留分片，行保持原状态，
-                    # 下次启动手动继续断点续传（与下载侧关闭即暂停对齐）。
-                    worker.request_abandon()
-            else:
-                task_id = None
-            thread.quit()
-            running.append((thread, direction, task_id))
+        self._abort_upload_enqueue()
+        if self._upload_refresh_timer is not None:
+            self._upload_refresh_timer.stop()
+            self._upload_refresh_timer = None
+        self._pending_upload_visibility.clear()
+        self._folder_prepare_pending.clear()
+        self._tree_sync_pending = False
 
-        join_deadline = time.monotonic() + THREAD_JOIN_TIMEOUT_MS / 1000
-        for thread, direction, task_id in running:
-            if thread.isRunning():
-                remaining_ms = max(
-                    0,
-                    math.ceil((join_deadline - time.monotonic()) * 1000),
-                )
-                if not thread.wait(remaining_ms):
-                    self._abandon_thread_after_timeout(thread, direction, task_id)
+    def _request_close_stops(self) -> None:
+        """Issue cooperative stops off the GUI thread (downloads, uploads)."""
+        browser = self._file_browser
+        if browser is not None:
+            for name in ("close_downloads", "close_uploads"):
+                closer = getattr(browser, name, None)
+                if callable(closer):
+                    try:
+                        closer(wait=False)
+                    except Exception:
+                        LOGGER.exception("main_window.close.%s_failed", name)
+        if browser is not None:
+            shutdown_sockets = getattr(browser, "shutdown_transfer_sockets", None)
+            if callable(shutdown_sockets):
+                try:
+                    shutdown_sockets()
+                except Exception:
+                    LOGGER.exception("main_window.close.shutdown_sockets_failed")
 
-        super().closeEvent(event)
+    def _transfer_activity_probe(self) -> bool:
+        """Return True when no download or upload execution is still running."""
+        probe = getattr(self._file_browser, "has_active_transfers", None)
+        if callable(probe):
+            return not bool(probe())
+        return True
 
-    @staticmethod
-    def _abandon_thread_after_timeout(thread: QThread, direction: str, task_id: str | None) -> None:
-        # Detach so window destruction cannot delete a running QThread (qFatal),
-        # and keep a reference so Python GC cannot either. No terminate(): it
-        # can kill the thread mid-bytecode holding the GIL and deadlock.
-        thread.setParent(None)
-        _THREAD_KEEP_ALIVE.add(thread)
-        thread.finished.connect(lambda kept=thread: _THREAD_KEEP_ALIVE.discard(kept))
-        LOGGER.warning(
-            "main_window.close.thread_abandoned direction=%s task_id=%s join_timeout_ms=%s",
-            direction,
-            task_id,
-            THREAD_JOIN_TIMEOUT_MS,
-        )
+    def _flush_transfer_history(self) -> bool:
+        history = self._transfer_history
+        if history is None:
+            return True
+        flush = getattr(history, "flush", None)
+        if not callable(flush):
+            return True
+        succeeded = bool(flush())
+        if not succeeded:
+            reason = getattr(history, "last_error", "") or "flush_failed"
+            LOGGER.error("main_window.close.transfer_history_flush_failed reason=%s", reason)
+        return succeeded
+
+    def _release_close_session(self) -> None:
+        self._end_directory_session()
+        browser = self._file_browser
+        close_hub = getattr(browser, "close_event_hub", None)
+        if callable(close_hub):
+            try:
+                close_hub(wait=False)
+            except Exception:
+                LOGGER.exception("main_window.close.hub_close_failed")
+
+    def _complete_close(self) -> None:
+        self._shutdown = None
+        self._shutdown_complete = True
+        self.close()
+
+    def _next_task_key(self, prefix: str) -> str:
+        self._task_key_sequence += 1
+        return f"{prefix}-{self._task_key_sequence}"
+
+    def _reset_transfer_session_state(self, keep_account_id: str | None) -> None:
+        """Drop the previous account's in-memory transfer state (history untouched)."""
+        removed = self.transfer_interface.clear_session_records(keep_account_id)
+        for task_id in removed["download"]:
+            self._download_task_accounts.pop(task_id, None)
+            self._pending_download_events.pop(task_id, None)
+            self._removed_download_task_ids.discard(task_id)
+        for task_id in removed["upload"]:
+            self._upload_task_accounts.pop(task_id, None)
+            self._upload_removal_requested.discard(task_id)
+            self._unsettled_upload_ids.discard(task_id)
+        if keep_account_id is None:
+            self._download_task_accounts.clear()
+            self._pending_download_events.clear()
+            self._removed_download_task_ids.clear()
+            self._upload_task_accounts.clear()
+            self._upload_removal_requested.clear()
+            self._unsettled_upload_ids.clear()
+        self._pending_download_events.clear()
+        self._upload_task_id = None
+        self._folder_prepare_pending.clear()
+        self._upload_conflict_pending.clear()
+        self._upload_scan_pending.clear()
+        self._download_target_pending.clear()
+        self._download_operations.clear()
+        self._download_reserved_targets.clear()
+        self._pending_upload_visibility.clear()
+        self._folder_upload_child_ids.clear()
+        self._folder_children_registered = False
+        self._folder_upload_target_dir_id = None
+        self._folder_upload_record_id = None
+        if self._folder_prepare_cancel is not None:
+            self._folder_prepare_cancel.set()
+        search_window = self._search_window
+        if search_window is not None:
+            self._search_window = None
+            search_window.close()
+            search_window.deleteLater()
+        self._abort_upload_enqueue()
+        if self._upload_refresh_timer is not None:
+            self._upload_refresh_timer.stop()
 
     def _add_sub_interface(
         self,
@@ -3398,15 +1969,33 @@ class MainWindow(_MainWindowBase):
 
     def set_file_browser(self, file_browser: FileBrowserBackend) -> None:
         """Attach a UI-safe file browser backend and load the root directory."""
+        self._tasks.begin_session()
+        self._event_session_generation = self._tasks.session
+        self._reset_transfer_session_state(self._current_account_id())
+        self._disconnect_directory_bridge()
         if self._file_browser is not None and self._file_browser is not file_browser:
             # 重新登录会带着新 backend 再次进入：旧 backend 的下载调度器
             # 若继续运行，会与新调度器并发写同一批分片文件和 sqlite 行
             # （两者共享磁盘下载存储）。协作暂停并关闭旧调度器，未完成
             # 任务由新 backend 的恢复流程按持久化状态重新入队。
+            # 先同步摘 sink，旧 hub 的待交付批次不得再触碰本窗口。
+            self._detach_event_sinks()
             close_downloads = getattr(self._file_browser, "close_downloads", None)
             if callable(close_downloads):
                 try:
                     close_downloads(wait=False)
+                except Exception:  # pragma: no cover - docs/testing-exemptions.md
+                    LOGGER.exception("main_window.set_file_browser.close_old_failed")
+            close_uploads = getattr(self._file_browser, "close_uploads", None)
+            if callable(close_uploads):
+                try:
+                    close_uploads(wait=False)
+                except Exception:  # pragma: no cover - docs/testing-exemptions.md
+                    LOGGER.exception("main_window.set_file_browser.close_old_failed")
+            shutdown_sockets = getattr(self._file_browser, "shutdown_transfer_sockets", None)
+            if callable(shutdown_sockets):
+                try:
+                    shutdown_sockets()
                 except Exception:  # pragma: no cover - docs/testing-exemptions.md
                     LOGGER.exception("main_window.set_file_browser.close_old_failed")
             # 下载恢复是按 backend 一次性守卫的：新调度器不认识旧持久化
@@ -3423,8 +2012,11 @@ class MainWindow(_MainWindowBase):
         else:
             self._load_transfer_history()
             self._load_persisted_download_records()
+        set_upload_callback = getattr(file_browser, "set_upload_event_callback", None)
+        if callable(set_upload_callback):
+            set_upload_callback(self._receive_upload_event)
         self._recover_uploads()
-        self._invalidate_directory_cache()
+        self._begin_directory_session(file_browser)
         self.refresh_root()
         self.refresh_cloud_usage()
 
@@ -3433,31 +2025,28 @@ class MainWindow(_MainWindowBase):
         if (
             self._transfer_history is None
             or self._transfer_history_loaded
-            or self._transfer_history_thread is not None
+            or self._tasks.busy("transfer_history")
         ):
             return
+        history = self._transfer_history
         self._transfer_history_loaded = True
-        thread = QThread(self)
-        worker = BrowserOperationWorker(self._transfer_history.load_history)
-        worker.moveToThread(thread)
-        thread.started.connect(worker.run)
-        worker.succeeded.connect(self._on_transfer_history_loaded)
-        worker.failed.connect(self._on_transfer_history_failed)
-        worker.succeeded.connect(thread.quit)
-        worker.failed.connect(thread.quit)
-        thread.finished.connect(self._clear_transfer_history)
-        self._transfer_history_thread = thread
-        self._transfer_history_worker = worker
-        thread.start()
+        self._tasks.run(
+            "transfer_history",
+            history.load_history,
+            on_succeeded=self._on_transfer_history_loaded,
+            on_failed=self._on_transfer_history_failed,
+            on_login_required=self._on_transfer_history_failed,
+        )
 
     def _on_transfer_history_loaded(self, result: object) -> None:
         if not isinstance(result, tuple) or self._closing:
             return
-        uploads: list[TransferRecord] = []
-        downloads: list[TransferRecord] = []
+        uploads: list[_TransferRecord] = []
+        downloads: list[_TransferRecord] = []
         for record in result:
-            if not isinstance(record, TransferRecord):
+            if not isinstance(record, _TransferRecord):
                 continue
+            record.account_id = self._current_account_id()
             if self.transfer_interface._find_record(record.direction, record.task_id) is not None:
                 # Same id is already alive this session (user-created race): the
                 # restored row is dropped and its database row deleted; the live
@@ -3500,7 +2089,7 @@ class MainWindow(_MainWindowBase):
                         # （只查非终态）：同一文件的失败历史行折叠其错误信息
                         # 进会话行后删除，避免同一文件出现两行失败——与
                         # _add_persisted_upload_record 的失败折叠互为镜像。
-                        self.transfer_interface.update_record(
+                        self._touch_record(
                             "upload",
                             failed_row.task_id,
                             error=_join_distinct_errors(failed_row.error, record.error),
@@ -3513,7 +2102,7 @@ class MainWindow(_MainWindowBase):
                             failed_row.task_id,
                         )
                         continue
-                if record.status not in TERMINAL_TRANSFER_STATUSES:
+                if record.status not in _TERMINAL_TRANSFER_STATUSES:
                     # 上传侧没有调度器认领恢复行：非终态历史行重启后没有
                     # 任何执行体，原样恢复会显示成僵尸「上传中/等待中」。
                     # 统一归一为「已暂停」——有会话的行随后被上传恢复合并
@@ -3528,7 +2117,7 @@ class MainWindow(_MainWindowBase):
             else:
                 if (
                     self._download_recovery_failed
-                    and record.status not in TERMINAL_TRANSFER_STATUSES
+                    and record.status not in _TERMINAL_TRANSFER_STATUSES
                 ):
                     # 下载恢复已失败（如离线启动）而后到达的历史行：调度器
                     # 不会认领它们，与 _on_download_recovery_failed 同法归一
@@ -3540,8 +2129,10 @@ class MainWindow(_MainWindowBase):
                 downloads.append(record)
         for record in uploads:
             self.transfer_interface.add_upload_record(record, render=False, persist=False)
+            self._upload_task_accounts[record.task_id] = record.account_id
         for record in downloads:
             self.transfer_interface.add_download_record(record, render=False, persist=False)
+            self._download_task_accounts[record.task_id] = record.account_id
         if uploads:
             self.transfer_interface._render_upload_table()
         if downloads:
@@ -3561,11 +2152,6 @@ class MainWindow(_MainWindowBase):
     def _on_transfer_history_failed(self, message: str) -> None:
         LOGGER.warning("main_window.transfer_history.load_failed error=%s", message)
 
-    def _clear_transfer_history(self) -> None:
-        self._delete_finished_thread()
-        self._transfer_history_thread = None
-        self._transfer_history_worker = None
-
     def _purge_stale_transfer_records(self) -> None:
         """Purge retention-expired history rows once per session (worker thread).
 
@@ -3578,7 +2164,7 @@ class MainWindow(_MainWindowBase):
         if (
             self._closing
             or self._transfer_history is None
-            or self._transfer_purge_thread is not None
+            or self._tasks.busy("transfer_purge")
         ):
             return
         history = self._transfer_history
@@ -3603,18 +2189,13 @@ class MainWindow(_MainWindowBase):
                         remove_download_record(task_id)
             return purged
 
-        thread = QThread(self)
-        worker = BrowserOperationWorker(purge)
-        worker.moveToThread(thread)
-        thread.started.connect(worker.run)
-        worker.succeeded.connect(self._on_transfer_purge_succeeded)
-        worker.failed.connect(self._on_transfer_purge_failed)
-        worker.succeeded.connect(thread.quit)
-        worker.failed.connect(thread.quit)
-        thread.finished.connect(self._clear_transfer_purge)
-        self._transfer_purge_thread = thread
-        self._transfer_purge_worker = worker
-        thread.start()
+        self._tasks.run(
+            "transfer_purge",
+            purge,
+            on_succeeded=self._on_transfer_purge_succeeded,
+            on_failed=self._on_transfer_purge_failed,
+            on_login_required=self._on_transfer_purge_failed,
+        )
 
     def _on_transfer_purge_succeeded(self, result: object) -> None:
         if not isinstance(result, tuple) or self._closing:
@@ -3632,21 +2213,19 @@ class MainWindow(_MainWindowBase):
     def _on_transfer_purge_failed(self, message: str) -> None:
         LOGGER.warning("main_window.transfer_purge.failed error=%s", message)
 
-    def _clear_transfer_purge(self) -> None:
-        self._delete_finished_thread()
-        self._transfer_purge_thread = None
-        self._transfer_purge_worker = None
-
     def set_auth_session(self, session: AuthSession) -> None:
         """Attach a safe authenticated-session summary to the UI."""
         self._auth_session = session
+        self.transfer_interface.current_account_id = session.account_id
         self.account_interface.set_session(session)
         title_name = session.display_name or _mask_account_id(session.account_id)
         self.setWindowTitle(f"OpenWoPan - {title_name}")
 
     def clear_auth_session(self) -> None:
         """Clear account state from the UI."""
+        self._abort_upload_enqueue()
         self._auth_session = None
+        self.transfer_interface.current_account_id = ""
         self._cloud_usage = None
         self._recycle_dirty = False
         self.account_interface.set_session(None)
@@ -3667,36 +2246,40 @@ class MainWindow(_MainWindowBase):
         """
         file_browser = self._file_browser
         LOGGER.info("main_window.detach.start has_backend=%s", file_browser is not None)
+        self._tasks.begin_session()
+        self._event_session_generation = self._tasks.session
+        self._disconnect_directory_bridge()
+        self._reset_transfer_session_state(None)
         if file_browser is not None:
+            # 先同步摘 sink：旧 hub 的待交付批次不得再触碰已解绑的窗口。
+            self._detach_event_sinks()
             close_downloads = getattr(file_browser, "close_downloads", None)
-            if callable(close_downloads):
-                close_thread = QThread(self)
-                close_worker = BrowserOperationWorker(lambda: close_downloads(wait=False))
-                close_worker.moveToThread(close_thread)
-                close_thread.started.connect(close_worker.run)
-                close_worker.succeeded.connect(close_thread.quit)
-                close_worker.failed.connect(close_thread.quit)
-                close_worker.login_required.connect(close_thread.quit)
-                close_thread.finished.connect(self._clear_download_close)
-                self._download_close_thread = close_thread
-                self._download_close_worker = close_worker
-                close_thread.start()
+            close_uploads = getattr(file_browser, "close_uploads", None)
+            if callable(close_downloads) or callable(close_uploads):
+
+                def close_backend() -> None:
+                    if callable(close_downloads):
+                        close_downloads(wait=False)
+                    if callable(close_uploads):
+                        close_uploads(wait=False)
+                    shutdown_sockets = getattr(file_browser, "shutdown_transfer_sockets", None)
+                    if callable(shutdown_sockets):
+                        shutdown_sockets()
+
+                self._tasks.run(
+                    "backend_close",
+                    close_backend,
+                    on_succeeded=self._ignore_backend_close_result,
+                    on_failed=self._log_backend_close_failure,
+                    on_login_required=self._log_backend_close_failure,
+                )
 
             self._file_browser = None
             self._items = []
-            self._after_refresh = None
             self._breadcrumb = [
                 BreadcrumbEntry(item_id=ROOT_DIRECTORY_ID, name=ROOT_DISPLAY_NAME)
             ]
-            self._invalidate_directory_cache()
-            self._paused_uploads.clear()
-            self._upload_pending.clear()
-            self._folder_prepare_pending.clear()
-            self._download_target_pending.clear()
-            self._download_operations.clear()
-            self._download_reserved_targets.clear()
-            self._upload_conflict_pending.clear()
-            self._upload_scan_pending.clear()
+            self._end_directory_session()
             # Download recovery is per-backend: the old scheduler's tasks live in
             # persistent state the next backend must re-enqueue, so the once-only
             # guard has to re-arm. Uploads keep their once-per-session guard because
@@ -3707,6 +2290,12 @@ class MainWindow(_MainWindowBase):
             self.refresh_cloud_usage()
             self._render_items()
         LOGGER.info("main_window.detach.complete")
+
+    def _ignore_backend_close_result(self, result: object) -> None:
+        pass
+
+    def _log_backend_close_failure(self, message: str) -> None:
+        LOGGER.warning("main_window.detach.close_backend_failed error=%s", message)
 
     def auth_session(self) -> AuthSession | None:
         """Return the current safe session summary."""
@@ -3719,28 +2308,19 @@ class MainWindow(_MainWindowBase):
             self.account_interface.set_usage(None)
             self.file_interface.set_storage_usage(None)
             return
-        if self._usage_thread is not None:
+        if self._tasks.busy("usage"):
             LOGGER.debug("main_window.cloud_usage.refresh.skipped_busy")
             return
         LOGGER.info("main_window.cloud_usage.refresh.start")
         account_id = self._auth_session.account_id
         file_browser = self._file_browser
-        thread = QThread(self)
-        worker = BrowserOperationWorker(lambda: file_browser.get_cloud_usage(account_id))
-        worker.moveToThread(thread)
-
-        thread.started.connect(worker.run)
-        worker.succeeded.connect(self._on_cloud_usage_succeeded)
-        worker.failed.connect(self._on_cloud_usage_failed)
-        worker.login_required.connect(self._on_cloud_usage_login_required)
-        worker.succeeded.connect(thread.quit)
-        worker.failed.connect(thread.quit)
-        worker.login_required.connect(thread.quit)
-        thread.finished.connect(self._clear_cloud_usage)
-
-        self._usage_thread = thread
-        self._usage_worker = worker
-        thread.start()
+        self._tasks.run(
+            "usage",
+            lambda: file_browser.get_cloud_usage(account_id),
+            on_succeeded=self._on_cloud_usage_succeeded,
+            on_failed=self._on_cloud_usage_failed,
+            on_login_required=self._on_cloud_usage_login_required,
+        )
 
     def _on_cloud_usage_succeeded(self, result: object) -> None:
         usage = cast(WopanCloudUsage, result)
@@ -3762,21 +2342,6 @@ class MainWindow(_MainWindowBase):
     def _on_cloud_usage_login_required(self, message: str) -> None:
         LOGGER.info("main_window.cloud_usage.login_required")
         self._show_login_required_error(message)
-
-    def _delete_finished_thread(self) -> None:
-        thread = self.sender()
-        if isinstance(thread, QThread):
-            thread.deleteLater()
-
-    def _clear_download_close(self) -> None:
-        self._delete_finished_thread()
-        self._download_close_thread = None
-        self._download_close_worker = None
-
-    def _clear_cloud_usage(self) -> None:
-        self._delete_finished_thread()
-        self._usage_thread = None
-        self._usage_worker = None
 
     def refresh_all_information(self) -> None:
         """Reload account-side information and the currently opened directory."""
@@ -3804,110 +2369,179 @@ class MainWindow(_MainWindowBase):
         *,
         force: bool = False,
     ) -> None:
-        """Load the current directory from the application file browser service.
+        """Load the current directory through the session directory coordinator.
 
         ``after`` runs on the GUI thread with the fresh item list once the
-        refresh lands (including a trailing refresh after a busy skip); it is
-        dropped when the refresh fails. The callback also receives
-        ``still_current`` — False when the user navigated away after the
-        refresh was requested, so directory-dependent checks must be skipped.
-        Use this instead of reading ``_items`` right after this call — the
-        refresh is asynchronous.
+        refresh lands; it is dropped when the refresh fails. The callback also
+        receives ``still_current`` — False when the user navigated away after
+        the refresh was requested, so directory-dependent checks must be
+        skipped. Use this instead of reading ``_items`` right after this call —
+        the refresh is asynchronous.
 
-        Pure navigation calls may be served from the visited-directory cache
-        (B24); ``force=True`` or an ``after`` callback always fetches fresh
-        data from the network.
+        Pure navigation calls may be served synchronously from the
+        visited-directory cache; ``force=True`` or an ``after`` callback always
+        fetches fresh data from the network.
         """
-        if self._file_browser is None:
+        coordinator = self._directory_requests
+        bridge = self._directory_bridge
+        if self._file_browser is None or coordinator is None or bridge is None:
             self._items = []
             self._set_status("请先登录")
             self._render_items()
             return
-        if after is not None:
-            self._after_refresh = (self.current_directory_id(), after)
-        if self._directory_thread is not None:
-            # A refresh is in flight; remember the latest intent so navigation
-            # during loading still lands on the current breadcrumb target.
-            self._directory_refresh_pending = True
-            LOGGER.debug("main_window.refresh.skipped_busy")
-            return
-
         parent_id = self.current_directory_id()
-        cached = self._directory_cache.get(parent_id)
-        if cached is not None and not force and after is None and self._after_refresh is None:
-            # Cache hit (B24): serve the listing synchronously on the GUI
-            # thread — no worker thread, no network request, no loading status.
-            self._directory_cache.move_to_end(parent_id)
+        self._nav_seq += 1
+        seq = self._nav_seq
+        if after is not None:
+            self._pending_refresh_callbacks[seq] = (parent_id, after)
+        fresh = force or after is not None
+        if fresh or coordinator.peek(parent_id) is None:
+            LOGGER.info(
+                "main_window.refresh.start parent_id=%s seq=%s force=%s",
+                parent_id,
+                seq,
+                fresh,
+            )
+            self._set_status("正在加载...")
+        else:
             LOGGER.debug("main_window.refresh.cache_hit parent_id=%s", parent_id)
-            self._items = list(cached)
-            self._render_items()
-            self._consume_after_refresh()
-            self._sync_folder_tree()
+        self._pending_directory_responses.add((self._directory_session, seq))
+        coordinator.request(
+            parent_id,
+            seq=seq,
+            force=fresh,
+            on_done=bridge.forward,
+        )
+
+    def _disconnect_directory_bridge(self) -> None:
+        bridge = self._directory_bridge
+        if bridge is not None:
+            bridge.disconnect_all()
+        self._directory_bridge = None
+
+    def _begin_directory_session(self, file_browser: FileBrowserBackend) -> None:
+        self._disconnect_directory_bridge()
+        old = self._directory_requests
+        if old is not None:
+            old.begin_session()
+        coordinator = DirectoryCoordinator(
+            lambda parent_id: file_browser.list_directory(parent_id)
+        )
+        bridge = _DirectoryResponseBridge(self._on_directory_response)
+        self._directory_requests = coordinator
+        self._directory_session = coordinator.session
+        self._directory_bridge = bridge
+        self._pending_refresh_callbacks.clear()
+        self._pending_directory_responses.clear()
+
+    def _end_directory_session(self) -> None:
+        self._disconnect_directory_bridge()
+        old = self._directory_requests
+        self._directory_requests = None
+        self._directory_session = 0
+        self._pending_refresh_callbacks.clear()
+        self._pending_directory_responses.clear()
+        self._upload_refresh_pending = False
+        if old is not None:
+            old.begin_session()
+
+    def _invalidate_directories(self, parent_ids: Sequence[str | None]) -> None:
+        """Invalidate the affected parent listings after a server mutation."""
+        coordinator = self._directory_requests
+        if coordinator is None:
             return
+        valid = [parent_id for parent_id in parent_ids if parent_id]
+        if valid:
+            coordinator.invalidate_for_mutation(valid)
+        else:
+            coordinator.invalidate_all()
 
-        LOGGER.info("main_window.refresh.start parent_id=%s", parent_id)
-        self._set_status("正在加载...")
+    def _invalidate_all_directories(self) -> None:
+        coordinator = self._directory_requests
+        if coordinator is not None:
+            coordinator.invalidate_all()
 
-        file_browser = self._file_browser
-        thread = QThread(self)
-        worker = BrowserOperationWorker(lambda: file_browser.list_directory(parent_id))
-        worker.moveToThread(thread)
+    def directory_busy(self) -> bool:
+        """Whether a directory listing or its pending GUI apply is in flight."""
+        if self._pending_directory_responses:
+            return True
+        coordinator = self._directory_requests
+        return coordinator is not None and coordinator.busy()
 
-        thread.started.connect(worker.run)
-        worker.succeeded.connect(self._on_directory_refresh_succeeded)
-        worker.failed.connect(self._on_directory_refresh_failed)
-        worker.login_required.connect(self._on_directory_refresh_login_required)
-        worker.succeeded.connect(thread.quit)
-        worker.failed.connect(thread.quit)
-        worker.login_required.connect(thread.quit)
-        thread.finished.connect(self._clear_directory_refresh)
-
-        self._directory_thread = thread
-        self._directory_worker = worker
-        self._directory_parent_id = parent_id
-        thread.start()
-
-    def _cache_directory(self, item_id: str, items: Iterable[WopanItem]) -> None:
-        """Store a directory listing in the LRU cache (GUI thread only)."""
-        self._directory_cache[item_id] = tuple(items)
-        self._directory_cache.move_to_end(item_id)
-        while len(self._directory_cache) > DIRECTORY_CACHE_MAX_ENTRIES:
-            self._directory_cache.popitem(last=False)
-
-    def _invalidate_directory_cache(self) -> None:
-        """Drop every cached listing (after a server-side mutation)."""
-        if not self._directory_cache:
+    def _on_directory_response(self, response: object) -> None:
+        if not isinstance(response, DirectoryResponse):
             return
-        LOGGER.debug("main_window.directory_cache.invalidated size=%s", len(self._directory_cache))
-        self._directory_cache.clear()
-
-    def _consume_after_refresh(self) -> None:
-        """Deliver a stored ``after`` callback now that ``_items`` is fresh."""
-        entry = self._after_refresh
-        self._after_refresh = None
-        if entry is not None:
-            requested_parent_id, after = entry
-            after(self._items, self.current_directory_id() == requested_parent_id)
-
-    def _on_directory_refresh_succeeded(self, result: object) -> None:
-        self._items = cast(list[WopanItem], result)
+        self._pending_directory_responses.discard((response.session, response.seq))
+        coordinator = self._directory_requests
+        if (
+            self._closing
+            or coordinator is None
+            or not coordinator.is_current_session(response.session)
+        ):
+            return
+        entry = self._pending_refresh_callbacks.get(response.seq)
+        if response.stale or response.seq != self._nav_seq:
+            if entry is not None:
+                self._pending_refresh_callbacks.pop(response.seq, None)
+                if response.ok:
+                    entry[1](list(response.items), False)
+            self._maybe_replay_upload_refresh()
+            return
+        if not response.ok:
+            self._pending_refresh_callbacks.pop(response.seq, None)
+            self._handle_directory_failure(response)
+            self._maybe_replay_upload_refresh()
+            return
+        self._items = list(response.items)
         LOGGER.info(
             "main_window.refresh.success parent_id=%s item_count=%s",
-            self._directory_parent_id,
+            response.parent_id,
             len(self._items),
         )
-        if isinstance(self._directory_parent_id, str):
-            self._cache_directory(self._directory_parent_id, self._items)
         self._render_items()
-        self._consume_after_refresh()
+        if entry is not None:
+            self._pending_refresh_callbacks.pop(response.seq, None)
+            requested_parent_id, after = entry
+            after(self._items, self.current_directory_id() == requested_parent_id)
         self._sync_folder_tree()
+        self._maybe_replay_upload_refresh()
+
+    def _handle_directory_failure(self, response: DirectoryResponse) -> None:
+        error = response.error
+        message = str(error) if error is not None else "加载失败"
+        if isinstance(error, FileBrowserLoginRequiredError):
+            self._discard_pending_upload_reports("login_required")
+            LOGGER.info(
+                "main_window.refresh.login_required parent_id=%s", response.parent_id
+            )
+            self._set_status(message)
+            self.login_required.emit(message)
+            return
+        self._discard_pending_upload_reports("refresh_failed")
+        LOGGER.warning(
+            "main_window.refresh.failed parent_id=%s error=%s",
+            response.parent_id,
+            message,
+        )
+        self._set_status(f"加载失败：{message}")
+        InfoBar.error(title="加载失败", content=message, parent=self)
+
+    def _maybe_replay_upload_refresh(self) -> None:
+        if self._closing or not self._upload_refresh_pending:
+            return
+        if self.directory_busy():
+            return
+        self._upload_refresh_pending = False
+        if self._pending_upload_visibility:
+            QTimer.singleShot(0, self._run_upload_refresh_now)
 
     def _sync_folder_tree(self) -> None:
         """Rebuild the navigation tree expanded along the current path."""
         file_browser = self._file_browser
-        if file_browser is None:
+        coordinator = self._directory_requests
+        if file_browser is None or coordinator is None:
             return
-        if self._tree_sync_thread is not None:
+        if self._tasks.busy("tree_sync"):
             # A tree sync is in flight; remember the latest intent so the
             # pending request is replayed once it clears instead of being
             # dropped (trailing semantics, mirroring the directory refresh).
@@ -3921,18 +2555,22 @@ class MainWindow(_MainWindowBase):
         # captured here (qt-threading contract: no cache access in workers).
         cached_levels: list[tuple[WopanItem, ...] | None] = []
         missing: list[tuple[int, str]] = []
+        versions: dict[str, int] = {}
         for index, entry in enumerate(breadcrumb[:-1]):
-            cached = self._directory_cache.get(entry.item_id)
+            cached = coordinator.peek(entry.item_id)
             if cached is None:
                 missing.append((index, entry.item_id))
+                versions[entry.item_id] = coordinator.version_of(entry.item_id)
                 cached_levels.append(None)
             else:
-                self._directory_cache.move_to_end(entry.item_id)
                 cached_levels.append(cached)
         if not missing:
             # Every ancestor level is cached: render directly on the GUI
             # thread without spawning a worker or issuing any request.
             LOGGER.debug("main_window.tree_sync.cache_hit depth=%s", len(breadcrumb))
+            self._tree_sync_session = self._directory_session
+            self._tree_sync_missing = ()
+            self._tree_sync_versions = {}
             self._on_tree_sync_succeeded([*cached_levels, current_folders])
             return
         LOGGER.info(
@@ -3952,24 +2590,22 @@ class MainWindow(_MainWindowBase):
             levels.append(current_folders)
             return levels
 
-        thread = QThread(self)
-        worker = BrowserOperationWorker(operation)
-        worker.moveToThread(thread)
-        thread.started.connect(worker.run)
-        worker.succeeded.connect(self._on_tree_sync_succeeded)
-        worker.failed.connect(self._on_tree_sync_failed)
-        worker.login_required.connect(self._on_tree_sync_login_required)
-        worker.succeeded.connect(thread.quit)
-        worker.failed.connect(thread.quit)
-        worker.login_required.connect(thread.quit)
-        thread.finished.connect(self._clear_tree_sync)
         self._tree_sync_missing = missing_levels
-        self._tree_sync_thread = thread
-        self._tree_sync_worker = worker
-        thread.start()
+        self._tree_sync_versions = versions
+        self._tree_sync_session = self._directory_session
+        self._tasks.run(
+            "tree_sync",
+            operation,
+            on_succeeded=self._on_tree_sync_succeeded,
+            on_failed=self._on_tree_sync_failed,
+            on_login_required=self._on_tree_sync_login_required,
+            on_cleanup=self._clear_tree_sync,
+        )
 
     def _on_tree_sync_succeeded(self, result: object) -> None:
         if self._closing:
+            return
+        if self._tree_sync_session != self._directory_session:
             return
         if not isinstance(result, list) or not all(
             isinstance(level, (list, tuple)) for level in result
@@ -3979,8 +2615,14 @@ class MainWindow(_MainWindowBase):
         # The worker returns FULL listings (folders + files, server order) so
         # the freshly fetched ancestor levels can be cached (B24); the tree
         # render consumes the folder subset of each level.
-        for index, item_id in self._tree_sync_missing:
-            self._cache_directory(item_id, cast(Sequence[WopanItem], result[index]))
+        coordinator = self._directory_requests
+        if coordinator is not None:
+            for index, item_id in self._tree_sync_missing:
+                coordinator.remember(
+                    item_id,
+                    cast(Sequence[WopanItem], result[index]),
+                    version=self._tree_sync_versions.get(item_id),
+                )
         self.file_interface.render_folder_tree(
             tuple(self._breadcrumb),
             tuple(
@@ -3998,10 +2640,9 @@ class MainWindow(_MainWindowBase):
         LOGGER.debug("main_window.tree_sync.login_required")
 
     def _clear_tree_sync(self) -> None:
-        self._delete_finished_thread()
-        self._tree_sync_thread = None
-        self._tree_sync_worker = None
         self._tree_sync_missing = ()
+        self._tree_sync_versions = {}
+        self._tree_sync_session = 0
         if self._tree_sync_pending:
             self._tree_sync_pending = False
             self._sync_folder_tree()
@@ -4022,7 +2663,7 @@ class MainWindow(_MainWindowBase):
                 for item_id, name in zip(path_ids, path_names, strict=True)
             ]
         if select_item_id is not None:
-            # 刷新落地后在 GUI 线程选中目标行（_after_refresh 契约：不读旧列表）；
+            # 刷新落地后在 GUI 线程选中目标行（带 after 的刷新一律等待新列表）；
             # 已在目标目录时同样等待刷新，避免选中跑在列表更新前。
             self.refresh_current_directory(
                 after=lambda items, still_current: (
@@ -4032,19 +2673,32 @@ class MainWindow(_MainWindowBase):
         else:
             self.refresh_current_directory()
 
-    def _select_item_row(self, item_id: str) -> None:
-        """Select and scroll to the row whose item id matches."""
+    def _row_for_item_id(self, item_id: str) -> int | None:
         for row, item in enumerate(self._visible_items()):
             if item.item_id == item_id:
-                table = self.file_interface.file_table
-                table.selectRow(row)
-                table.scrollToItem(
-                    table.item(row, 0),
-                    QAbstractItemView.ScrollHint.PositionAtCenter,
-                )
-                self.update_operation_controls()
+                return row
+        return None
+
+    def _row_action(self, item_id: str, action: Callable[[int], None]) -> Callable[[], None]:
+        def trigger() -> None:
+            row = self._row_for_item_id(item_id)
+            if row is None:
+                self._set_status(_MISSING_ITEM_STATUS)
                 return
-        self._set_status("目标对象不在当前列表中（可能已被移动或删除）")
+            action(row)
+
+        return trigger
+
+    def _select_item_row(self, item_id: str) -> None:
+        """Select and scroll to the row whose item id matches."""
+        row = self._row_for_item_id(item_id)
+        if row is None:
+            self._set_status(_MISSING_ITEM_STATUS)
+            return
+        table = self.file_interface.file_table
+        table.selectRow(row)
+        table.scrollToItem(table.item(row, 0), QAbstractItemView.ScrollHint.PositionAtCenter)
+        self.update_operation_controls()
 
     def open_tree_path(self, path_ids: tuple[str, ...], path_names: tuple[str, ...]) -> None:
         """Navigate to the folder identified by a folder-tree node path."""
@@ -4057,38 +2711,6 @@ class MainWindow(_MainWindowBase):
             for item_id, name in zip(path_ids, path_names, strict=True)
         ]
         self.refresh_current_directory()
-
-    def _on_directory_refresh_failed(self, message: str) -> None:
-        self._items = []
-        self._after_refresh = None
-        LOGGER.warning(
-            "main_window.refresh.failed parent_id=%s error=%s",
-            self._directory_parent_id,
-            message,
-        )
-        self._set_status(f"加载失败：{message}")
-        InfoBar.error(title="加载失败", content=message, parent=self)
-        self._render_items()
-
-    def _on_directory_refresh_login_required(self, message: str) -> None:
-        self._items = []
-        self._after_refresh = None
-        LOGGER.info(
-            "main_window.refresh.login_required parent_id=%s",
-            self._directory_parent_id,
-        )
-        self._set_status(message)
-        self.login_required.emit(message)
-        self._render_items()
-
-    def _clear_directory_refresh(self) -> None:
-        self._delete_finished_thread()
-        self._directory_thread = None
-        self._directory_worker = None
-        self._directory_parent_id = None
-        if self._directory_refresh_pending:
-            self._directory_refresh_pending = False
-            self.refresh_current_directory()
 
     def request_search(self) -> None:
         """Run a global search with the keyword from the top search bar."""
@@ -4111,6 +2733,7 @@ class MainWindow(_MainWindowBase):
                 self._search_callable,
                 self._resolve_directory_path_callable,
                 parent=self,
+                tasks=self._tasks,
             )
             self._search_window.jump_requested.connect(self._on_search_jump_requested)
             self._search_window.download_requested.connect(self.download_search_item)
@@ -4162,7 +2785,7 @@ class MainWindow(_MainWindowBase):
             self._set_status("请先登录")
             return
 
-        if self._create_thread is not None:
+        if self._tasks.busy("create"):
             LOGGER.debug("main_window.create_folder.skipped_busy")
             return
         parent_id = self.current_directory_id()
@@ -4177,28 +2800,26 @@ class MainWindow(_MainWindowBase):
             folder_name != requested_name,
         )
         file_browser = self._file_browser
-        thread = QThread(self)
-        worker = BrowserOperationWorker(lambda: file_browser.create_folder(parent_id, folder_name))
-        worker.moveToThread(thread)
-        thread.started.connect(worker.run)
-        worker.succeeded.connect(self._on_create_folder_succeeded)
-        worker.failed.connect(self._on_create_folder_failed)
-        worker.login_required.connect(self._on_create_folder_login_required)
-        worker.succeeded.connect(thread.quit)
-        worker.failed.connect(thread.quit)
-        worker.login_required.connect(thread.quit)
-        thread.finished.connect(self._clear_create_folder)
-        self._create_thread = thread
-        self._create_worker = worker
         self._create_parent_id = parent_id
         self._create_folder_name = folder_name
-        thread.start()
+        started = self._tasks.run(
+            "create",
+            lambda: file_browser.create_folder(parent_id, folder_name),
+            on_succeeded=self._on_create_folder_succeeded,
+            on_failed=self._on_create_folder_failed,
+            on_login_required=self._on_create_folder_login_required,
+            on_cleanup=self._clear_create_folder,
+        )
+        if not started:
+            self._create_parent_id = None
+            self._create_folder_name = None
+            LOGGER.debug("main_window.create_folder.rejected_closing")
 
     def _on_create_folder_succeeded(self, result: object) -> None:
         created_item = cast(WopanItem, result)
         folder_name = self._create_folder_name or created_item.name
         LOGGER.info("main_window.create_folder.success item_id=%s", created_item.item_id)
-        self._invalidate_directory_cache()
+        self._invalidate_directories([self._create_parent_id, created_item.parent_id])
         self.refresh_current_directory(
             after=lambda items, still_current: self._report_create_visibility(
                 created_item, folder_name, still_current
@@ -4227,9 +2848,6 @@ class MainWindow(_MainWindowBase):
         self._show_login_required_error(message)
 
     def _clear_create_folder(self) -> None:
-        self._delete_finished_thread()
-        self._create_thread = None
-        self._create_worker = None
         self._create_parent_id = None
         self._create_folder_name = None
 
@@ -4247,27 +2865,24 @@ class MainWindow(_MainWindowBase):
             self._set_status("请先登录")
             return
 
-        if self._rename_thread is not None:
+        if self._tasks.busy("rename"):
             LOGGER.debug("main_window.rename.skipped_busy")
             return
         file_browser = self._file_browser
-        thread = QThread(self)
-        worker = BrowserOperationWorker(lambda: file_browser.rename_item(item, item_name))
-        worker.moveToThread(thread)
-        thread.started.connect(worker.run)
-        worker.succeeded.connect(self._on_rename_succeeded)
-        worker.failed.connect(self._on_rename_failed)
-        worker.login_required.connect(self._on_rename_login_required)
-        worker.succeeded.connect(thread.quit)
-        worker.failed.connect(thread.quit)
-        worker.login_required.connect(thread.quit)
-        thread.finished.connect(self._clear_rename)
-        self._rename_thread = thread
-        self._rename_worker = worker
-        thread.start()
+        self._rename_parent_id = item.parent_id or self.current_directory_id()
+        started = self._tasks.run(
+            "rename",
+            lambda: file_browser.rename_item(item, item_name),
+            on_succeeded=self._on_rename_succeeded,
+            on_failed=self._on_rename_failed,
+            on_login_required=self._on_rename_login_required,
+            on_cleanup=self._clear_rename,
+        )
+        if not started:
+            self._rename_parent_id = None
 
     def _on_rename_succeeded(self, result: object) -> None:
-        self._invalidate_directory_cache()
+        self._invalidate_directories([self._rename_parent_id])
         self.refresh_current_directory()
 
     def _on_rename_failed(self, message: str) -> None:
@@ -4278,9 +2893,7 @@ class MainWindow(_MainWindowBase):
         self._show_login_required_error(message)
 
     def _clear_rename(self) -> None:
-        self._delete_finished_thread()
-        self._rename_thread = None
-        self._rename_worker = None
+        self._rename_parent_id = None
 
     def delete_displayed_item(self, row: int) -> None:
         """Delete a displayed file or folder row."""
@@ -4288,37 +2901,39 @@ class MainWindow(_MainWindowBase):
 
     def delete_displayed_items(self, rows: Sequence[int]) -> None:
         """Delete one or more displayed rows in a single batch request."""
-        items = [item for row in rows if (item := self._item_at_row(row)) is not None]
+        items = self._items_at_rows(rows)
         if not items:
             return
+        self._start_delete_items(tuple(items))
+
+    def _start_delete_items(self, items: tuple[WopanItem, ...]) -> None:
         if self._file_browser is None:
             self._set_status("请先登录")
             return
 
-        if self._delete_thread is not None:
+        if self._tasks.busy("delete"):
             LOGGER.debug("main_window.delete.skipped_busy")
             InfoBar.warning(title="删除", content="已有删除任务进行中，请稍候", parent=self)
             return
         file_browser = self._file_browser
-        batch = tuple(items)
         self.file_interface.set_operation_busy(True)
-        thread = QThread(self)
-        worker = BrowserOperationWorker(lambda: file_browser.delete_items(batch))
-        worker.moveToThread(thread)
-        thread.started.connect(worker.run)
-        worker.succeeded.connect(self._on_delete_succeeded)
-        worker.failed.connect(self._on_delete_failed)
-        worker.login_required.connect(self._on_delete_login_required)
-        worker.succeeded.connect(thread.quit)
-        worker.failed.connect(thread.quit)
-        worker.login_required.connect(thread.quit)
-        thread.finished.connect(self._clear_delete)
-        self._delete_thread = thread
-        self._delete_worker = worker
-        thread.start()
+        self._delete_parent_ids = tuple(
+            sorted({item.parent_id or self.current_directory_id() for item in items})
+        )
+        started = self._tasks.run(
+            "delete",
+            lambda: file_browser.delete_items(items),
+            on_succeeded=self._on_delete_succeeded,
+            on_failed=self._on_delete_failed,
+            on_login_required=self._on_delete_login_required,
+            on_cleanup=self._clear_delete,
+        )
+        if not started:
+            self.file_interface.set_operation_busy(False)
+            self._delete_parent_ids = ()
 
     def _on_delete_succeeded(self, result: object) -> None:
-        self._invalidate_directory_cache()
+        self._invalidate_directories(list(self._delete_parent_ids))
         self.refresh_current_directory()
 
     def _on_delete_failed(self, message: str) -> None:
@@ -4330,9 +2945,7 @@ class MainWindow(_MainWindowBase):
 
     def _clear_delete(self) -> None:
         self.file_interface.set_operation_busy(False)
-        self._delete_finished_thread()
-        self._delete_thread = None
-        self._delete_worker = None
+        self._delete_parent_ids = ()
 
     def move_displayed_item(self, row: int, target_parent_id: str) -> None:
         """Move a displayed file or folder row to another directory."""
@@ -4340,7 +2953,7 @@ class MainWindow(_MainWindowBase):
 
     def move_displayed_items(self, rows: Sequence[int], target_parent_id: str) -> None:
         """Move one or more displayed rows in a single batch request."""
-        items = [item for row in rows if (item := self._item_at_row(row)) is not None]
+        items = self._items_at_rows(rows)
         if not items:
             return
         target_id = target_parent_id.strip()
@@ -4352,7 +2965,7 @@ class MainWindow(_MainWindowBase):
 
     def copy_displayed_items(self, rows: Sequence[int], target_parent_id: str) -> None:
         """Copy one or more displayed rows in a single batch request."""
-        items = [item for row in rows if (item := self._item_at_row(row)) is not None]
+        items = self._items_at_rows(rows)
         if not items:
             return
         target_id = target_parent_id.strip()
@@ -4368,26 +2981,31 @@ class MainWindow(_MainWindowBase):
             self._set_status("请先登录")
             return
 
-        if self._move_thread is not None:
+        if self._tasks.busy("move"):
             LOGGER.debug("main_window.move.skipped_busy")
             InfoBar.warning(title="移动", content="已有移动任务进行中，请稍候", parent=self)
             return
         self._set_status(f"正在移动 {len(items)} 个项目…")
         self.file_interface.set_operation_busy(True)
-        thread = QThread(self)
-        worker = BrowserOperationWorker(lambda: file_browser.move_items(items, target_id))
-        worker.moveToThread(thread)
-        thread.started.connect(worker.run)
-        worker.succeeded.connect(self._on_move_succeeded)
-        worker.failed.connect(self._on_move_failed)
-        worker.login_required.connect(self._on_move_login_required)
-        worker.succeeded.connect(thread.quit)
-        worker.failed.connect(thread.quit)
-        worker.login_required.connect(thread.quit)
-        thread.finished.connect(self._clear_move)
-        self._move_thread = thread
-        self._move_worker = worker
-        thread.start()
+        self._move_parent_ids = tuple(
+            sorted(
+                {
+                    *(item.parent_id or self.current_directory_id() for item in items),
+                    target_id,
+                }
+            )
+        )
+        started = self._tasks.run(
+            "move",
+            lambda: file_browser.move_items(items, target_id),
+            on_succeeded=self._on_move_succeeded,
+            on_failed=self._on_move_failed,
+            on_login_required=self._on_move_login_required,
+            on_cleanup=self._clear_move,
+        )
+        if not started:
+            self.file_interface.set_operation_busy(False)
+            self._move_parent_ids = ()
 
     def _start_copy_batch(self, items: tuple[WopanItem, ...], target_id: str) -> None:
         file_browser = self._file_browser
@@ -4395,29 +3013,27 @@ class MainWindow(_MainWindowBase):
             self._set_status("请先登录")
             return
 
-        if self._copy_thread is not None:
+        if self._tasks.busy("copy"):
             LOGGER.debug("main_window.copy.skipped_busy")
             InfoBar.warning(title="复制", content="已有复制任务进行中，请稍候", parent=self)
             return
         self._set_status(f"正在复制 {len(items)} 个项目…")
         self.file_interface.set_operation_busy(True)
-        thread = QThread(self)
-        worker = BrowserOperationWorker(lambda: file_browser.copy_items(items, target_id))
-        worker.moveToThread(thread)
-        thread.started.connect(worker.run)
-        worker.succeeded.connect(self._on_copy_succeeded)
-        worker.failed.connect(self._on_copy_failed)
-        worker.login_required.connect(self._on_copy_login_required)
-        worker.succeeded.connect(thread.quit)
-        worker.failed.connect(thread.quit)
-        worker.login_required.connect(thread.quit)
-        thread.finished.connect(self._clear_copy)
-        self._copy_thread = thread
-        self._copy_worker = worker
-        thread.start()
+        self._copy_target_id = target_id
+        started = self._tasks.run(
+            "copy",
+            lambda: file_browser.copy_items(items, target_id),
+            on_succeeded=self._on_copy_succeeded,
+            on_failed=self._on_copy_failed,
+            on_login_required=self._on_copy_login_required,
+            on_cleanup=self._clear_copy,
+        )
+        if not started:
+            self.file_interface.set_operation_busy(False)
+            self._copy_target_id = None
 
     def _on_move_succeeded(self, result: object) -> None:
-        self._invalidate_directory_cache()
+        self._invalidate_directories(list(self._move_parent_ids))
         self.refresh_current_directory()
 
     def _on_move_failed(self, message: str) -> None:
@@ -4429,12 +3045,10 @@ class MainWindow(_MainWindowBase):
 
     def _clear_move(self) -> None:
         self.file_interface.set_operation_busy(False)
-        self._delete_finished_thread()
-        self._move_thread = None
-        self._move_worker = None
+        self._move_parent_ids = ()
 
     def _on_copy_succeeded(self, result: object) -> None:
-        self._invalidate_directory_cache()
+        self._invalidate_directories([self._copy_target_id])
         self.refresh_current_directory()
         InfoBar.success(title="复制", content="复制完成", parent=self)
 
@@ -4447,33 +3061,24 @@ class MainWindow(_MainWindowBase):
 
     def _clear_copy(self) -> None:
         self.file_interface.set_operation_busy(False)
-        self._delete_finished_thread()
-        self._copy_thread = None
-        self._copy_worker = None
+        self._copy_target_id = None
 
     def refresh_recycle_items(self) -> None:
         """Load recycle-bin entries on a worker thread."""
         if self._file_browser is None:
             self._set_status("请先登录")
             return
-        if self._recycle_list_thread is not None:
+        if self._tasks.busy("recycle_list"):
             LOGGER.debug("main_window.recycle_list.skipped_busy")
             return
         file_browser = self._file_browser
-        thread = QThread(self)
-        worker = BrowserOperationWorker(lambda: file_browser.list_recycle_items())
-        worker.moveToThread(thread)
-        thread.started.connect(worker.run)
-        worker.succeeded.connect(self._on_recycle_list_succeeded)
-        worker.failed.connect(self._on_recycle_list_failed)
-        worker.login_required.connect(self._on_recycle_login_required)
-        worker.succeeded.connect(thread.quit)
-        worker.failed.connect(thread.quit)
-        worker.login_required.connect(thread.quit)
-        thread.finished.connect(self._clear_recycle_list)
-        self._recycle_list_thread = thread
-        self._recycle_list_worker = worker
-        thread.start()
+        self._tasks.run(
+            "recycle_list",
+            lambda: file_browser.list_recycle_items(),
+            on_succeeded=self._on_recycle_list_succeeded,
+            on_failed=self._on_recycle_list_failed,
+            on_login_required=self._on_recycle_login_required,
+        )
 
     def _on_recycle_list_succeeded(self, result: object) -> None:
         items = cast("list[WopanRecycleItem]", result)
@@ -4486,11 +3091,6 @@ class MainWindow(_MainWindowBase):
 
     def _on_recycle_login_required(self, message: str) -> None:
         self._show_login_required_error(message)
-
-    def _clear_recycle_list(self) -> None:
-        self._delete_finished_thread()
-        self._recycle_list_thread = None
-        self._recycle_list_worker = None
 
     def _restore_recycle_items(self, delete_nos: Sequence[str]) -> None:
         """Restore recycle-bin entries back to their original folders."""
@@ -4541,28 +3141,21 @@ class MainWindow(_MainWindowBase):
         on_failed: Callable[[str], None],
     ) -> None:
         """Run one recycle-bin mutation on a worker thread."""
-        if self._recycle_action_thread is not None:
+        if self._tasks.busy("recycle_action"):
             LOGGER.debug("main_window.recycle_action.skipped_busy")
             return
-        thread = QThread(self)
-        worker = BrowserOperationWorker(operation)
-        worker.moveToThread(thread)
-        thread.started.connect(worker.run)
-        worker.succeeded.connect(on_succeeded)
-        worker.failed.connect(on_failed)
-        worker.login_required.connect(self._on_recycle_login_required)
-        worker.succeeded.connect(thread.quit)
-        worker.failed.connect(thread.quit)
-        worker.login_required.connect(thread.quit)
-        thread.finished.connect(self._clear_recycle_action)
-        self._recycle_action_thread = thread
-        self._recycle_action_worker = worker
-        thread.start()
+        self._tasks.run(
+            "recycle_action",
+            operation,
+            on_succeeded=on_succeeded,
+            on_failed=on_failed,
+            on_login_required=self._on_recycle_login_required,
+        )
 
     def _on_recycle_restore_succeeded(self, result: object) -> None:
         # 恢复的目标目录不一定是当前目录；脏标记消费只强制刷新当前目录，
         # 其他目录的缓存必须整体失效，否则导航过去会看到缺少恢复文件的旧列表。
-        self._invalidate_directory_cache()
+        self._invalidate_all_directories()
         self._recycle_dirty = True
         self._set_status("恢复成功，已回到原位置")
         self.refresh_recycle_items()
@@ -4589,25 +3182,17 @@ class MainWindow(_MainWindowBase):
         self._set_status(f"清空回收站失败：{message}")
         InfoBar.error(title="清空回收站失败", content=message, parent=self)
 
-    def _clear_recycle_action(self) -> None:
-        self._delete_finished_thread()
-        self._recycle_action_thread = None
-        self._recycle_action_worker = None
-
-    def download_displayed_item(
-        self, row: int, local_path: Path, *, run_in_background: bool = True
-    ) -> None:
+    def download_displayed_item(self, row: int, local_path: Path) -> None:
         """Submit one displayed file through the same scheduler path as batches."""
         item = self._item_at_row(row)
         if item is None:
             return
-        self._submit_download_items([(item, local_path)], run_in_background=run_in_background)
+        self._submit_download_items([(item, local_path)])
 
     def _submit_download_items(
         self,
         items: list[tuple[WopanItem, Path]],
         *,
-        run_in_background: bool = True,
         automatic: bool = False,
     ) -> None:
         if self._file_browser is None:
@@ -4624,18 +3209,10 @@ class MainWindow(_MainWindowBase):
             valid.append((item, path))
         if not valid:
             return
-        if run_in_background:
-            if self._download_target_thread is not None:
-                self._download_target_pending.append((valid, automatic, run_in_background))
-                return
-            self._start_download_target_scan(valid, automatic, run_in_background)
+        if self._tasks.busy("download_target"):
+            self._download_target_pending.append((valid, automatic))
             return
-        try:
-            names = self._scan_download_target_names(valid, automatic)
-        except OSError as exc:
-            self._on_download_target_scan_failed(str(exc))
-            return
-        self._on_download_targets_scanned((valid, automatic, run_in_background, names))
+        self._start_download_target_scan(valid, automatic)
 
     @staticmethod
     def _scan_download_target_names(
@@ -4658,36 +3235,25 @@ class MainWindow(_MainWindowBase):
         self,
         items: list[tuple[WopanItem, Path]],
         automatic: bool,
-        run_in_background: bool,
     ) -> None:
-        thread = QThread(self)
-        worker = BrowserOperationWorker(
+        self._set_status("正在检查下载目标...")
+        self._tasks.run(
+            "download_target",
             lambda: (
                 items,
                 automatic,
-                run_in_background,
                 self._scan_download_target_names(items, automatic),
-            )
+            ),
+            on_succeeded=self._on_download_targets_scanned,
+            on_failed=self._on_download_target_scan_failed,
+            on_login_required=self._on_download_target_scan_failed,
+            on_cleanup=self._clear_download_target_scan,
         )
-        worker.moveToThread(thread)
-        thread.started.connect(worker.run)
-        worker.succeeded.connect(self._on_download_targets_scanned)
-        worker.failed.connect(self._on_download_target_scan_failed)
-        worker.succeeded.connect(thread.quit)
-        worker.failed.connect(thread.quit)
-        thread.finished.connect(self._clear_download_target_scan)
-        self._download_target_thread = thread
-        self._download_target_worker = worker
-        self._set_status("正在检查下载目标...")
-        thread.start()
 
     def _clear_download_target_scan(self) -> None:
-        self._delete_finished_thread()
-        self._download_target_thread = None
-        self._download_target_worker = None
         if self._download_target_pending and not self._closing:
-            items, automatic, run_in_background = self._download_target_pending.pop(0)
-            self._start_download_target_scan(items, automatic, run_in_background)
+            items, automatic = self._download_target_pending.pop(0)
+            self._start_download_target_scan(items, automatic)
 
     def _on_download_target_scan_failed(self, message: str) -> None:
         if self._closing:
@@ -4698,8 +3264,8 @@ class MainWindow(_MainWindowBase):
     def _on_download_targets_scanned(self, result: object) -> None:
         if self._closing:
             return
-        valid, automatic, run_in_background, names = cast(
-            tuple[list[tuple[WopanItem, Path]], bool, bool, dict[Path, set[str]]], result
+        valid, automatic, names = cast(
+            tuple[list[tuple[WopanItem, Path]], bool, dict[Path, set[str]]], result
         )
         resolved = self._resolve_download_targets(valid, names, automatic=automatic)
         if resolved is None:
@@ -4710,35 +3276,18 @@ class MainWindow(_MainWindowBase):
             return
         if skipped_count:
             self._set_status(f"已跳过 {skipped_count} 个冲突项目")
-        if callable(getattr(self._file_browser, "submit_download", None)):
-            self._download_reserved_targets.update(path for _, path in resolved)
-        self._submit_resolved_download_items(resolved, run_in_background=run_in_background)
+        self._download_reserved_targets.update(path for _, path in resolved)
+        self._submit_resolved_download_items(resolved)
 
     def _submit_resolved_download_items(
         self,
         valid: list[tuple[WopanItem, Path]],
-        *,
-        run_in_background: bool,
     ) -> None:
-        submit = getattr(self._file_browser, "submit_download", None)
-        if not callable(submit):
-            # Keep test doubles and older backends on the original worker boundary.
-            with self.transfer_interface.batch_updates():
-                for item, path in valid:
-                    task_id = self._create_download_record(item, path)
-                    if run_in_background:
-                        self._start_download_task(item, path, task_id)
-                    else:
-                        try:
-                            self._download_with_callbacks(item, path, task_id)
-                        except FileBrowserLoginRequiredError as exc:
-                            self._mark_transfer_failed("download", task_id, str(exc))
-                            self._show_login_required_error(str(exc))
-                        except FileBrowserError as exc:
-                            self._on_download_failed(str(exc), task_id=task_id)
-                        else:
-                            self._on_download_succeeded(item.name, str(path), task_id)
+        file_browser = self._file_browser
+        if file_browser is None:
+            self._set_status("请先登录")
             return
+        submit = file_browser.submit_download
 
         def submit_all() -> list[tuple[WopanItem, Path, str | None, str]]:
             results: list[tuple[WopanItem, Path, str | None, str]] = []
@@ -4751,22 +3300,20 @@ class MainWindow(_MainWindowBase):
                     results.append((item, path, task_id, ""))
             return results
 
-        thread = QThread(self)
-        worker = BrowserOperationWorker(submit_all)
-        worker.moveToThread(thread)
-        thread.started.connect(worker.run)
-        worker.succeeded.connect(self._on_download_submissions_succeeded)
-        worker.failed.connect(self._on_download_submissions_failed)
-        worker.succeeded.connect(thread.quit)
-        worker.failed.connect(thread.quit)
-        thread.finished.connect(self._clear_download_submission)
-        self._download_submit_threads.add(thread)
-        self._download_submit_workers[thread] = worker
-        self._download_submit_paths[thread] = {path for _, path in valid}
-        self._download_submit_thread = thread
-        self._download_submit_worker = worker
+        reserved = {path for _, path in valid}
+        key = self._next_task_key("download_submit")
         self._set_status("正在加入下载队列...")
-        thread.start()
+        started = self._tasks.run(
+            "download_submit",
+            submit_all,
+            key=key,
+            on_succeeded=self._on_download_submissions_succeeded,
+            on_failed=self._on_download_submissions_failed,
+            on_login_required=self._on_download_submissions_failed,
+            on_cleanup=partial(self._clear_download_submission, reserved),
+        )
+        if not started:
+            self._download_reserved_targets.difference_update(reserved)
 
     def _on_download_submissions_succeeded(self, result: object) -> None:
         if self._closing:
@@ -4774,6 +3321,7 @@ class MainWindow(_MainWindowBase):
         submissions = cast(list[tuple[WopanItem, Path, str | None, str]], result)
         succeeded = 0
         failed = 0
+        replayed_events: list[DownloadTaskEvent] = []
         # One render for the whole submission batch (record adds plus any
         # replayed scheduler events each render the full table otherwise).
         with self.transfer_interface.batch_updates():
@@ -4789,9 +3337,15 @@ class MainWindow(_MainWindowBase):
                 self._create_download_record(item, path, task_id=task_id)
                 event = self._pending_download_events.pop(task_id, None)
                 if event is not None:
-                    self._on_download_event(event)
+                    replayed_events.append(event)
         self._set_status(f"已添加 {succeeded} 个下载任务，失败 {failed} 个")
         self.update_operation_controls()
+        if replayed_events:
+            # Events that arrived before their row existed replay after the
+            # batch summary so a terminal outcome keeps its visible status.
+            with self.transfer_interface.batch_updates():
+                for event in replayed_events:
+                    self._on_download_event(event)
 
     def _on_download_submissions_failed(self, message: str) -> None:
         if self._closing:
@@ -4799,19 +3353,8 @@ class MainWindow(_MainWindowBase):
         self._set_status(f"下载失败：{message}")
         InfoBar.error(title="下载失败", content=message, parent=self)
 
-    def _clear_download_submission(self) -> None:
-        self._delete_finished_thread()
-        thread = self.sender()
-        if isinstance(thread, QThread):
-            self._download_submit_threads.discard(thread)
-            self._download_submit_workers.pop(thread, None)
-            self._download_reserved_targets.difference_update(
-                self._download_submit_paths.pop(thread, set())
-            )
-            if self._download_submit_thread is not thread:
-                return
-        self._download_submit_thread = None
-        self._download_submit_worker = None
+    def _clear_download_submission(self, reserved: set[Path]) -> None:
+        self._download_reserved_targets.difference_update(reserved)
 
     def _resolve_download_targets(
         self,
@@ -4875,22 +3418,43 @@ class MainWindow(_MainWindowBase):
         return targets
 
     def _receive_download_event(self, event: DownloadTaskEvent) -> None:
-        self._download_event_signal.emit(event)
+        if self._event_session_generation != self._tasks.session:
+            return
+        self._download_event_signal.emit((self._event_session_generation, event))
 
     def _on_download_event(self, event: object) -> None:
+        # 归属：调度器事件携带执行代次由 T05（产生/切换调度身份）与 T06
+        # （在事件通路传递并拒绝旧代次）负责。T02 只做终态防御：已终态的行
+        # 忽略任何非终态事件，重复终态也只生效一次。
+        if self._closing or not isinstance(event, DownloadTaskEvent):
+            if isinstance(event, tuple) and len(event) == 2:
+                session, payload = event
+                if isinstance(session, int) and isinstance(payload, DownloadTaskEvent):
+                    if session != self._tasks.session:
+                        return
+                    event = payload
+                else:
+                    return
+            else:
+                return
         if self._closing or not isinstance(event, DownloadTaskEvent):
             return
         if event.task_id in self._removed_download_task_ids:
             return
-        record = self.transfer_interface._find_record("download", event.task_id)
+        account_id = self._task_account("download", event.task_id)
+        record = self.transfer_interface._find_account_record(
+            "download", event.task_id, account_id
+        )
         if record is None:
             self._pending_download_events[event.task_id] = event
             return
 
-        terminal = event.status in TERMINAL_TRANSFER_STATUSES
+        terminal = event.status in _TERMINAL_TRANSFER_STATUSES
         if terminal:
             # 终态后再无状态转换可补：丢弃同任务的滞留事件，防泄漏。
             self._pending_download_events.pop(event.task_id, None)
+        if record.is_terminal and not terminal:
+            return
         status = event.status if terminal or event.status != record.status else None
         total_bytes = (
             event.total_bytes
@@ -4903,7 +3467,7 @@ class MainWindow(_MainWindowBase):
         can_resume = event.status in {"已暂停", "失败"}
         can_resume_value = can_resume if can_resume != record.can_resume else None
         error = event.error if event.error != record.error else None
-        self.transfer_interface.update_record(
+        applied = self.transfer_interface.update_record(
             "download",
             event.task_id,
             status=status,
@@ -4913,7 +3477,10 @@ class MainWindow(_MainWindowBase):
             max_connections=max_connections,
             can_resume=can_resume_value,
             error=error,
+            account_id=account_id,
         )
+        if not applied:
+            return
         if event.status == "已完成":
             self._set_status("下载完成")
         elif event.status == "失败":
@@ -4930,7 +3497,7 @@ class MainWindow(_MainWindowBase):
         if not unique_paths:
             return
         parent_id = self.current_directory_id()
-        if self._scan_thread is not None:
+        if self._tasks.busy("upload_scan"):
             self._upload_scan_pending.append((unique_paths, parent_id))
             self._set_status("已排队待扫描")
             return
@@ -4938,24 +3505,26 @@ class MainWindow(_MainWindowBase):
 
     def _start_upload_scan(self, paths: tuple[Path, ...], parent_id: str) -> None:
         self._upload_scan_parent_id = parent_id
-        thread = QThread(self)
         worker = UploadScanWorker(paths)
-        worker.moveToThread(thread)
-        thread.started.connect(worker.run)
-        worker.succeeded.connect(self._on_upload_scan_succeeded)
-        worker.failed.connect(self._on_upload_scan_failed)
-        worker.succeeded.connect(thread.quit)
-        worker.failed.connect(thread.quit)
-        thread.finished.connect(self._clear_upload_scan)
-        self._scan_thread = thread
-        self._scan_worker = worker
+        worker.session_generation = self._tasks.session
         self._set_status("正在扫描待上传内容...")
         # 只记数量不记路径：本地路径不写入日志（隐私规则，测试钉住）。
         LOGGER.info("main_window.upload_scan.start top_count=%s", len(paths))
-        thread.start()
+        started = self._tasks.launch(
+            "upload_scan",
+            worker,
+            [
+                (worker.succeeded, self._on_upload_scan_succeeded),
+                (worker.failed, self._on_upload_scan_failed),
+            ],
+            quit_signals=(worker.succeeded, worker.failed),
+            on_cleanup=self._clear_upload_scan,
+        )
+        if not started:
+            self._upload_scan_parent_id = None
 
     def _on_upload_scan_succeeded(self, result: object) -> None:
-        if self._closing:
+        if self._closing or not self._sender_session_current():
             return
         if not isinstance(result, UploadBatchSummary):
             self._on_upload_scan_failed("扫描结果无效")
@@ -4977,7 +3546,6 @@ class MainWindow(_MainWindowBase):
         paths: tuple[Path, ...],
         *,
         parent_id: str | None = None,
-        run_in_background: bool = True,
         summary: UploadBatchSummary | None = None,
     ) -> None:
         """Queue a background target-directory check before creating upload tasks."""
@@ -4990,44 +3558,34 @@ class MainWindow(_MainWindowBase):
         if not unique_paths:
             return
         requested_parent_id = parent_id if parent_id is not None else self.current_directory_id()
-        self._upload_conflict_pending.append(
-            (unique_paths, requested_parent_id, run_in_background, summary)
-        )
+        self._upload_conflict_pending.append((unique_paths, requested_parent_id, summary))
         self._start_next_upload_conflict_check()
 
     def _start_next_upload_conflict_check(self) -> None:
         if (
             self._closing
-            or self._upload_conflict_thread is not None
+            or self._tasks.busy("upload_conflict_check")
             or self._upload_conflict_dialog_open
             or not self._upload_conflict_pending
         ):
             return
         request = self._upload_conflict_pending.pop(0)
         self._upload_conflict_current = request
-        paths, parent_id, _run_in_background, summary = request
+        paths, parent_id, summary = request
         file_browser = self._file_browser
         if file_browser is None:
             self._upload_conflict_current = None
             return
-        thread = QThread(self)
-        worker = BrowserOperationWorker(
-            lambda: self._run_upload_conflict_check(file_browser, parent_id, paths, summary)
-        )
-        worker.moveToThread(thread)
-        thread.started.connect(worker.run)
-        worker.succeeded.connect(self._on_upload_conflict_check_succeeded)
-        worker.failed.connect(self._on_upload_conflict_check_failed)
-        worker.login_required.connect(self._on_upload_conflict_check_login_required)
-        worker.succeeded.connect(thread.quit)
-        worker.failed.connect(thread.quit)
-        worker.login_required.connect(thread.quit)
-        thread.finished.connect(self._clear_upload_conflict_check)
-        self._upload_conflict_thread = thread
-        self._upload_conflict_worker = worker
         self._set_status("正在检查上传名称...")
         LOGGER.info("main_window.upload_conflict_check.start top_count=%s", len(paths))
-        thread.start()
+        self._tasks.run(
+            "upload_conflict_check",
+            lambda: self._run_upload_conflict_check(file_browser, parent_id, paths, summary),
+            on_succeeded=self._on_upload_conflict_check_succeeded,
+            on_failed=self._on_upload_conflict_check_failed,
+            on_login_required=self._on_upload_conflict_check_login_required,
+            on_cleanup=self._clear_upload_conflict_check,
+        )
 
     def _run_upload_conflict_check(
         self,
@@ -5097,7 +3655,7 @@ class MainWindow(_MainWindowBase):
         if not all(isinstance(item, WopanItem) for item in cloud_items):
             self._on_upload_conflict_check_failed("上传目录检查结果无效")
             return
-        paths, parent_id, run_in_background, summary = request
+        paths, parent_id, summary = request
         if self.current_directory_id() != parent_id:
             self._set_status("目录已变化，请重新提交上传任务")
             return
@@ -5130,7 +3688,6 @@ class MainWindow(_MainWindowBase):
                 paths,
                 existing_names,
                 parent_id=parent_id,
-                run_in_background=run_in_background,
                 resolution=resolution,
             )
         finally:
@@ -5150,9 +3707,6 @@ class MainWindow(_MainWindowBase):
         self._show_login_required_error(message)
 
     def _clear_upload_conflict_check(self) -> None:
-        self._delete_finished_thread()
-        self._upload_conflict_thread = None
-        self._upload_conflict_worker = None
         self._upload_conflict_current = None
         self._start_next_upload_conflict_check()
 
@@ -5162,7 +3716,6 @@ class MainWindow(_MainWindowBase):
         existing_names: set[str],
         *,
         parent_id: str,
-        run_in_background: bool,
         resolution: UploadConflictResolution | None = None,
     ) -> None:
         conflicts = find_upload_conflicts(paths, existing_names)
@@ -5191,51 +3744,118 @@ class MainWindow(_MainWindowBase):
             self._set_status(f"已跳过 {skipped_count} 个冲突项目，已添加 {len(targets)} 个上传任务")
         else:
             self._set_status(f"已添加 {len(targets)} 个上传任务")
-        for target in targets:
-            if target.local_path.is_dir():
-                self.upload_folder_to_current_directory(
-                    target.local_path,
-                    root_name=(
-                        target.upload_name
-                        if target.upload_name is not None
-                        else target.local_path.name
-                    ),
-                    _parent_id=parent_id,
-                    _conflict_checked=True,
-                    merge=resolution == "merge",
-                )
-            else:
-                if resolution == "merge" and (
-                    target.local_path.name in existing_names
-                    or server_file_name(target.local_path.name) in existing_names
-                ):
-                    # 合并模式：同名顶层文件已存在，跳过（不创建任务）。
-                    # 名字按服务端存储形态匹配，长名文件上传后被截断存储。
-                    continue
-                self.upload_file_to_current_directory(
-                    target.local_path,
-                    run_in_background=run_in_background,
-                    upload_name=(
-                        target.upload_name
-                        if target.upload_name is not None
-                        else target.local_path.name
-                    ),
-                    _parent_id=parent_id,
-                    _conflict_checked=True,
-                    _show_enqueue_status=len(targets) == 1,
-                )
+        # 登记+提交分块推进：单条 submit 在本机约 0.6 ms，但 1000 条挤在
+        # 一个 GUI 轮次里就是 600+ ms 的冻结（基准 enqueue-1000 的心跳）。
+        # 每块最多 24 个目标，块间让出事件循环；顺序与逐条执行一致。
+        self._enqueue_upload_targets(
+            targets,
+            parent_id=parent_id,
+            existing_names=existing_names,
+            resolution=resolution,
+              single_status=len(targets) == 1,
+        )
+
+    def _enqueue_upload_targets(
+        self,
+        targets: tuple[UploadTarget, ...],
+        *,
+        parent_id: str,
+        existing_names: set[str],
+        resolution: UploadConflictResolution,
+        single_status: bool,
+    ) -> None:
+        """Register/submit one chunk per event-loop turn (≤ ENQUEUE_CHUNK_SIZE)."""
+        self._enqueue_remaining = list(targets)
+        self._enqueue_parent_id = parent_id
+        self._enqueue_existing_names = existing_names
+        self._enqueue_resolution = resolution
+        self._enqueue_single_status = single_status
+        self._enqueue_first_chunk = True
+        self._begin_upload_enqueue_batch()
+        self._run_enqueue_chunk()
+
+    def _run_enqueue_chunk(self) -> None:
+        """Process the next chunk of the pending enqueue (GUI thread)."""
+        remaining = self._enqueue_remaining
+        parent_id = self._enqueue_parent_id
+        resolution = self._enqueue_resolution
+        if remaining is None or parent_id is None or resolution is None:
+            self._abort_upload_enqueue()
+            return
+        if self._closing:
+            LOGGER.info(
+                "main_window.upload.enqueue.aborted reason=closing remaining=%s",
+                len(remaining),
+            )
+            self._abort_upload_enqueue()
+            return
+        if self.current_directory_id() != parent_id:
+            LOGGER.info(
+                "main_window.upload.enqueue.aborted reason=directory_changed remaining=%s",
+                len(remaining),
+            )
+            self._set_status("目录已变化，请重新提交上传任务")
+            self._abort_upload_enqueue()
+            return
+        chunk = remaining[: self.ENQUEUE_CHUNK_SIZE]
+        del remaining[: self.ENQUEUE_CHUNK_SIZE]
+        # 每块一次渲染：块内 add + 引擎同步事件合并，块间让出事件循环。
+        self._enqueue_chunk_active = True
+        try:
+            for target in chunk:
+                self._enqueue_one_target(target, parent_id, resolution)
+        finally:
+            self._enqueue_chunk_active = False
+        self._enqueue_first_chunk = False
+        if remaining:
+            self._ensure_enqueue_chunk_timer().start(0)
+            return
+        self._abort_upload_enqueue()
+        self._flush_upload_refresh_if_batch_closed()
+
+    def _enqueue_one_target(
+        self,
+        target: UploadTarget,
+        parent_id: str,
+        resolution: UploadConflictResolution,
+    ) -> None:
+        if target.local_path.is_dir():
+            self.upload_folder_to_current_directory(
+                target.local_path,
+                root_name=(
+                    target.upload_name if target.upload_name is not None else target.local_path.name
+                ),
+                _parent_id=parent_id,
+                _conflict_checked=True,
+                merge=resolution == "merge",
+            )
+            return
+        existing_names = self._enqueue_existing_names or set()
+        if resolution == "merge" and (
+            target.local_path.name in existing_names
+            or server_file_name(target.local_path.name) in existing_names
+        ):
+            # 合并模式：同名顶层文件已存在，跳过（不创建任务）。
+            # 名字按服务端存储形态匹配，长名文件上传后被截断存储。
+            return
+        self.upload_file_to_current_directory(
+            target.local_path,
+            upload_name=(
+                target.upload_name if target.upload_name is not None else target.local_path.name
+            ),
+            _parent_id=parent_id,
+            _conflict_checked=True,
+            _show_enqueue_status=self._enqueue_single_status and self._enqueue_first_chunk,
+        )
 
     def _on_upload_scan_failed(self, message: str) -> None:
-        if self._closing:
+        if self._closing or not self._sender_session_current():
             return
         LOGGER.warning("main_window.upload_scan.failed error_length=%s", len(message))
         self._set_status(f"扫描上传内容失败：{message}")
         InfoBar.error(title="扫描上传内容失败", content=message, parent=self)
 
     def _clear_upload_scan(self) -> None:
-        self._delete_finished_thread()
-        self._scan_thread = None
-        self._scan_worker = None
         self._upload_scan_parent_id = None
         if self._upload_scan_pending:
             paths, parent_id = self._upload_scan_pending.pop(0)
@@ -5245,7 +3865,6 @@ class MainWindow(_MainWindowBase):
         self,
         local_path: Path,
         *,
-        run_in_background: bool = True,
         upload_name: str | None = None,
         _conflict_checked: bool = False,
         _parent_id: str | None = None,
@@ -5260,7 +3879,7 @@ class MainWindow(_MainWindowBase):
             InfoBar.warning(title="上传", content="上传文件不能为空", parent=self)
             return
         if upload_name is None and not _conflict_checked:
-            self._submit_upload_paths((local_path,), run_in_background=run_in_background)
+            self._submit_upload_paths((local_path,))
             return
 
         parent_id = _parent_id if _parent_id is not None else self.current_directory_id()
@@ -5276,30 +3895,15 @@ class MainWindow(_MainWindowBase):
             upload_name=upload_name,
             retryable=True,
         )
-        if run_in_background:
-            self._start_upload_task(
-                parent_id,
-                local_path,
-                task_id,
-                upload_name=upload_name,
-                show_enqueue_status=_show_enqueue_status,
-            )
-            return
-        self._set_status(f"正在上传「{local_path.name}」...")
-        try:
-            if upload_name is None:
-                uploaded_item = self._file_browser.upload_file(parent_id, local_path)
-            else:
-                uploaded_item = self._file_browser.upload_file(
-                    parent_id, local_path, upload_name=upload_name
-                )
-        except FileBrowserLoginRequiredError as exc:
-            self._mark_transfer_failed("upload", task_id, str(exc))
-            self._show_login_required_error(str(exc))
-        except FileBrowserError as exc:
-            self._on_upload_failed(str(exc), task_id=task_id)
-        else:
-            self._on_upload_succeeded(uploaded_item, task_id=task_id)
+        if _show_enqueue_status:
+            display_name = upload_name if upload_name is not None else local_path.name
+            self._set_status(f"已添加「{display_name}」上传任务")
+        self._submit_upload_task(
+            parent_id,
+            local_path,
+            task_id,
+            upload_name=upload_name,
+        )
 
     def upload_folder_to_current_directory(
         self,
@@ -5322,7 +3926,7 @@ class MainWindow(_MainWindowBase):
         if root_name is None and not _conflict_checked:
             self._submit_upload_paths((local_root,))
             return
-        if self._folder_prepare_thread is not None or self._folder_upload_record_id is not None:
+        if self._tasks.busy("folder_upload") or self._folder_upload_record_id is not None:
             # 文件夹批次不进传输列表：目录创建属于准备阶段（API 直建），
             # 列表里只有原子文件任务。record_id 仅作内部批次令牌。
             self._folder_prepare_pending.append(
@@ -5352,7 +3956,6 @@ class MainWindow(_MainWindowBase):
         record_id = _record_id if _record_id is not None else self._next_transfer_task_id("folder")
         self._folder_upload_record_id = record_id
         file_browser = self._file_browser
-        thread = QThread(self)
         prepare_cancel = threading.Event()
         if root_name is None:
 
@@ -5375,25 +3978,25 @@ class MainWindow(_MainWindowBase):
                     merge=merge,
                 )
 
-        worker = BrowserOperationWorker(operation)
-        worker.moveToThread(thread)
-        thread.started.connect(worker.run)
-        worker.succeeded.connect(self._on_folder_upload_prepared)
-        worker.failed.connect(self._on_folder_upload_prepare_failed)
-        worker.login_required.connect(self._on_folder_upload_prepare_login_required)
-        worker.succeeded.connect(thread.quit)
-        worker.failed.connect(thread.quit)
-        worker.login_required.connect(thread.quit)
-        thread.finished.connect(self._clear_folder_prepare)
-
-        self._folder_prepare_thread = thread
-        self._folder_prepare_worker = worker
         self._folder_prepare_cancel = prepare_cancel
         self._folder_upload_record_id = record_id
         self._folder_upload_target_dir_id = parent_id
         self._set_status(f"正在创建目录「{local_root.name}」...")
-        thread.start()
         self._update_folder_prepare_cancel_visibility()
+        started = self._tasks.run(
+            "folder_upload",
+            operation,
+            on_succeeded=self._on_folder_upload_prepared,
+            on_failed=self._on_folder_upload_prepare_failed,
+            on_login_required=self._on_folder_upload_prepare_login_required,
+            request_stop=prepare_cancel.set,
+            on_cleanup=self._clear_folder_prepare,
+        )
+        if not started:
+            self._folder_prepare_cancel = None
+            self._folder_upload_record_id = None
+            self._folder_upload_target_dir_id = None
+            self._update_folder_prepare_cancel_visibility()
 
     def _on_folder_upload_prepared(self, result: object) -> None:
         if self._closing:
@@ -5408,8 +4011,9 @@ class MainWindow(_MainWindowBase):
             len(job.files),
         )
         child_ids: set[str] = set()
-        # One render for the whole batch: rendering per added record rebuilds
-        # every row's action widgets N times inside this slot.
+        pending_submissions: list[tuple[str, Path, str]] = []
+        # 登记与提交同处一个批次：引擎在 submit() 内同步发布「等待中/
+        # 上传中」，N 个子任务的逐条状态事件必须合并成一次渲染。
         with self.transfer_interface.batch_updates():
             for planned in job.files:
                 task_id = self._create_upload_record(
@@ -5421,22 +4025,33 @@ class MainWindow(_MainWindowBase):
                     retryable=True,
                 )
                 child_ids.add(task_id)
-                # 统一管线：文件夹子任务进入与单文件上传相同的 FIFO，
-                # 并发数同样由 max_concurrent_uploads 控制（不再单槽串行）。
-                self._upload_pending.append(
-                    PendingUploadTask(
-                        parent_id=planned.target_dir_id,
-                        local_path=planned.local_path,
-                        task_id=task_id,
-                        upload_name=planned.name,
-                        show_enqueue_status=False,
+                pending_submissions.append((planned.target_dir_id, planned.local_path, task_id))
+            self._folder_upload_child_ids = child_ids
+            self._folder_children_registered = True
+            # 引擎事件可能在提交调用内就送达（内联执行/极快上传）：登记期间
+            # 不判定批次收尾，等全部子任务提交后再统一判定一次。
+            self._folder_batch_registering = True
+            self._folder_login_stopped = False
+            try:
+                for target_dir_id, local_path, task_id in pending_submissions:
+                    if self._folder_login_stopped:
+                        self._mark_transfer_failed(
+                            "upload", task_id, "登录已过期，请重新登录"
+                        )
+                        continue
+                    # 统一管线：文件夹子任务进入与单文件上传相同的引擎 FIFO，
+                    # 并发数同样由 max_concurrent_uploads 控制。
+                    self._submit_upload_task(
+                        target_dir_id,
+                        local_path,
+                        task_id,
+                        upload_name=local_path.name,
                     )
-                )
-        self._folder_upload_child_ids = child_ids
-        self._folder_children_registered = True
+            finally:
+                self._folder_batch_registering = False
         if child_ids:
             self._set_status(f"已添加 {len(child_ids)} 个上传任务")
-            self._start_next_upload_task()
+            self._maybe_finish_folder_upload()
         else:
             # 合并重传全部命中（云端已存在同名同大小）：不建任何行。
             self._set_status("没有需要上传的文件")
@@ -5462,9 +4077,6 @@ class MainWindow(_MainWindowBase):
         self._show_login_required_error(message)
 
     def _clear_folder_prepare(self) -> None:
-        self._delete_finished_thread()
-        self._folder_prepare_thread = None
-        self._folder_prepare_worker = None
         self._folder_prepare_cancel = None
         if self._folder_upload_record_id is not None and not self._folder_children_registered:
             # prepare 失败/取消：批次没有登记子任务，复位标记让下一个
@@ -5481,7 +4093,7 @@ class MainWindow(_MainWindowBase):
         if (
             self._closing
             or self._upload_delete_batch
-            or self._folder_prepare_thread is not None
+            or self._tasks.busy("folder_upload")
             or self._folder_upload_record_id is not None
             or not self._folder_prepare_pending
         ):
@@ -5510,44 +4122,59 @@ class MainWindow(_MainWindowBase):
         if self._folder_upload_record_id is None or not self._folder_children_registered:
             # prepare 未完成（子任务未登记，含空集）时不能据此收尾批次。
             return
-        for child_id in self._folder_upload_child_ids:
-            if (
-                child_id in self._upload_workers
-                or any(pending.task_id == child_id for pending in self._upload_pending)
-                or child_id in self._paused_uploads
-            ):
-                return
+        if self._folder_batch_registering:
+            # 子任务仍在逐个提交：此刻的空闲不代表批次结束。
+            return
         self._finish_folder_upload()
+
+    def _folder_batch_outcomes(self, child_ids: set[str]) -> dict[str, int] | None:
+        """Aggregate the batch from engine snapshots; None while any child runs.
+
+        Counting from snapshots (not from per-event window counters) makes the
+        result independent of event delivery order: a terminal event for one
+        child can never finalize the batch before its siblings are known.
+        """
+        if not child_ids:
+            return {"success": 0, "failure": 0, "cancel": 0}
+        outcomes = {"success": 0, "failure": 0, "cancel": 0}
+        seen: set[str] = set()
+        for snapshot in self._upload_engine_records():
+            if snapshot.task_id not in child_ids:
+                continue
+            seen.add(snapshot.task_id)
+            if snapshot.status == "已完成":
+                outcomes["success"] += 1
+            elif snapshot.status == "失败":
+                outcomes["failure"] += 1
+            elif snapshot.status == "已取消":
+                outcomes["cancel"] += 1
+            else:
+                return None
+        if seen != child_ids:
+            # A child left the engine (removed/cancelled) without a snapshot.
+            outcomes["cancel"] += len(child_ids - seen)
+        return outcomes
 
     def _finish_folder_upload(self) -> None:
         if self._closing:
             # 与 _maybe_finish_folder_upload 同因：关闭途中不收尾、不写汇总、
             # 不起收尾刷新线程。
             return
-        success_count = self._folder_upload_success_count
-        failure_count = self._folder_upload_failure_count
-        cancel_count = self._folder_upload_cancel_count
         target_dir_id = self._folder_upload_target_dir_id
         root_id = self._folder_upload_record_id
-        if (
-            any(child_id in self._upload_workers for child_id in self._folder_upload_child_ids)
-            or any(
-                pending.task_id in self._folder_upload_child_ids for pending in self._upload_pending
-            )
-            or any(task_id in self._paused_uploads for task_id in self._folder_upload_child_ids)
-        ):
+        outcomes = self._folder_batch_outcomes(self._folder_upload_child_ids)
+        if outcomes is None:
             return
+        success_count = outcomes["success"]
+        failure_count = outcomes["failure"]
+        cancel_count = outcomes["cancel"]
         self._folder_upload_child_ids.clear()
         self._folder_children_registered = False
-        self._folder_upload_failed_ids.clear()
-        self._folder_upload_success_count = 0
-        self._folder_upload_failure_count = 0
-        self._folder_upload_cancel_count = 0
         self._folder_upload_target_dir_id = None
         self._folder_upload_record_id = None
         # The batch is final: files (or partial uploads, for cancels) may have
-        # landed on the server, so every cached listing is stale (B24).
-        self._invalidate_directory_cache()
+        # landed in the target directory, so its cached listing is stale (B24).
+        self._invalidate_directories([target_dir_id])
         if root_id in self._upload_removal_requested:
             self._upload_removal_requested.discard(root_id)
             if target_dir_id is not None and self.current_directory_id() == target_dir_id:
@@ -5587,19 +4214,27 @@ class MainWindow(_MainWindowBase):
         dialog.deleteLater()
 
     def prompt_rename_item(self, row: int) -> None:
-        """Prompt for a new name and rename a row."""
+        """Prompt for a new name and rename the confirmed item identity."""
         item = self._item_at_row(row)
         if item is None:
             return
+        item_id = item.item_id
         dialog = NameInputDialog(
             title="重命名",
             hint="请输入新的名称",
             default_text=item.name,
             parent=self,
         )
-        if dialog.exec() == QDialog.DialogCode.Accepted:
-            self.rename_displayed_item(row, dialog.name_text())
+        accepted = dialog.exec() == QDialog.DialogCode.Accepted
+        new_name = dialog.name_text() if accepted else ""
         dialog.deleteLater()
+        if not accepted:
+            return
+        current_row = self._row_for_item_id(item_id)
+        if current_row is None:
+            self._set_status(_MISSING_ITEM_STATUS)
+            return
+        self.rename_displayed_item(current_row, new_name)
 
     def prompt_delete_item(self, row: int) -> None:
         """Confirm and delete a row, batching the full selection when included."""
@@ -5610,7 +4245,7 @@ class MainWindow(_MainWindowBase):
 
     def prompt_delete_items(self, rows: Sequence[int]) -> None:
         """Confirm and delete one or more displayed rows."""
-        items = [item for row in rows if (item := self._item_at_row(row)) is not None]
+        items = self._items_at_rows(rows)
         if not items:
             return
         summary = _format_items_summary([item.name for item in items])
@@ -5622,7 +4257,7 @@ class MainWindow(_MainWindowBase):
         accepted = message.exec()
         message.deleteLater()
         if accepted:
-            self.delete_displayed_items(rows)
+            self._start_delete_items(tuple(items))
 
     def prompt_move_item(self, row: int) -> None:
         """Prompt for a target directory and move a row (or the full selection)."""
@@ -5640,7 +4275,7 @@ class MainWindow(_MainWindowBase):
         rows = self.selected_rows()
         if row not in rows:
             rows = [row]
-        items = [item for moved_row in rows if (item := self._item_at_row(moved_row)) is not None]
+        items = self._items_at_rows(rows)
         if not items:
             return
 
@@ -5668,26 +4303,19 @@ class MainWindow(_MainWindowBase):
 
     def _on_target_directory_requested(self, parent_id: str) -> None:
         """Fetch one directory level for the open target dialog."""
-        if self._target_dialog is None or self._target_load_thread is not None:
+        if self._target_dialog is None or self._tasks.busy("target_load"):
             LOGGER.debug("main_window.target_load.skipped")
             return
         file_browser = self._file_browser
         if file_browser is None:
             return
-        thread = QThread(self)
-        worker = BrowserOperationWorker(lambda: file_browser.list_directory(parent_id))
-        worker.moveToThread(thread)
-        thread.started.connect(worker.run)
-        worker.succeeded.connect(self._on_target_directory_loaded)
-        worker.failed.connect(self._on_target_directory_load_failed)
-        worker.login_required.connect(self._on_target_directory_load_login_required)
-        worker.succeeded.connect(thread.quit)
-        worker.failed.connect(thread.quit)
-        worker.login_required.connect(thread.quit)
-        thread.finished.connect(self._clear_target_directory_load)
-        self._target_load_thread = thread
-        self._target_load_worker = worker
-        thread.start()
+        self._tasks.run(
+            "target_load",
+            lambda: file_browser.list_directory(parent_id),
+            on_succeeded=self._on_target_directory_loaded,
+            on_failed=self._on_target_directory_load_failed,
+            on_login_required=self._on_target_directory_load_login_required,
+        )
 
     def _on_target_directory_loaded(self, result: object) -> None:
         if self._closing:
@@ -5713,17 +4341,12 @@ class MainWindow(_MainWindowBase):
             self._target_dialog.reject()
         self._show_login_required_error(message)
 
-    def _clear_target_directory_load(self) -> None:
-        self._delete_finished_thread()
-        self._target_load_thread = None
-        self._target_load_worker = None
-
     def _on_target_create_folder_requested(self, parent_id: str, name: str) -> None:
         """Create a folder for the open target dialog on a worker thread."""
         dialog = self._target_dialog
         if dialog is None:
             return
-        if self._target_create_thread is not None:
+        if self._tasks.busy("target_create"):
             LOGGER.debug("main_window.target_create.skipped_busy")
             dialog.show_create_error("已有创建任务进行中，请稍候")
             return
@@ -5732,23 +4355,16 @@ class MainWindow(_MainWindowBase):
             dialog.show_create_error("请先登录")
             return
         dialog.begin_create()
-        thread = QThread(self)
-        worker = BrowserOperationWorker(lambda: file_browser.create_folder(parent_id, name))
-        worker.moveToThread(thread)
-        thread.started.connect(worker.run)
-        worker.succeeded.connect(self._on_target_create_succeeded)
-        worker.failed.connect(self._on_target_create_failed)
-        worker.login_required.connect(self._on_target_create_login_required)
-        worker.succeeded.connect(thread.quit)
-        worker.failed.connect(thread.quit)
-        worker.login_required.connect(thread.quit)
-        thread.finished.connect(self._clear_target_create)
-        self._target_create_thread = thread
-        self._target_create_worker = worker
         LOGGER.info(
             "main_window.target_create.start parent_id=%s name_length=%s", parent_id, len(name)
         )
-        thread.start()
+        self._tasks.run(
+            "target_create",
+            lambda: file_browser.create_folder(parent_id, name),
+            on_succeeded=self._on_target_create_succeeded,
+            on_failed=self._on_target_create_failed,
+            on_login_required=self._on_target_create_login_required,
+        )
 
     def _on_target_create_succeeded(self, result: object) -> None:
         if self._closing:
@@ -5770,16 +4386,11 @@ class MainWindow(_MainWindowBase):
             self._target_dialog.reject()
         self._show_login_required_error(message)
 
-    def _clear_target_create(self) -> None:
-        self._delete_finished_thread()
-        self._target_create_thread = None
-        self._target_create_worker = None
-
     def _check_transfer_conflicts(
         self, items: tuple[WopanItem, ...], target_id: str, mode: TransferMode
     ) -> None:
         """List the target directory once, then resolve or execute the batch."""
-        if self._transfer_check_thread is not None:
+        if self._tasks.busy("transfer_check"):
             LOGGER.debug("main_window.transfer_check.skipped_busy")
             return
         file_browser = self._file_browser
@@ -5788,21 +4399,15 @@ class MainWindow(_MainWindowBase):
             return
         self._transfer_pending = (items, target_id, mode)
         self._set_status("正在检查目标文件夹…")
-        thread = QThread(self)
-        worker = BrowserOperationWorker(lambda: file_browser.list_directory(target_id))
-        worker.moveToThread(thread)
-        thread.started.connect(worker.run)
-        worker.succeeded.connect(self._on_transfer_check_succeeded)
-        worker.failed.connect(self._on_transfer_check_failed)
-        worker.login_required.connect(self._on_transfer_check_login_required)
-        worker.succeeded.connect(thread.quit)
-        worker.failed.connect(thread.quit)
-        worker.login_required.connect(thread.quit)
-        thread.finished.connect(self._clear_transfer_check)
-        self._transfer_check_thread = thread
-        self._transfer_check_worker = worker
         LOGGER.info("main_window.transfer_check.start count=%s mode=%s", len(items), mode)
-        thread.start()
+        self._tasks.run(
+            "transfer_check",
+            lambda: file_browser.list_directory(target_id),
+            on_succeeded=self._on_transfer_check_succeeded,
+            on_failed=self._on_transfer_check_failed,
+            on_login_required=self._on_transfer_check_login_required,
+            on_cleanup=self._clear_transfer_check,
+        )
 
     def _on_transfer_check_succeeded(self, result: object) -> None:
         if self._closing:
@@ -5849,9 +4454,6 @@ class MainWindow(_MainWindowBase):
         self._show_login_required_error(message)
 
     def _clear_transfer_check(self) -> None:
-        self._delete_finished_thread()
-        self._transfer_check_thread = None
-        self._transfer_check_worker = None
         self._transfer_pending = None
 
     def _execute_transfer(
@@ -5870,25 +4472,24 @@ class MainWindow(_MainWindowBase):
         rows = self.selected_download_rows()
         if row not in rows:
             rows = [row]
-        items = [self._item_at_row(index) for index in rows]
-        if not items or all(item is None for item in items):
+        items = self._items_at_rows(rows)
+        if not items:
             self._set_status("请先登录")
             return
         files = [
-            (index, item)
-            for index, item in zip(rows, items, strict=True)
-            if item is not None and item.kind is WopanItemKind.FILE and item.download_id
+            item
+            for item in items
+            if item.kind is WopanItemKind.FILE and item.download_id
         ]
         if not files:
             self._set_status("只能下载文件")
             InfoBar.warning(title="下载", content="只能下载文件", parent=self)
             return
         if len(files) == 1 and self._settings.ask_download_location:
-            index, item = files[0]
-            assert item is not None
+            item = files[0]
             path_text, _selected_filter = QFileDialog.getSaveFileName(self, "保存文件", item.name)
             if path_text:
-                self.download_displayed_item(index, Path(path_text))
+                self._submit_download_items([(item, Path(path_text))])
             return
         if self._settings.ask_download_location:
             folder_text = QFileDialog.getExistingDirectory(self, "选择下载目录")
@@ -5897,27 +4498,8 @@ class MainWindow(_MainWindowBase):
             folder = Path(folder_text)
         else:
             folder = self._settings.default_download_path
-        paths = [(item, folder / _safe_local_file_name(item.name)) for _, item in files]
+        paths = [(item, folder / _safe_local_file_name(item.name)) for item in files]
         self._submit_download_items(paths, automatic=not self._settings.ask_download_location)
-
-    def _resolve_automatic_download_path(self, remote_name: str) -> Path | None:
-        folder = self._settings.default_download_path
-        try:
-            folder.mkdir(parents=True, exist_ok=True)
-        except OSError as exc:
-            LOGGER.warning("main_window.download.default_path_unavailable error=%s", exc)
-            self._set_status(f"下载目录不可用：{exc}")
-            InfoBar.error(title="下载目录不可用", content=str(exc), parent=self)
-            return None
-        if not folder.is_dir():
-            self._set_status("下载目录不可用")
-            InfoBar.error(title="下载目录不可用", content=str(folder), parent=self)
-            return None
-        file_name = _safe_local_file_name(remote_name)
-        used_names = {path.name for path in folder.iterdir()}
-        if self._download_item is not None:
-            used_names.add(self._download_item.name)
-        return folder / _next_available_file_name(file_name, used_names)
 
     def prompt_upload_file(self) -> None:
         """Prompt for one local file and upload it to the current directory."""
@@ -5975,16 +4557,19 @@ class MainWindow(_MainWindowBase):
             menu.addAction("上传文件", self.prompt_upload_file)
             menu.addAction("上传文件夹", self.prompt_upload_folder)
         else:
+            item_id = item.item_id
             if item.kind is WopanItemKind.FOLDER:
-                menu.addAction("打开", lambda: self.enter_displayed_folder(row))
+                menu.addAction("打开", self._row_action(item_id, self.enter_displayed_folder))
             else:
                 download_action = QAction("下载", self)
-                download_action.triggered.connect(lambda: self.prompt_download_item(row))
+                download_action.triggered.connect(
+                    self._row_action(item_id, self.prompt_download_item)
+                )
                 menu.addAction(download_action)
-            menu.addAction("重命名", lambda: self.prompt_rename_item(row))
-            menu.addAction("移动", lambda: self.prompt_move_item(row))
-            menu.addAction("复制", lambda: self.prompt_copy_item(row))
-            menu.addAction("删除", lambda: self.prompt_delete_item(row))
+            menu.addAction("重命名", self._row_action(item_id, self.prompt_rename_item))
+            menu.addAction("移动", self._row_action(item_id, self.prompt_move_item))
+            menu.addAction("复制", self._row_action(item_id, self.prompt_copy_item))
+            menu.addAction("删除", self._row_action(item_id, self.prompt_delete_item))
         viewport = table.viewport()
         if viewport is None:  # pragma: no cover - docs/testing-exemptions.md
             return
@@ -6011,12 +4596,18 @@ class MainWindow(_MainWindowBase):
 
     def selected_download_rows(self) -> list[int]:
         """Return selected file rows that have a downloadable identifier."""
-        rows: list[int] = []
-        for row in self.selected_rows():
-            item = self._item_at_row(row)
-            if item is not None and item.kind is WopanItemKind.FILE and item.download_id:
-                rows.append(row)
-        return rows
+        # One visible snapshot per call: _item_at_row refilters and re-sorts
+        # the whole listing, so a per-row call made select-all O(n^2 log n)
+        # (10k rows measured 16 s). Never cache across events — sort/filter
+        # changes must take effect immediately.
+        visible = self._visible_items()
+        return [
+            row
+            for row in self.selected_rows()
+            if 0 <= row < len(visible)
+            and visible[row].kind is WopanItemKind.FILE
+            and visible[row].download_id
+        ]
 
     def selected_download_row(self) -> int | None:
         """Return the single selected file row if it can be downloaded."""
@@ -6038,334 +4629,171 @@ class MainWindow(_MainWindowBase):
         """Return the current non-sensitive status message."""
         return self._status_message
 
-    def _start_download_task(self, item: WopanItem, local_path: Path, task_id: str) -> None:
-        if self._file_browser is None:
-            self._set_status("请先登录")
-            return
-        if self._download_thread is not None:
-            self._set_status("已有下载任务正在进行")
-            InfoBar.warning(title="下载", content="已有下载任务正在进行", parent=self)
-            return
-
-        thread = QThread(self)
-        control = DownloadTaskControl()
-        worker = DownloadWorker(self._file_browser, item, local_path, task_id, control)
-        worker.moveToThread(thread)
-
-        thread.started.connect(worker.run)
-        worker.progress.connect(self._on_download_progress)
-        worker.status_changed.connect(self._on_download_status_changed)
-        worker.connections_changed.connect(self._on_download_connections_changed)
-        worker.succeeded.connect(self._on_download_succeeded)
-        worker.stopped.connect(self._on_download_stopped)
-        worker.failed.connect(self._on_download_failed)
-        worker.login_required.connect(self._on_download_login_required)
-        worker.succeeded.connect(thread.quit)
-        worker.stopped.connect(thread.quit)
-        worker.failed.connect(thread.quit)
-        worker.login_required.connect(thread.quit)
-        thread.finished.connect(self._clear_download_task)
-
-        self._download_thread = thread
-        self._download_worker = worker
-        self._download_item = item
-        self._download_task_id = task_id
-        self._download_controls[task_id] = control
-        self._download_items_by_task[task_id] = item
-        self.transfer_interface.update_record("download", task_id, status="下载中")
-        self._set_status(f"正在下载「{item.name}」...")
-        self.update_operation_controls()
-        thread.start()
-
-    def _start_next_upload_task(self) -> None:
-        if self._closing:
-            # 关闭途中不回填：abandon 退出的 worker 触发本函数会在销毁途中
-            # 启动新上传线程（不在 closeEvent 的 join 名单里，进程退出时
-            # 被销毁还在运行）。
-            return
-        while self._upload_pending:
-            active_count = len(self._upload_threads)
-            if active_count == 0 and self._upload_thread is not None:
-                # 与 _start_upload_task 相同的旧版单任务引用兼容：占位视作
-                # 一个活动槽，避免绕过并发上限（测试用该引用占住槽位）。
-                active_count = 1
-            if active_count >= max(1, self._settings.max_concurrent_uploads):
-                return
-            if self._upload_pending[0].task_id in self._upload_threads:
-                return
-            pending = self._upload_pending.pop(0)
-            self._launch_upload_task(
-                pending.parent_id,
-                pending.local_path,
-                pending.task_id,
-                upload_name=pending.upload_name,
-                show_enqueue_status=pending.show_enqueue_status,
-            )
-
-    def _download_with_callbacks(self, item: WopanItem, local_path: Path, task_id: str) -> None:
-        if self._file_browser is None:
-            return
-
-        def progress_callback(bytes_read: int, total_bytes: object) -> None:
-            self._on_download_progress(bytes_read, total_bytes, task_id=task_id)
-
-        try:
-            self._file_browser.download_file(
-                item,
-                local_path,
-                progress_callback,
-                status_callback=lambda status: self._on_download_status_changed(
-                    status,
-                    task_id=task_id,
-                ),
-                connection_callback=lambda active, maximum: self._on_download_connections_changed(
-                    active,
-                    maximum,
-                    task_id=task_id,
-                ),
-                control=self._download_controls.setdefault(task_id, DownloadTaskControl()),
-                task_id=task_id,
-            )
-        except TypeError as exc:
-            if "unexpected keyword argument" not in str(exc):
-                raise
-            self._file_browser.download_file(item, local_path, progress_callback)
-
-    def _start_upload_task(
+    def _submit_upload_task(
         self,
         parent_id: str,
         local_path: Path,
         task_id: str,
         *,
         upload_name: str | None = None,
-        show_enqueue_status: bool = True,
     ) -> None:
+        """Submit one upload to the engine; the window only consumes events."""
         if self._file_browser is None:
             self._set_status("请先登录")
             return
-        active_count = len(self._upload_threads)
-        if active_count == 0 and self._upload_thread is not None:
-            active_count = 1
-        if (
-            self._upload_pending
-            or task_id in self._upload_threads
-            or active_count >= max(1, self._settings.max_concurrent_uploads)
-        ):
-            self._upload_pending.append(
-                PendingUploadTask(
-                    parent_id=parent_id,
-                    local_path=local_path,
-                    task_id=task_id,
-                    upload_name=upload_name,
-                    show_enqueue_status=show_enqueue_status,
-                )
+        submit = getattr(self._file_browser, "submit_upload", None)
+        if not callable(submit):
+            self._set_status("当前后端不支持排队上传")
+            return
+        self._track_enqueued_upload(task_id)
+        try:
+            submit(parent_id, local_path, upload_name, task_id=task_id)
+        except FileBrowserLoginRequiredError as exc:
+            self._on_upload_login_required(str(exc), task_id)
+            return
+        except (FileBrowserError, ValueError) as exc:
+            # ValueError: the engine retired this id (a cancelled cleanup);
+            # the row fails instead of silently staying 等待中.
+            message = (
+                str(exc)
+                if isinstance(exc, FileBrowserError)
+                else "上传任务已失效，请重新选择文件"
             )
-            if show_enqueue_status:
-                display_name = upload_name if upload_name is not None else local_path.name
-                self._set_status(f"已添加「{display_name}」上传任务")
-            if active_count < max(1, self._settings.max_concurrent_uploads):
-                self._start_next_upload_task()
+            self._on_upload_failed(message, task_id)
             return
-        self._launch_upload_task(
-            parent_id,
-            local_path,
-            task_id,
-            upload_name=upload_name,
-            show_enqueue_status=show_enqueue_status,
-        )
-
-    def _launch_upload_task(
-        self,
-        parent_id: str,
-        local_path: Path,
-        task_id: str,
-        *,
-        upload_name: str | None,
-        show_enqueue_status: bool,
-    ) -> None:
-        if self._file_browser is None:
-            self._set_status("请先登录")
-            return
-        thread = QThread(self)
-        worker = UploadWorker(self._file_browser, parent_id, local_path, task_id, upload_name)
-        worker.moveToThread(thread)
-
-        thread.started.connect(worker.run)
-        worker.progress.connect(self._on_upload_progress)
-        worker.succeeded.connect(self._on_upload_succeeded)
-        worker.failed.connect(self._on_upload_failed)
-        worker.login_required.connect(self._on_upload_login_required)
-        worker.cancelled.connect(self._on_upload_cancelled)
-        worker.succeeded.connect(thread.quit)
-        worker.failed.connect(thread.quit)
-        worker.login_required.connect(thread.quit)
-        worker.cancelled.connect(thread.quit)
-        thread.finished.connect(self._clear_upload_task)
-
-        self._upload_threads[task_id] = thread
-        self._upload_workers[task_id] = worker
-        self._upload_thread = thread
-        self._upload_worker = worker
-        self._upload_path = local_path
         self._upload_task_id = task_id
-        self.transfer_interface.update_record("upload", task_id, status="上传中")
-        if show_enqueue_status:
-            display_name = upload_name if upload_name is not None else local_path.name
-            self._set_status(f"已添加「{display_name}」上传任务")
         self.update_operation_controls()
-        thread.start()
 
-    def _on_download_progress(
-        self,
-        bytes_read: int,
-        total_bytes: object,
-        task_id: str | None = None,
-    ) -> None:
-        total = total_bytes if isinstance(total_bytes, int) and total_bytes > 0 else None
-        record_id = task_id or self._download_task_id
-        if record_id is not None:
-            self.transfer_interface.update_record(
-                "download",
-                record_id,
-                bytes_done=bytes_read,
-                total_bytes=total,
-            )
-        if total is None:
-            self._set_status(f"正在下载：{_format_bytes(bytes_read)}")
+    def _receive_upload_event(self, event: UploadTaskEvent) -> None:
+        if self._event_session_generation != self._tasks.session:
             return
-        self._set_status(f"正在下载：{_format_bytes(bytes_read)} / {_format_bytes(total)}")
+        self._upload_event_signal.emit((self._event_session_generation, event))
 
-    def _on_download_status_changed(self, status: str, task_id: str | None = None) -> None:
-        record_id = task_id or self._download_task_id
-        if record_id is None:
+    def _on_upload_event(self, event: object) -> None:
+        """Apply one engine event to its row; the window only consumes."""
+        if isinstance(event, tuple) and len(event) == 2:
+            session, payload = event
+            if isinstance(session, int) and isinstance(payload, UploadTaskEvent):
+                if session != self._tasks.session:
+                    return
+                event = payload
+            else:
+                return
+        if self._closing or not isinstance(event, UploadTaskEvent):
             return
+        if event.task_id in self._upload_removal_requested:
+            if event.status in _TERMINAL_TRANSFER_STATUSES:
+                account_id = self._task_account("upload", event.task_id)
+                self._upload_removal_requested.discard(event.task_id)
+                self.transfer_interface.remove_records(
+                    "upload", {event.task_id}, account_id=account_id
+                )
+                self._maybe_finish_folder_upload()
+            return
+        record = self.transfer_interface._find_record("upload", event.task_id)
+        if record is None:
+            self._settle_tracked_upload(event.task_id)
+            return
+        terminal = event.status in _TERMINAL_TRANSFER_STATUSES
+        if terminal:
+            self._settle_tracked_upload(event.task_id)
+        # Engine events are authoritative and emitted in order, so they carry
+        # the row's current execution generation instead of a captured one.
+        generation = record.generation
+        if event.status == "已完成" and event.item is not None:
+            self._on_upload_succeeded(event.item, event.task_id, generation)
+            self._maybe_finish_folder_upload()
+            return
+        if event.status == "已取消":
+            self._on_upload_cancelled(event.task_id, generation)
+            return
+        if event.status == "失败" and event.login_required:
+            self._on_upload_login_required(event.error, event.task_id, generation)
+            self._maybe_finish_folder_upload()
+            return
+        if event.status == "失败":
+            self._on_upload_failed(event.error, event.task_id, generation)
+            self._maybe_finish_folder_upload()
+            return
+        self._upload_task_accounts.setdefault(event.task_id, self._current_account_id())
         self.transfer_interface.update_record(
-            "download",
-            record_id,
-            status=status,
-            can_resume=status == "已暂停",
+            "upload",
+            event.task_id,
+            status=event.status,
+            bytes_done=event.bytes_done,
+            total_bytes=event.total_bytes or None,
+            can_resume=event.status == "已暂停",
+            generation=generation,
+            account_id=self._task_account("upload", event.task_id),
         )
-        if status in {"校验中", "合并中", "已暂停", "已取消"}:
-            self._set_status(f"下载状态：{status}")
+        if event.status == "已暂停":
+            self._set_status(f"上传状态：{event.status}")
 
-    def _on_download_connections_changed(
-        self,
-        active_connections: int,
-        max_connections: int,
-        task_id: str | None = None,
-    ) -> None:
-        record_id = task_id or self._download_task_id
-        if record_id is None:
-            return
-        record = self.transfer_interface._find_record("download", record_id)
-        # max_connections 未变化时传 None，保持 progress_only 合并管道生效
-        # （与 _on_download_event 的去重一致）。
-        unchanged_max = record is not None and record.max_connections == max_connections
-        self.transfer_interface.update_record(
-            "download",
-            record_id,
-            active_connections=active_connections,
-            max_connections=None if unchanged_max else max_connections,
-        )
-
-    def _on_download_succeeded(
-        self,
-        item_name: str,
-        local_path: str,
-        task_id: str | None = None,
-    ) -> None:
-        path = Path(local_path)
-        LOGGER.info(
-            "main_window.download.success name_length=%s path_name_length=%s",
-            len(item_name),
-            len(path.name),
-        )
-        record_id = task_id or self._download_task_id
-        if record_id is not None:
-            record = self.transfer_interface._find_record("download", record_id)
-            total = record.total_bytes or record.size if record is not None else None
-            self.transfer_interface.update_record(
-                "download",
-                record_id,
-                status="已完成",
-                bytes_done=total or 0,
-                total_bytes=total,
-            )
-        self._set_status(f"下载完成：{path.name}")
-        InfoBar.success(title="下载完成", content=path.name, parent=self)
-
-    def _on_download_failed(self, message: str, task_id: str | None = None) -> None:
-        LOGGER.warning("main_window.download.failed error=%s", message)
-        self._mark_transfer_failed("download", task_id or self._download_task_id, message)
-        self._set_status(f"下载失败：{message}")
-        InfoBar.error(title="下载失败", content=message, parent=self)
-
-    def _on_download_stopped(self, status: str, task_id: str | None = None) -> None:
-        record_id = task_id or self._download_task_id
-        if record_id is not None:
-            self.transfer_interface.update_record(
-                "download",
-                record_id,
-                status=status,
-                active_connections=0,
-                can_resume=status == "已暂停",
-            )
-        self._set_status(f"下载状态：{status}")
-
-    def _on_download_login_required(self, message: str, task_id: str | None = None) -> None:
-        self._mark_transfer_failed("download", task_id or self._download_task_id, message)
-        self._show_login_required_error(message)
-
-    def _clear_download_task(self) -> None:
-        self._delete_finished_thread()
-        if self._download_task_id is not None:
-            self._download_controls.pop(self._download_task_id, None)
-        self._download_thread = None
-        self._download_worker = None
-        self._download_item = None
-        self._download_task_id = None
-        self.update_operation_controls()
+    def _upload_engine_records(self) -> tuple[UploadTaskSnapshot, ...]:
+        records = getattr(self._file_browser, "upload_records", None)
+        if not callable(records):
+            return ()
+        return tuple(records())
 
     def _on_upload_progress(
         self,
         bytes_done: object,
         total_bytes: object,
         task_id: str,
+        generation: int | None = None,
     ) -> None:
         if not isinstance(bytes_done, int) or not isinstance(total_bytes, int):
             return
         if task_id in self._upload_removal_requested:
             return
+        self._upload_task_accounts.setdefault(task_id, self._current_account_id())
         self.transfer_interface.update_record(
             "upload",
             task_id,
             bytes_done=bytes_done,
             total_bytes=total_bytes,
+            generation=generation,
+            account_id=self._task_account("upload", task_id),
         )
 
-    def _on_upload_cancelled(self, task_id: str) -> None:
-        # 终态即离开暂停表（防暂停竞态残留卡住批次收尾三态门）
-        self._paused_uploads.pop(task_id, None)
+    def _schedule_upload_refresh_after_terminal(self) -> None:
+        """A terminal upload (non-success) may still have changed the page."""
+        if not self._pending_upload_visibility:
+            return
+        self._schedule_upload_refresh()
+
+    def _on_upload_cancelled(self, task_id: str, generation: int | None = None) -> None:
         folder_child = task_id in self._folder_upload_child_ids
-        if folder_child:
-            self._folder_upload_cancel_count += 1
-        self.transfer_interface.update_record("upload", task_id, status="已取消")
+        record = self.transfer_interface._find_record("upload", task_id)
+        parent_id = record.upload_parent_id if record is not None else None
+        self._apply_record_update(
+            "upload",
+            task_id,
+            status="已取消",
+            generation=generation,
+            account_id=self._task_account("upload", task_id),
+        )
         if task_id in self._upload_removal_requested:
             self._upload_removal_requested.discard(task_id)
-            self.transfer_interface.remove_records("upload", {task_id})
+            self.transfer_interface.remove_records(
+                "upload", {task_id}, account_id=self._task_account("upload", task_id)
+            )
         if not self._closing and not folder_child:
             # A cancelled upload may have landed partially on the server; the
             # refresh below must see fresh data (B24).
-            self._invalidate_directory_cache()
+            self._invalidate_directories([parent_id])
             self.refresh_current_directory()
+        self._maybe_finish_folder_upload()
 
-    def _on_upload_succeeded(self, item: object, task_id: str | None = None) -> None:
+    def _on_upload_succeeded(
+        self, item: object, task_id: str | None = None, generation: int | None = None
+    ) -> None:
         if task_id in self._upload_removal_requested:
-            self._on_upload_cancelled(task_id)
+            self._on_upload_cancelled(task_id, generation)
             return
         if not isinstance(item, WopanItem):
             LOGGER.warning("main_window.upload.invalid_success_payload")
-            self._on_upload_failed("上传结果无效", task_id=task_id)
+            self._on_upload_failed("上传结果无效", task_id=task_id, generation=generation)
             return
         LOGGER.info(
             "main_window.upload.success item_id=%s name_length=%s",
@@ -6373,128 +4801,300 @@ class MainWindow(_MainWindowBase):
             len(item.name),
         )
         record_id = task_id or self._upload_task_id
-        if record_id is not None:
-            self._paused_uploads.pop(record_id, None)
-            total = item.size if item.size is not None else None
-            self.transfer_interface.update_record(
-                "upload",
-                record_id,
-                status="已完成",
-                bytes_done=total or 0,
-                total_bytes=total,
-            )
+        total = item.size if item.size is not None else None
+        applied = self._apply_record_update(
+            "upload",
+            record_id,
+            status="已完成",
+            bytes_done=total or 0,
+            total_bytes=total,
+            generation=generation,
+            account_id=self._task_account("upload", record_id) if record_id else None,
+        )
+        if applied is False:
+            return
         if (
             record_id is not None
             and self._folder_upload_record_id is not None
             and record_id in self._folder_upload_child_ids
         ):
-            if record_id in self._folder_upload_failed_ids:
-                self._folder_upload_failed_ids.remove(record_id)
-                self._folder_upload_failure_count -= 1
-            self._folder_upload_success_count += 1
+            # Batch counts come from engine snapshots at finish time.
+            self._update_folder_prepare_cancel_visibility()
             return
-        self._invalidate_directory_cache()
-        self.refresh_current_directory(
-            after=lambda items, still_current: self._report_upload_visibility(item, still_current)
+        self._invalidate_directories([item.parent_id])
+        # 批量上传时每次成功都刷新文件页会在千文件场景产生几十次全表重建
+        # （单次约 0.2–0.5 s）。改为置脏 + 250 ms 节流；本次入队的所有上传
+        # 都结束时立即刷新一次。可见性提示按每个成功项在刷新后判定。
+        self._pending_upload_visibility.append(item)
+        self._last_upload_item = item
+        self._schedule_upload_refresh()
+
+    def _ensure_upload_refresh_timer(self) -> QTimer:
+        if self._upload_refresh_timer is None:
+            self._upload_refresh_timer = QTimer(self)
+            self._upload_refresh_timer.setSingleShot(True)
+            self._upload_refresh_timer.timeout.connect(self._run_upload_refresh_now)
+        return self._upload_refresh_timer
+
+    def _schedule_upload_refresh(self) -> None:
+        """Coalesce file-page refreshes after upload successes (T07).
+
+        A refresh per success costs 0.2-0.5 s of file-table rebuild; with
+        1 000 quick uploads that is tens of seconds of GUI work. Three
+        triggers keep the page correct without per-success refreshes:
+
+        1. batch drained (no non-terminal engine snapshot and no queued
+           enqueue chunks) -> flush immediately;
+        2. no success for one quiet window -> the debounce timer fires; this
+           also covers the last success of a batch that never fully drains
+           (e.g. a queued/paused task keeps the snapshot busy);
+        3. a refresh is already in flight -> mark pending and run once more
+           after it lands (see ``_on_directory_response``).
+        """
+        if not self._uploads_still_running():
+            self._run_upload_refresh_now()
+            return
+        timer = self._ensure_upload_refresh_timer()
+        # Restart per success: fire only after one quiet window. Restarting is
+        # what makes the *last* success of a long batch refresh even though
+        # the batch is still open.
+        timer.start(self.UPLOAD_REFRESH_DEBOUNCE_MS)
+
+    def _flush_upload_refresh_if_batch_closed(self) -> None:
+        """Flush the coalesced file refresh once the last upload settles."""
+        if self._uploads_still_running():
+            return
+        self._run_upload_refresh_now()
+
+    def _ensure_enqueue_chunk_timer(self) -> QTimer:
+        if self._enqueue_chunk_timer is None:
+            self._enqueue_chunk_timer = QTimer(self)
+            self._enqueue_chunk_timer.setSingleShot(True)
+            self._enqueue_chunk_timer.timeout.connect(self._run_enqueue_chunk)
+        return self._enqueue_chunk_timer
+
+    def _begin_upload_enqueue_batch(self) -> None:
+        """Hold one render batch open across the chunked enqueue turns.
+
+        Rendering per chunk rebuilds up to 100 hidden rows' action widgets on
+        every turn (measured 200-300 ms); the batch renders once when the last
+        chunk has been submitted.
+        """
+        if self._enqueue_batch_held:
+            return
+        self._enqueue_batch_held = True
+        self.transfer_interface.begin_batch()
+
+    def _end_upload_enqueue_batch(self) -> None:
+        if not self._enqueue_batch_held:
+            return
+        self._enqueue_batch_held = False
+        self.transfer_interface.end_batch()
+
+    def _abort_upload_enqueue(self) -> None:
+        """Stop a chunked enqueue left over from the previous session/close."""
+        self._enqueue_remaining = None
+        self._enqueue_parent_id = None
+        self._enqueue_existing_names = None
+        self._enqueue_resolution = None
+        timer = self._enqueue_chunk_timer
+        if timer is not None:
+            timer.stop()
+            timer.deleteLater()
+            self._enqueue_chunk_timer = None
+        self._end_upload_enqueue_batch()
+
+    def _uploads_still_running(self) -> bool:
+        """Whether the window-side upload batch still has work in flight.
+
+        The engine snapshot alone cannot answer this: events reach the GUI
+        asynchronously, and between enqueue chunks the engine may already
+        report only completed tasks while more chunks are still waiting to be
+        submitted. Both sources must be empty for the batch to count as done.
+        """
+        if self._enqueue_remaining or self._enqueue_chunk_active:
+            return True
+        if self._unsettled_upload_ids:
+            return True
+        return any(
+            snapshot.status not in _TERMINAL_TRANSFER_STATUSES
+            for snapshot in self._upload_engine_records()
         )
 
-    def _report_upload_visibility(self, item: WopanItem, still_current: bool) -> None:
-        visible = not still_current or any(
-            displayed_item.item_id == item.item_id
-            or (item.download_id is not None and displayed_item.download_id == item.download_id)
-            or displayed_item.name == item.name
-            for displayed_item in self._items
+    def _track_enqueued_upload(self, task_id: str) -> None:
+        """Remember one window-side upload so the batch end is observable.
+
+        A row can be re-submitted (retry/resume) with the same id; the set
+        keeps one entry per task, and only the terminal event settles it.
+        """
+        self._unsettled_upload_ids.add(task_id)
+
+    def _settle_tracked_upload(self, task_id: str) -> None:
+        """Drop one upload from the window-side batch (terminal event seen)."""
+        if task_id not in self._unsettled_upload_ids:
+            return
+        self._unsettled_upload_ids.discard(task_id)
+        self._flush_upload_refresh_if_batch_closed()
+
+    def _run_upload_refresh_now(self) -> None:
+        """Run the pending file-page refresh once and report each success."""
+        if self._upload_refresh_timer is not None:
+            self._upload_refresh_timer.stop()
+        if self._closing or not self._pending_upload_visibility:
+            self._pending_upload_visibility.clear()
+            return
+        if self.directory_busy():
+            # A refresh is already in flight; run once more after it lands
+            # (refresh_current_directory would overwrite the stored callback).
+            self._upload_refresh_pending = True
+            return
+        self._upload_refresh_pending = False
+        reported, self._pending_upload_visibility = self._pending_upload_visibility, []
+
+        def report_all(items: list[WopanItem], still_current: bool) -> None:
+            index = _VisibilityIndex.from_items(items)
+            self._report_upload_visibility_sliced(reported, still_current, reported, index)
+
+        self.refresh_current_directory(after=report_all)
+
+    def _announce_batch_upload(self, reported: list[WopanItem]) -> None:
+        """Toast a single upload; bulk batches report through the status bar.
+
+        Each ``InfoBar.success`` is an animated styled QFrame; the first one
+        in a process also pays the QSS load. One per file turned a
+        1 000-file batch into thousands of animations (measured 1.4 s stall
+        after refresh coalescing), and even one toast per bulk batch keeps a
+        cold QSS load inside the enqueue window (measured 0.5 s). Single
+        uploads — the interactive case — keep the original toast; bulk
+        batches keep the exact per-file status text ("上传完成：<name>").
+        """
+        if len(reported) != 1:
+            return
+        InfoBar.success(title="上传完成", content=reported[0].name, parent=self)
+
+    def _discard_pending_upload_reports(self, reason: str) -> None:
+        """Drop coalesced success reports when the page cannot refresh.
+
+        Failed or login-expired refreshes must not retry forever; the reports
+        are logged once and discarded (the page shows the server listing).
+        """
+        if not self._pending_upload_visibility:
+            return
+        LOGGER.info(
+            "main_window.upload.refresh.dropped reason=%s count=%s",
+            reason,
+            len(self._pending_upload_visibility),
         )
+        self._pending_upload_visibility.clear()
+        self._upload_refresh_pending = False
+        if self._upload_refresh_timer is not None:
+            self._upload_refresh_timer.stop()
+
+    def _report_upload_visibility_sliced(
+        self,
+        remaining: list[WopanItem],
+        still_current: bool,
+        reported: list[WopanItem],
+        index: _VisibilityIndex,
+    ) -> None:
+        """Report successes in bounded slices (each report touches the table).
+
+        A 1 000-file batch used to run 1 000 checks and toasts in one GUI
+        turn (measured 3.4 s); a slice keeps every turn inside the heartbeat
+        budget while each entry still gets the original per-item semantics.
+        """
+        chunk = remaining[: self.UPLOAD_REPORT_CHUNK_SIZE]
+        del remaining[: self.UPLOAD_REPORT_CHUNK_SIZE]
+        for entry in chunk:
+            self._report_upload_visibility(entry, still_current, index)
+        if not remaining:
+            self._announce_batch_upload(reported)
+            return
+        QTimer.singleShot(
+            0,
+            lambda: self._report_upload_visibility_sliced(
+                remaining, still_current, reported, index
+            ),
+        )
+
+    def _report_upload_visibility(
+        self, item: WopanItem, still_current: bool, index: _VisibilityIndex
+    ) -> None:
+        # Navigation away (still_current False) counts as visible: the row
+        # exists under the directory it was sent to.
+        visible = not still_current or index.contains(item)
         if visible:
             self._set_status(f"上传完成：{item.name}")
-            InfoBar.success(title="上传完成", content=item.name, parent=self)
             return
         self._set_status(f"已上传「{item.name}」，但刷新后未在当前目录看到，请稍后再刷新")
 
-    def _on_upload_failed(self, message: str, task_id: str | None = None) -> None:
+    def _on_upload_failed(
+        self, message: str, task_id: str | None = None, generation: int | None = None
+    ) -> None:
         if task_id in self._upload_removal_requested:
-            self._on_upload_cancelled(task_id)
+            self._on_upload_cancelled(task_id, generation)
             return
         LOGGER.warning("main_window.upload.failed error=%s", message)
         record_id = task_id or self._upload_task_id
-        if record_id is not None:
-            self._paused_uploads.pop(record_id, None)
-        if record_id is not None and record_id in self._folder_upload_child_ids:
-            if record_id not in self._folder_upload_failed_ids:
-                self._folder_upload_failed_ids.add(record_id)
-                self._folder_upload_failure_count += 1
-        self._mark_transfer_failed("upload", record_id, message)
+        applied = (
+            self._apply_record_update(
+                "upload",
+                record_id,
+                status="失败",
+                error=message,
+                generation=generation,
+                account_id=self._task_account("upload", record_id),
+            )
+            if record_id is not None
+            else None
+        )
+        if applied is False:
+            return
         self._set_status(f"上传失败：{message}")
         InfoBar.error(title="上传失败", content=message, parent=self)
 
-    def _on_upload_login_required(self, message: str, task_id: str | None = None) -> None:
+    def _on_upload_login_required(
+        self, message: str, task_id: str | None = None, generation: int | None = None
+    ) -> None:
         if task_id in self._upload_removal_requested:
-            self._on_upload_cancelled(task_id)
+            self._on_upload_cancelled(task_id, generation)
             self._show_login_required_error(message)
             return
         failed_task_id = task_id or self._upload_task_id
-        if failed_task_id is not None:
-            self._paused_uploads.pop(failed_task_id, None)
-        self._mark_transfer_failed("upload", failed_task_id, message)
+        self._mark_transfer_failed("upload", failed_task_id, message, generation=generation)
         self._show_login_required_error(message)
         if failed_task_id not in self._folder_upload_child_ids:
             return
+        self._folder_login_stopped = True
         child_ids = set(self._folder_upload_child_ids)
         self._folder_upload_record_id = None
         self._folder_upload_child_ids.clear()
         self._folder_children_registered = False
-        self._folder_upload_failed_ids.clear()
         LOGGER.info("main_window.folder_upload.login_stopped children=%s", len(child_ids))
         with self.transfer_interface.batch_updates():
             for child_id in child_ids:
                 if child_id == failed_task_id:
                     continue
-                if child_id in self._upload_workers:
-                    # 活跃 worker 会各自以登录错误收尾，这里不重复标失败。
-                    continue
                 child_record = self.transfer_interface._find_record("upload", child_id)
-                if child_record is None or child_record.status in TERMINAL_TRANSFER_STATUSES:
+                if child_record is None or child_record.status in _TERMINAL_TRANSFER_STATUSES:
                     # 已完成/已取消的子任务保持终态，不改标失败。
                     continue
-                self._paused_uploads.pop(child_id, None)
-                self._upload_pending = [
-                    pending for pending in self._upload_pending if pending.task_id != child_id
-                ]
+                if self._upload_engine_status(child_id) == "上传中":
+                    # 活跃任务会各自以登录错误收尾，这里不重复标失败。
+                    continue
+                # 队列里的子任务不再执行：登录已失效，继续排队只会逐个失败。
+                self._cancel_upload_registration(child_id)
                 self._mark_transfer_failed("upload", child_id, "登录已过期，请重新登录")
-        self._folder_upload_success_count = 0
-        self._folder_upload_failure_count = 0
-        self._folder_upload_cancel_count = 0
         self._folder_upload_target_dir_id = None
         self._start_next_pending_folder()
 
-    def _clear_upload_task(self) -> None:
-        self._delete_finished_thread()
-        thread = self.sender()
-        task_id = next(
-            (
-                candidate
-                for candidate, candidate_thread in self._upload_threads.items()
-                if candidate_thread is thread
-            ),
-            self._upload_task_id,
-        )
-        if task_id is not None:
-            self._upload_threads.pop(task_id, None)
-            self._upload_workers.pop(task_id, None)
-        if self._upload_thread is thread or self._upload_thread is None:
-            next_task_id = next(iter(self._upload_threads), None)
-            self._upload_thread = (
-                self._upload_threads[next_task_id] if next_task_id is not None else None
-            )
-            self._upload_worker = (
-                self._upload_workers[next_task_id] if next_task_id is not None else None
-            )
-            self._upload_task_id = next_task_id
-            self._upload_path = None
-        self._maybe_finish_folder_upload()
-        self._start_next_upload_task()
-        self.update_operation_controls()
-        self._start_next_pending_folder()
+    def _cancel_upload_registration(self, task_id: str) -> None:
+        cancel_upload = getattr(self._file_browser, "cancel_upload", None)
+        if callable(cancel_upload):
+            try:
+                cancel_upload(task_id)
+            except KeyError:
+                pass
 
     def _create_download_record(
         self,
@@ -6506,7 +5106,7 @@ class MainWindow(_MainWindowBase):
         error: str = "",
     ) -> str:
         task_id = task_id or self._next_transfer_task_id("download")
-        record = TransferRecord(
+        record = _TransferRecord(
             task_id=task_id,
             direction="download",
             name=item.name,
@@ -6514,9 +5114,10 @@ class MainWindow(_MainWindowBase):
             target_path=local_path,
             status=status,
             error=error,
+            account_id=self._current_account_id(),
         )
         self.transfer_interface.add_download_record(record)
-        self._download_items_by_task[task_id] = item
+        self._download_task_accounts[task_id] = record.account_id
         return task_id
 
     def _create_upload_record(
@@ -6534,7 +5135,7 @@ class MainWindow(_MainWindowBase):
             size = (
                 local_path.stat().st_size if local_path.exists() and local_path.is_file() else None
             )
-        record = TransferRecord(
+        record = _TransferRecord(
             task_id=task_id,
             direction="upload",
             name=name if name is not None else local_path.name,
@@ -6543,9 +5144,86 @@ class MainWindow(_MainWindowBase):
             upload_parent_id=parent_id,
             upload_name=upload_name,
             upload_retryable=retryable,
+            account_id=self._current_account_id(),
         )
         self.transfer_interface.add_upload_record(record)
+        self._upload_task_accounts[task_id] = record.account_id
         return task_id
+
+    def _current_account_id(self) -> str:
+        return self._auth_session.account_id if self._auth_session is not None else ""
+
+    def _sender_session_current(self) -> bool:
+        sender = self.sender()
+        generation = getattr(sender, "session_generation", None)
+        return generation is None or generation == self._tasks.session
+
+    def _task_account(self, direction: str, task_id: str) -> str:
+        """Owning account of a task; falls back to the current one for untracked ids."""
+        accounts = (
+            self._upload_task_accounts if direction == "upload" else self._download_task_accounts
+        )
+        return accounts.get(task_id, self._current_account_id())
+
+    def _apply_record_update(
+        self,
+        direction: str,
+        task_id: str | None,
+        *,
+        account_id: str | None = None,
+        **changes: object,
+    ) -> bool | None:
+        """Update one row for a worker/orphan event.
+
+        Returns True/False like :meth:`update_record`, or None when no row
+        exists. Callers suppress their user-facing feedback only on an explicit
+        False (an existing row refused the update); orphan events keep the
+        legacy notification because there is no row that could be duplicated.
+        """
+        if task_id is None:
+            return None
+        record = (
+            self.transfer_interface._find_account_record(direction, task_id, account_id)
+            if account_id is not None
+            else self.transfer_interface._find_record(direction, task_id)
+        )
+        if record is None:
+            return None
+        return self.transfer_interface.update_record(
+            direction,
+            task_id,
+            account_id=account_id,
+            **changes,  # type: ignore[arg-type]
+        )
+
+    def _touch_record(
+        self,
+        direction: str,
+        task_id: str,
+        *,
+        generation: int | None = None,
+        **changes: object,
+    ) -> bool:
+        """Apply a window-initiated command to the row of its own account.
+
+        The window knows which row it is driving, so it stamps the row's
+        current generation when the caller does not carry one. Returns whether
+        the update was applied.
+        """
+        account_id = self._task_account(direction, task_id)
+        record = self.transfer_interface._find_account_record(direction, task_id, account_id)
+        effective_generation = (
+            generation
+            if generation is not None
+            else (record.generation if record is not None else None)
+        )
+        return self.transfer_interface.update_record(
+            direction,
+            task_id,
+            generation=effective_generation,
+            account_id=account_id,
+            **changes,  # type: ignore[arg-type]
+        )
 
     def _next_transfer_task_id(self, direction: str) -> str:
         self._transfer_sequence += 1
@@ -6556,15 +5234,20 @@ class MainWindow(_MainWindowBase):
         direction: str,
         task_id: str | None,
         message: str,
-    ) -> None:
+        *,
+        generation: int | None = None,
+    ) -> bool:
         if task_id is None:
-            return
-        self.transfer_interface.update_record(
+            return False
+        applied = self._apply_record_update(
             direction,
             task_id,
             status="失败",
             error=message,
+            generation=generation,
+            account_id=self._task_account(direction, task_id),
         )
+        return applied is not False
 
     def _pause_selected_downloads(self, task_ids: object) -> None:
         if not isinstance(task_ids, set):
@@ -6598,118 +5281,86 @@ class MainWindow(_MainWindowBase):
         record = self.transfer_interface._find_record("upload", task_id)
         if record is None or not record.upload_retryable:
             return
-        worker = self._upload_workers.get(task_id)
-        if worker is not None:
-            if record.status not in ACTIVE_UPLOAD_STATUSES:
-                # 终态已送达但线程清理未完成的窗口：此时登记暂停表会让
-                # 批次收尾三态门永远看到该表项，根行卡死「上传中」。
-                return
-            # 暂停的 worker 线程阻塞在下一个分片检查点，仍占着一个并发槽
-            # （取消会丢会话分片，见 file_browser.upload_file 的取消路径），
-            # 恢复时原线程继续。同时登记暂停表供批次收尾判定与重建用。
-            worker.request_pause()
-            if record.target_path is not None and record.upload_parent_id:
-                self._paused_uploads[task_id] = PendingUploadTask(
-                    parent_id=record.upload_parent_id,
-                    local_path=record.target_path,
-                    task_id=task_id,
-                    upload_name=record.upload_name,
-                    show_enqueue_status=False,
-                )
-            self.transfer_interface.update_record(
-                "upload", task_id, status="已暂停", can_resume=True
-            )
+        pause_upload = getattr(self._file_browser, "pause_upload", None)
+        if not callable(pause_upload):
             return
-        pending = next((item for item in self._upload_pending if item.task_id == task_id), None)
-        if pending is not None:
-            self._upload_pending.remove(pending)
-        if pending is None:
-            # 重启恢复的「等待中」行不在任何内存队列（worker/pending/folder
-            # queue）里；此前这里静默返回，暂停按钮看似无效。仍然允许暂停：
-            # 从记录字段重建启动参数登记为已暂停，继续时走单文件恢复路径。
-            if (
-                record.target_path is not None
-                and record.upload_parent_id
-                and record.status in ACTIVE_UPLOAD_STATUSES
-                and task_id not in self._paused_uploads
-            ):
-                self._paused_uploads[task_id] = PendingUploadTask(
-                    parent_id=record.upload_parent_id,
-                    local_path=record.target_path,
-                    task_id=task_id,
-                    upload_name=record.upload_name,
-                    show_enqueue_status=False,
-                )
-                self.transfer_interface.update_record(
-                    "upload", task_id, status="已暂停", can_resume=True
-                )
-            return
-        if task_id in self._paused_uploads or record.status not in ACTIVE_UPLOAD_STATUSES:
-            return
-        self._paused_uploads[task_id] = pending
-        self.transfer_interface.update_record("upload", task_id, status="已暂停", can_resume=True)
-        self._start_next_upload_task()
+        try:
+            applied = pause_upload(task_id)
+        except KeyError:
+            applied = False
+        if applied:
+            self._touch_record("upload", task_id, status="已暂停", can_resume=True)
 
     def _resume_upload_task(self, task_id: str) -> None:
         record = self.transfer_interface._find_record("upload", task_id)
         if record is None or record.status != "已暂停":
             return
-        worker = self._upload_workers.get(task_id)
-        if worker is not None:
-            worker.request_resume()
-            self._paused_uploads.pop(task_id, None)
-            self.transfer_interface.update_record(
-                "upload", task_id, status="上传中", can_resume=False
-            )
-            return
         if record.target_path is not None and record.target_path.is_dir():
-            # 文件夹汇总行（重启后归一为已暂停）：无可续传内容，批量继续
-            # 时被选中也不应报错或标失败。置于 worker 检查之后，避免未来
-            # 可暂停汇总行时拦截真实的 worker 恢复。
+            # 文件夹汇总行（重启后归一为已暂停）：无可续传内容。
             self._set_status("该行为文件夹汇总：请选择其中的子文件继续上传")
             return
-        pending = self._paused_uploads.pop(task_id, None)
-        if pending is None:
-            # 重启恢复的「已暂停」行：本会话没有 worker / 暂停登记，
-            # 从记录重建启动参数，服务层按持久化会话断点续传。
-            if record.target_path is None or not record.upload_parent_id:
-                message = "缺少上传任务信息，请重新选择文件上传"
-                self._set_status(f"继续上传失败：{message}")
-                InfoBar.warning(title="继续上传", content=message, parent=self)
-                return
-            pending = PendingUploadTask(
-                parent_id=record.upload_parent_id,
-                local_path=record.target_path,
-                task_id=task_id,
-                upload_name=record.upload_name,
-                show_enqueue_status=False,
-            )
-        self.transfer_interface.update_record("upload", task_id, status="等待中", can_resume=False)
-        self._start_upload_task(
-            pending.parent_id,
-            pending.local_path,
-            pending.task_id,
-            upload_name=pending.upload_name,
-            show_enqueue_status=False,
-        )
+        if record.target_path is None or not record.upload_parent_id:
+            message = "缺少上传任务信息，请重新选择文件上传"
+            self._set_status(f"继续上传失败：{message}")
+            InfoBar.warning(title="继续上传", content=message, parent=self)
+            return
+        resume_upload = getattr(self._file_browser, "resume_upload", None)
+        if not callable(resume_upload):
+            return
+        record.start_retry()
+        if self._resume_engine_task(
+            task_id,
+            record.upload_parent_id,
+            record.target_path,
+            upload_name=record.upload_name,
+        ):
+            self._touch_record("upload", task_id, status="等待中", can_resume=False)
+            return
+        self._touch_record("upload", task_id, status="已暂停", can_resume=True)
+        message = "缺少上传任务信息，请重新选择文件上传"
+        self._set_status(f"继续上传失败：{message}")
+        InfoBar.warning(title="继续上传", content=message, parent=self)
+
+    def _resume_engine_task(
+        self,
+        task_id: str,
+        parent_id: str,
+        local_path: Path,
+        *,
+        upload_name: str | None,
+    ) -> bool:
+        """Resume a registered engine task or re-submit a recovered session id."""
+        resume_upload = getattr(self._file_browser, "resume_upload", None)
+        try:
+            if callable(resume_upload) and resume_upload(task_id):
+                return True
+        except KeyError:
+            pass
+        submit = getattr(self._file_browser, "submit_upload", None)
+        if not callable(submit):
+            return False
+        try:
+            submit(parent_id, local_path, upload_name, task_id=task_id)
+        except (KeyError, FileBrowserError, ValueError):
+            # The engine retired this id (e.g. a cancelled cleanup); it cannot
+            # be re-registered, so the retry reports failure to the caller.
+            return False
+        return True
 
     def _retry_selected_uploads(self, task_ids: object) -> None:
         """Retry selected failed uploads in their original targets."""
         if not isinstance(task_ids, set):
             return
-        records = {
-            record.task_id: record
-            for record in self.transfer_interface.upload_records
-            if record.task_id in task_ids
-        }
+        # Current-account scoped lookup: a same-id row of another account is a
+        # different row and must never supply this retry's target or generation.
         with self.transfer_interface.batch_updates():
             for task_id in sorted(task_ids):
-                record = records.get(task_id)
+                record = self.transfer_interface._find_record("upload", task_id)
                 if record is None or not record.upload_retryable or record.status != "失败":
                     continue
                 self._retry_upload_task(record)
 
-    def _retry_upload_task(self, record: TransferRecord) -> None:
+    def _retry_upload_task(self, record: _TransferRecord) -> None:
         if self._file_browser is None:
             self._set_status("请先登录")
             return
@@ -6718,26 +5369,34 @@ class MainWindow(_MainWindowBase):
             self._set_status(f"重试上传失败：{message}")
             InfoBar.warning(title="重试上传", content=message, parent=self)
             return
-        self.transfer_interface.update_record(
-            "upload",
+        record.start_retry()
+        upload_name = record.upload_name if record.upload_name is not None else record.name
+        if self._resume_engine_task(
             record.task_id,
-            status="等待中",
-            bytes_done=0,
-            can_resume=False,
-            error="",
-        )
-        self._start_upload_task(
             record.upload_parent_id,
             record.target_path,
-            record.task_id,
-            upload_name=record.upload_name if record.upload_name is not None else record.name,
-            show_enqueue_status=True,
-        )
+            upload_name=upload_name,
+        ):
+            self._touch_record(
+                "upload",
+                record.task_id,
+                status="等待中",
+                bytes_done=0,
+                can_resume=False,
+                error="",
+            )
+            return
+        message = "缺少上传任务信息，请重新选择文件上传"
+        self._set_status(f"重试上传失败：{message}")
+        InfoBar.warning(title="重试上传", content=message, parent=self)
 
     def _remove_transfer_records(self, direction: str, task_ids: object) -> None:
         if not isinstance(task_ids, set):
             return
         normalized_ids = {task_id for task_id in task_ids if isinstance(task_id, str)}
+        # The table only shows the current account's rows, so a delete targets
+        # that account; unset account keeps the legacy delete-by-id behaviour.
+        removal_account = self.transfer_interface.current_account_id or None
         if direction == "download" and self._file_browser is not None:
             remove_record = getattr(self._file_browser, "remove_download_record", None)
             if callable(remove_record):
@@ -6752,24 +5411,20 @@ class MainWindow(_MainWindowBase):
                 with self.transfer_interface.batch_updates():
                     for task_id in sorted(
                         normalized_ids,
-                        key=lambda value: (
-                            value == self._folder_upload_record_id,
-                            value in self._upload_workers,
-                        ),
+                        key=lambda value: value == self._folder_upload_record_id,
                     ):
                         self._remove_upload_task(task_id)
             finally:
                 self._upload_delete_batch = False
             self._maybe_finish_folder_upload()
-            self._start_next_upload_task()
             self._start_next_pending_folder()
             return
-        self.transfer_interface.remove_records(direction, normalized_ids)
         for task_id in normalized_ids:
-            self._download_items_by_task.pop(task_id, None)
-            self._download_controls.pop(task_id, None)
+            self.transfer_interface.remove_records(
+                direction, {task_id}, account_id=removal_account
+            )
 
-    def _discard_upload_sessions_for_record(self, record: TransferRecord) -> None:
+    def _discard_upload_sessions_for_record(self, record: _TransferRecord) -> None:
         """删除上传行时丢弃其持久化会话，避免下次重启复活已删除的任务。
 
         会话 id 由 (parent, 本地路径, upload_name) 哈希派生，与本会话行的
@@ -6791,60 +5446,53 @@ class MainWindow(_MainWindowBase):
         record = self.transfer_interface._find_record("upload", task_id)
         if record is None or task_id in self._upload_removal_requested:
             return
-        if record.status in TERMINAL_TRANSFER_STATUSES:
+        if record.status in _TERMINAL_TRANSFER_STATUSES:
             # 失败行按重试语义保留会话；用户删除行即放弃任务，须一并丢弃，
             # 否则 recover_uploads 每次重启都会为它重建一行（复活循环）。
-            self._paused_uploads.pop(task_id, None)
             self._discard_upload_sessions_for_record(record)
+            self._discard_upload_registration(task_id)
             self.transfer_interface.remove_records("upload", {task_id})
             return
         if task_id == self._folder_upload_record_id:
             self._cancel_folder_upload()
             return
-        paused = self._paused_uploads.pop(task_id, None)
-        if paused is not None:
-            worker = self._upload_workers.get(task_id)
-            if worker is not None:
-                self._upload_removal_requested.add(task_id)
-                worker.request_cancel()
-                self._set_status("正在停止上传；已发出的请求可能仍会在云端完成")
-                return
-            if task_id in self._folder_upload_child_ids:
-                self._folder_upload_cancel_count += 1
-            self._discard_upload_sessions_for_record(record)
-            self.transfer_interface.remove_records("upload", {task_id})
-            self._maybe_finish_folder_upload()
-            return
-        pending = next((item for item in self._upload_pending if item.task_id == task_id), None)
-        if pending is not None:
-            self._upload_pending.remove(pending)
         folder_pending = next(
             (item for item in self._folder_prepare_pending if item.record_id == task_id), None
         )
         if folder_pending is not None:
             self._folder_prepare_pending.remove(folder_pending)
-        if pending is not None or folder_pending is not None:
-            if task_id in self._folder_upload_child_ids:
-                self._folder_upload_cancel_count += 1
-                if task_id in self._folder_upload_failed_ids:
-                    # 失败后重试又被删除：回滚失败计数，避免双重计数
-                    self._folder_upload_failed_ids.remove(task_id)
-                    self._folder_upload_failure_count -= 1
-            self._discard_upload_sessions_for_record(record)
+        # 执行体（含暂停中占槽）必须协作取消并等其退出后才删行：该等待在
+        # 后台串行执行，绝不阻塞 GUI 线程。服务层同时删除持久化会话，避免
+        # 重启复活；无 remove_upload_task 的替身退化为直接丢弃登记。
+        self._discard_upload_sessions_for_record(record)
+        remove_upload = getattr(self._file_browser, "remove_upload_task", None)
+        if not callable(remove_upload):
+            self._discard_upload_registration(task_id)
             self.transfer_interface.remove_records("upload", {task_id})
             self._maybe_finish_folder_upload()
-            self._start_next_pending_folder()
             return
-        worker = self._upload_workers.get(task_id)
-        if worker is not None:
-            self._upload_removal_requested.add(task_id)
-            worker.request_cancel()
-            self._set_status("正在停止上传；已发出的请求可能仍会在云端完成")
-            return
-        # 重启恢复的非终态行（如「已暂停」）：本会话没有存活 worker/队列，
-        # 无需等待退出，直接移除；同时丢弃其持久化会话，避免下次重启复活。
-        self._discard_upload_sessions_for_record(record)
-        self.transfer_interface.remove_records("upload", {task_id})
+        self._upload_removal_requested.add(task_id)
+
+        def remove() -> str:
+            try:
+                removed = remove_upload(task_id)
+            except KeyError:
+                removed = True
+            return "remove_upload" if removed is not False else "remove_upload_failed"
+
+        self._queue_download_operation("upload-remove", task_id, remove)
+
+    def _upload_engine_status(self, task_id: str) -> str | None:
+        for snapshot in self._upload_engine_records():
+            if snapshot.task_id == task_id:
+                return snapshot.status
+        return None
+
+    def _discard_upload_registration(self, task_id: str) -> None:
+        """Drop a non-executing engine registration so its id can be reused."""
+        discard = getattr(self._file_browser, "discard_upload_task", None)
+        if callable(discard):
+            discard(task_id)
 
     def _request_cancel_folder_prepare(self) -> None:
         """目录准备/排队中的文件夹批次没有列表行，取消入口收在这里。
@@ -6865,7 +5513,7 @@ class MainWindow(_MainWindowBase):
         if button is None:
             return
         button.setVisible(
-            self._folder_prepare_thread is not None or bool(self._folder_prepare_pending)
+            self._tasks.busy("folder_upload") or bool(self._folder_prepare_pending)
         )
 
     def _cancel_folder_upload(self) -> None:
@@ -6876,68 +5524,75 @@ class MainWindow(_MainWindowBase):
         if self._folder_prepare_cancel is not None:
             self._folder_prepare_cancel.set()
         child_ids = set(self._folder_upload_child_ids)
-        pending_ids: set[str] = set()
+        active_ids: set[str] = set()
         for child_id in child_ids:
-            self._paused_uploads.pop(child_id, None)
-            worker = self._upload_workers.get(child_id)
-            if worker is not None:
+            if self._upload_engine_status(child_id) == "上传中":
+                cancel_upload = getattr(self._file_browser, "cancel_upload", None)
+                if callable(cancel_upload):
+                    try:
+                        cancel_upload(child_id)
+                    except KeyError:
+                        pass
                 # 活跃子任务协作取消：已取消事件到达时各自移除记录行，
                 # 最后一个退出时 _maybe_finish_folder_upload 收尾批次。
                 self._upload_removal_requested.add(child_id)
-                worker.request_cancel()
-            else:
-                pending_ids.add(child_id)
-        self._upload_pending = [
-            pending for pending in self._upload_pending if pending.task_id not in child_ids
-        ]
+                active_ids.add(child_id)
+        pending_ids = child_ids - active_ids
         if pending_ids:
-            # 无 worker 的子行（排队/暂停/失败）直接移除；失败子行同样按
+            # 无执行中任务的子行（排队/暂停/失败）直接移除；失败子行同样按
             # 「放弃任务」丢弃其保留会话，避免重启复活。
             for child_id in pending_ids:
                 child_record = self.transfer_interface._find_record("upload", child_id)
                 if child_record is not None:
                     self._discard_upload_sessions_for_record(child_record)
+                self._discard_upload_registration(child_id)
             self.transfer_interface.remove_records("upload", pending_ids)
         self._set_status("正在停止文件夹上传；已创建的云端内容不会自动删除")
-        if self._folder_prepare_thread is None and not any(
-            child_id in self._upload_workers for child_id in child_ids
-        ):
+        if not self._tasks.busy("folder_upload") and not active_ids:
             self._finish_folder_upload()
 
     def _queue_download_operation(
         self, action: str, task_id: str, operation: Callable[[], object]
     ) -> None:
         self._download_operations.append((action, task_id, operation))
-        if self._download_operation_thread is None:
+        if not self._tasks.busy("download_operation"):
             self._start_next_download_operation()
 
     def _start_next_download_operation(self) -> None:
-        if self._closing or not self._download_operations:
+        if (
+            self._closing
+            or self._tasks.busy("download_operation")
+            or not self._download_operations
+        ):
             return
         action, task_id, operation = self._download_operations.pop(0)
-        thread = QThread(self)
-        worker = BrowserOperationWorker(lambda: (action, task_id, operation()))
-        worker.moveToThread(thread)
-        thread.started.connect(worker.run)
-        worker.succeeded.connect(self._on_download_operation_succeeded)
-        worker.failed.connect(self._on_download_operation_failed)
-        worker.succeeded.connect(thread.quit)
-        worker.failed.connect(thread.quit)
-        thread.finished.connect(self._clear_download_operation)
-        self._download_operation_thread = thread
-        self._download_operation_worker = worker
-        thread.start()
+        self._tasks.run(
+            "download_operation",
+            lambda: (action, task_id, operation()),
+            on_succeeded=self._on_download_operation_succeeded,
+            on_failed=self._on_download_operation_failed,
+            on_login_required=self._on_download_operation_login_required,
+            on_cleanup=self._clear_download_operation,
+        )
 
     def _on_download_operation_succeeded(self, result: object) -> None:
         if self._closing:
             return
-        action, task_id, _outcome = cast(tuple[str, str, object], result)
+        action, task_id, outcome = cast(tuple[str, str, object], result)
         if action == "remove":
             self._removed_download_task_ids.add(task_id)
             self.transfer_interface.remove_records("download", {task_id})
-            self._download_items_by_task.pop(task_id, None)
-            self._download_controls.pop(task_id, None)
             self._pending_download_events.pop(task_id, None)
+        elif action == "upload-remove":
+            self._upload_removal_requested.discard(task_id)
+            if outcome == "remove_upload_failed":
+                # Worker did not exit in time: keep the row for its terminal
+                # event instead of claiming a deletion that did not happen.
+                self._set_status("正在停止上传；已发出的请求可能仍会在云端完成")
+                return
+            self.transfer_interface.remove_records("upload", {task_id})
+            self._maybe_finish_folder_upload()
+            self._start_next_pending_folder()
 
     def _on_download_operation_failed(self, message: str) -> None:
         if self._closing:
@@ -6945,71 +5600,43 @@ class MainWindow(_MainWindowBase):
         self._set_status(f"下载任务操作失败：{message}")
         InfoBar.error(title="下载任务操作失败", content=message, parent=self)
 
+    def _on_download_operation_login_required(self, message: str) -> None:
+        if self._closing:
+            return
+        self._show_login_required_error(message)
+
     def _clear_download_operation(self) -> None:
-        self._delete_finished_thread()
-        self._download_operation_thread = None
-        self._download_operation_worker = None
         self._start_next_download_operation()
 
     def _pause_download_task(self, task_id: str) -> None:
-        control = self._download_controls.get(task_id)
-        if control is not None:
-            control.request_pause()
-            self.transfer_interface.update_record(
-                "download", task_id, status="已暂停", can_resume=True
-            )
+        file_browser = self._file_browser
+        if file_browser is None:
             return
-        pause_download = getattr(self._file_browser, "pause_download", None)
-        if callable(pause_download):
-            self._queue_download_operation("pause", task_id, partial(pause_download, task_id))
+        self._queue_download_operation(
+            "pause", task_id, partial(file_browser.pause_download, task_id)
+        )
 
     def _cancel_download_task(self, task_id: str) -> None:
-        control = self._download_controls.get(task_id)
-        if control is not None:
-            control.request_cancel(cleanup=True)
-            self.transfer_interface.update_record(
-                "download", task_id, status="已取消", active_connections=0, can_resume=False
-            )
+        file_browser = self._file_browser
+        if file_browser is None:
             return
-        cancel_download = getattr(self._file_browser, "cancel_download", None)
-        if callable(cancel_download):
-            self._queue_download_operation(
-                "cancel", task_id, partial(cancel_download, task_id, cleanup=True)
-            )
+        self._queue_download_operation(
+            "cancel", task_id, partial(file_browser.cancel_download, task_id, cleanup=True)
+        )
 
     def _resume_download_task(self, task_id: str) -> None:
-        resume_download = getattr(self._file_browser, "resume_download", None)
-        if callable(resume_download):
-            self._queue_download_operation("resume", task_id, partial(resume_download, task_id))
+        file_browser = self._file_browser
+        if file_browser is None:
             return
-        record = self.transfer_interface._find_record("download", task_id)
-        if record is None or record.target_path is None:
-            return
-        item = self._download_items_by_task.get(task_id) or self._find_displayed_item_for_download(
-            record
+        self._queue_download_operation(
+            "resume", task_id, partial(file_browser.resume_download, task_id)
         )
-        if item is None:
-            self._set_status("无法继续下载，请从文件列表重新创建任务")
-            InfoBar.warning(
-                title="继续下载",
-                content="无法继续下载，请从文件列表重新创建任务",
-                parent=self,
-            )
-            return
-        self.transfer_interface.update_record("download", task_id, status="等待中")
-        self._start_download_task(item, record.target_path, task_id)
-
-    def _find_displayed_item_for_download(self, record: TransferRecord) -> WopanItem | None:
-        for item in self._items:
-            if item.kind is WopanItemKind.FILE and item.name == record.name and item.download_id:
-                return item
-        return None
 
     def _recover_downloads(self) -> None:
         if (
             self._file_browser is None
             or self._download_recovery_done
-            or self._download_recovery_thread is not None
+            or self._tasks.busy("download_recovery")
         ):
             return
         recover = getattr(self._file_browser, "recover_downloads", None)
@@ -7020,18 +5647,14 @@ class MainWindow(_MainWindowBase):
         # 重新登录会再次触发 set_file_browser，二次恢复会把同一批持久化
         # 下载重新入队。
         self._download_recovery_done = True
-        thread = QThread(self)
-        worker = BrowserOperationWorker(recover)
-        worker.moveToThread(thread)
-        thread.started.connect(worker.run)
-        worker.succeeded.connect(self._on_download_recovery_succeeded)
-        worker.failed.connect(self._on_download_recovery_failed)
-        worker.succeeded.connect(thread.quit)
-        worker.failed.connect(thread.quit)
-        thread.finished.connect(self._clear_download_recovery)
-        self._download_recovery_thread = thread
-        self._download_recovery_worker = worker
-        thread.start()
+        self._tasks.run(
+            "download_recovery",
+            recover,
+            on_succeeded=self._on_download_recovery_succeeded,
+            on_failed=self._on_download_recovery_failed,
+            on_login_required=self._on_download_recovery_failed,
+            on_cleanup=self._clear_download_recovery,
+        )
 
     def _on_download_recovery_succeeded(self, result: object) -> None:
         if not isinstance(result, tuple) or self._closing:
@@ -7059,8 +5682,8 @@ class MainWindow(_MainWindowBase):
         self._download_recovery_failed = True
         with self.transfer_interface.batch_updates():
             for record in list(self.transfer_interface.download_records):
-                if record.status not in TERMINAL_TRANSFER_STATUSES:
-                    self.transfer_interface.update_record(
+                if record.status not in _TERMINAL_TRANSFER_STATUSES:
+                    self._touch_record(
                         "download",
                         record.task_id,
                         status="已暂停",
@@ -7069,9 +5692,6 @@ class MainWindow(_MainWindowBase):
                     )
 
     def _clear_download_recovery(self) -> None:
-        self._delete_finished_thread()
-        self._download_recovery_thread = None
-        self._download_recovery_worker = None
         if not self._download_recovery_done and not self._closing:
             # 恢复线程飞行途中更换了 backend（重新登录）：守卫标志已被
             # set_file_browser 重置，此处补跑一次让新调度器认领持久化任务。
@@ -7081,7 +5701,7 @@ class MainWindow(_MainWindowBase):
         if (
             self._file_browser is None
             or self._upload_recovery_done
-            or self._upload_recovery_thread is not None
+            or self._tasks.busy("upload_recovery")
         ):
             return
         recover = getattr(self._file_browser, "recover_uploads", None)
@@ -7090,18 +5710,13 @@ class MainWindow(_MainWindowBase):
         # 一次性守卫（与 _load_transfer_history 对等）：重新登录会再次触发
         # set_file_browser，二次恢复会把失败会话改写并重复建行。
         self._upload_recovery_done = True
-        thread = QThread(self)
-        worker = BrowserOperationWorker(recover)
-        worker.moveToThread(thread)
-        thread.started.connect(worker.run)
-        worker.succeeded.connect(self._on_upload_recovery_succeeded)
-        worker.failed.connect(self._on_upload_recovery_failed)
-        worker.succeeded.connect(thread.quit)
-        worker.failed.connect(thread.quit)
-        thread.finished.connect(self._clear_upload_recovery)
-        self._upload_recovery_thread = thread
-        self._upload_recovery_worker = worker
-        thread.start()
+        self._tasks.run(
+            "upload_recovery",
+            recover,
+            on_succeeded=self._on_upload_recovery_succeeded,
+            on_failed=self._on_upload_recovery_failed,
+            on_login_required=self._on_upload_recovery_failed,
+        )
 
     def _on_upload_recovery_succeeded(self, result: object) -> None:
         if not isinstance(result, tuple) or self._closing:
@@ -7127,17 +5742,12 @@ class MainWindow(_MainWindowBase):
         LOGGER.warning("main_window.upload.recovery.failed error=%s", message)
         self._set_status(f"恢复上传任务失败：{message}")
 
-    def _clear_upload_recovery(self) -> None:
-        self._delete_finished_thread()
-        self._upload_recovery_thread = None
-        self._upload_recovery_worker = None
-
     def _find_upload_row_by_target(
         self,
         target_path: Path | None,
         upload_parent_id: str | None,
         upload_name: str | None,
-    ) -> TransferRecord | None:
+    ) -> _TransferRecord | None:
         """Find a live non-terminal upload row for one (file, dir, name) target.
 
         Session-recovery rows and restored history rows describe the same
@@ -7149,7 +5759,7 @@ class MainWindow(_MainWindowBase):
                 record.target_path == target_path
                 and record.upload_parent_id == upload_parent_id
                 and record.upload_name == upload_name
-                and record.status not in TERMINAL_TRANSFER_STATUSES
+                and record.status not in _TERMINAL_TRANSFER_STATUSES
             ):
                 return record
         return None
@@ -7161,6 +5771,7 @@ class MainWindow(_MainWindowBase):
         persisted_record = cast(UploadTaskRecord, persisted)
         session_error = str(getattr(persisted_record, "error", "") or "")
         upload_name = getattr(persisted_record, "upload_name", None)
+        account_id = self._current_account_id()
         existing = self._find_upload_row_by_target(
             persisted_record.local_path,
             persisted_record.target_parent_id,
@@ -7178,7 +5789,7 @@ class MainWindow(_MainWindowBase):
         if existing is not None:
             # 会话行与已归一化的历史行指向同一文件：合并进现有行，保留其
             # 序列 task_id，避免同一文件出现两行。
-            self.transfer_interface.update_record(
+            self._touch_record(
                 "upload",
                 existing.task_id,
                 status=persisted_record.status,
@@ -7195,13 +5806,13 @@ class MainWindow(_MainWindowBase):
         if failed_row is not None:
             # 失败历史行 + 残留会话（失败时会话保留）：折叠断点信息、保留
             # 失败状态与重试按钮，不新增第二行。
-            self.transfer_interface.update_record(
+            self._touch_record(
                 "upload",
                 failed_row.task_id,
                 error=_join_distinct_errors(failed_row.error, session_error),
             )
             return None
-        record = TransferRecord(
+        record = _TransferRecord(
             task_id=persisted_record.task_id,
             direction="upload",
             name=persisted_record.name,
@@ -7212,8 +5823,10 @@ class MainWindow(_MainWindowBase):
             upload_parent_id=persisted_record.target_parent_id,
             upload_name=upload_name,
             upload_retryable=bool(getattr(persisted_record, "resumable", False)),
+            account_id=account_id,
         )
         self.transfer_interface.add_upload_record(record)
+        self._upload_task_accounts[record.task_id] = account_id
         return record.task_id
 
     def _find_failed_upload_row_by_target(
@@ -7221,7 +5834,7 @@ class MainWindow(_MainWindowBase):
         target_path: Path | None,
         upload_parent_id: str | None,
         upload_name: str | None,
-    ) -> TransferRecord | None:
+    ) -> _TransferRecord | None:
         for record in self.transfer_interface.upload_records:
             if (
                 record.target_path == target_path
@@ -7250,7 +5863,7 @@ class MainWindow(_MainWindowBase):
         if not all(hasattr(persisted, attribute) for attribute in required):
             return
         persisted_record = cast(DownloadTaskRecord, persisted)
-        record = TransferRecord(
+        record = _TransferRecord(
             task_id=persisted_record.task_id,
             direction="download",
             name=persisted_record.name,
@@ -7263,8 +5876,10 @@ class MainWindow(_MainWindowBase):
             max_connections=persisted_record.max_connections,
             can_resume=persisted_record.supports_resume,
             error=str(getattr(persisted, "error", "") or ""),
+            account_id=self._current_account_id(),
         )
         self.transfer_interface.add_download_record(record, render=render)
+        self._download_task_accounts[record.task_id] = record.account_id
 
     def _open_transfer_download_folder(self, folder: object) -> None:
         if not isinstance(folder, Path):
@@ -7284,6 +5899,16 @@ class MainWindow(_MainWindowBase):
         if row < 0 or row >= len(visible):
             return None
         return visible[row]
+
+    def _items_at_rows(self, rows: Sequence[int]) -> list[WopanItem]:
+        """Resolve many display rows against one visible snapshot.
+
+        Each _item_at_row call refilters/re-sorts the listing; resolving N
+        selected rows one by one is O(n^2 log n) and froze select-all on a
+        10k-row table.
+        """
+        visible = self._visible_items()
+        return [visible[row] for row in rows if 0 <= row < len(visible)]
 
     def _show_login_required_error(self, message: str) -> None:
         self._set_status(message)
@@ -7320,10 +5945,36 @@ class MainWindow(_MainWindowBase):
             self._set_status("当前文件夹为空")
 
 
-def _format_speed(speed_bps: float) -> str:
-    if speed_bps <= 0:
-        return "--"
-    return f"{_format_bytes(round(speed_bps))}/s"
+class _VisibilityIndex:
+    """O(1) membership test over the refreshed listing.
+
+    A 1 000-file batch reported 1 000 successes; scanning the 1 002-row
+    listing per success (1M comparisons) dominated the refresh callback.
+    """
+
+    __slots__ = ("_ids", "_fids", "_names")
+
+    def __init__(
+        self, ids: set[str], fids: set[str], names: set[str]
+    ) -> None:
+        self._ids = ids
+        self._fids = fids
+        self._names = names
+
+    @classmethod
+    def from_items(cls, items: list[WopanItem]) -> _VisibilityIndex:
+        return cls(
+            {item.item_id for item in items},
+            {item.download_id for item in items if item.download_id is not None},
+            {item.name for item in items},
+        )
+
+    def contains(self, item: WopanItem) -> bool:
+        if item.item_id in self._ids:
+            return True
+        if item.download_id is not None and item.download_id in self._fids:
+            return True
+        return item.name in self._names
 
 
 def _format_usage_value(usage: WopanCloudUsage) -> str:

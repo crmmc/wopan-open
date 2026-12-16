@@ -4,12 +4,20 @@ from __future__ import annotations
 
 import logging
 import sqlite3
-from collections.abc import Callable, Iterator
+import threading
+from collections.abc import Callable, Iterator, Sequence
 from pathlib import Path
 
 import pytest
 
 from openwopan.app.transfer_history import TransferHistoryAdapter
+from openwopan.app.transfer_history_writer import TransferHistoryWriter
+from openwopan.storage.transfer_record_batches import (
+    BatchDelete,
+    BatchProgress,
+    BatchUpsert,
+    TransferRecordOperation,
+)
 from openwopan.storage.transfer_records import (
     SCHEMA_VERSION,
     TransferRecordRow,
@@ -17,7 +25,7 @@ from openwopan.storage.transfer_records import (
     _row_from_values,
     transfer_records_db_path,
 )
-from openwopan.ui.main_window import TransferRecord
+from openwopan.tasks.transfer_record import TransferRecord
 
 
 def _row(**overrides: object) -> TransferRecordRow:
@@ -497,6 +505,7 @@ def test_adapter_degrades_to_memory_when_store_cannot_open(tmp_path: Path) -> No
         "upload", "upload-1", bytes_done=1, active_connections=1, updated_at=1.0
     )
     broken_adapter.delete_records("upload", ["upload-1"])
+    assert broken_adapter.flush()
     assert broken_adapter.load_history() == ()
     assert broken_adapter.purge_stale_records() == ()
 
@@ -507,12 +516,12 @@ def test_adapter_swallows_database_errors(
     monkeypatch: pytest.MonkeyPatch,
     error: Exception,
 ) -> None:
+    """Writes now go through the batch writer; reads and batch faults degrade alike."""
+
     def raise_error(*args: object, **kwargs: object) -> None:
         raise error
 
-    monkeypatch.setattr(adapter._store, "upsert", raise_error)
-    monkeypatch.setattr(adapter._store, "update_fields", raise_error)
-    monkeypatch.setattr(adapter._store, "delete", raise_error)
+    monkeypatch.setattr(adapter._store, "apply_batch", raise_error)
     monkeypatch.setattr(adapter._store, "load_all", raise_error)
 
     adapter.save_record(_record())
@@ -757,3 +766,203 @@ def _history_row(
         updated_at_epoch=updated_at,
         created_at_epoch=updated_at - 1.0,
     )
+
+
+# ---------------------------------------------------------------------------
+# Store: batched transaction (T03) and the writer-backed adapter
+# ---------------------------------------------------------------------------
+
+
+def test_apply_batch_rolls_back_every_operation_on_failure(store: TransferRecordStore) -> None:
+    store.upsert(_row(task_id="download-kept", bytes_done=1))
+
+    with pytest.raises(ValueError, match="unsupported transfer direction"):
+        store.apply_batch(
+            [
+                BatchUpsert(_row(task_id="download-new", bytes_done=5)),
+                BatchProgress("sideload", "x", 1, 1, 1.0),
+            ]
+        )
+
+    rows = store.load_all()
+    assert [row.task_id for row in rows] == ["download-kept"]
+    assert rows[0].bytes_done == 1
+
+
+def test_apply_batch_skips_empty_progress_and_delete_and_counts_the_rest(
+    store: TransferRecordStore,
+) -> None:
+    store.upsert(_row())
+
+    applied = store.apply_batch(
+        [
+            BatchProgress("download", "", 1, 1, 1.0),
+            BatchDelete("download", ()),
+            BatchProgress("download", "task-1", 4, 2, 40.0),
+        ]
+    )
+
+    assert applied == 1
+    assert store.load_all()[0].bytes_done == 4
+
+
+def test_adapter_injected_writer_is_used_and_flush_reports_success(
+    store: TransferRecordStore,
+) -> None:
+    writer = TransferHistoryWriter(store)
+    adapter = TransferHistoryAdapter(store, writer=writer)
+
+    adapter.save_record(_record())
+    adapter.update_record_progress(
+        "upload", "upload-1", bytes_done=42, active_connections=2, updated_at=7.0
+    )
+    assert adapter.flush()
+
+    assert writer.batches_committed >= 1
+    assert [record.task_id for record in adapter.load_history()] == ["upload-1"]
+    assert adapter.load_history()[0].bytes_done == 42
+
+
+def test_adapter_delete_empty_ids_is_noop_and_flush_without_writer_succeeds(
+    store: TransferRecordStore,
+) -> None:
+    adapter = TransferHistoryAdapter(store)
+
+    adapter.delete_records("download", [])
+    assert adapter.flush()
+
+    assert adapter.load_history() == ()
+
+
+def test_adapter_progress_after_delete_is_dropped_with_debug_log(
+    store: TransferRecordStore, caplog: pytest.LogCaptureFixture
+) -> None:
+    """AC1-b 适配层：删除后到达的进度在入队处被丢弃（不复活）。"""
+    adapter = TransferHistoryAdapter(store)
+    adapter.save_record(_record())
+    adapter.delete_records("upload", ["upload-1"])
+
+    with caplog.at_level(logging.DEBUG, logger="openwopan.app.transfer_history"):
+        adapter.update_record_progress(
+            "upload", "upload-1", bytes_done=9, active_connections=1, updated_at=90.0
+        )
+    assert adapter.flush()
+
+    assert adapter.load_history() == ()
+    assert any(
+        "transfer_history.progress.dropped_after_delete" in r.message for r in caplog.records
+    )
+
+
+def test_adapter_flush_reports_batch_failure_and_warns(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    """AC1-c 适配层：flush 对失败的批返回 False 并记警告，绝不谎报成功。"""
+    adapter = TransferHistoryAdapter(_FailingBatchStore(tmp_path / "records.sqlite3"))
+    adapter.update_record_progress(
+        "download", "download-1", bytes_done=1, active_connections=1, updated_at=1.0
+    )
+
+    with caplog.at_level(logging.WARNING, logger="openwopan.app.transfer_history"):
+        assert not adapter.flush()
+
+    assert any("transfer_history.flush.failed" in r.message for r in caplog.records)
+
+
+class _FailingBatchStore(TransferRecordStore):
+    """Store whose batch transactions fail, as a disk error would."""
+
+    def apply_batch(self, operations: object) -> int:  # type: ignore[override]
+        raise sqlite3.OperationalError("disk I/O error")
+
+
+# ---------------------------------------------------------------------------
+# T03: structural-write waiting mode (GUI never blocks on the disk)
+# ---------------------------------------------------------------------------
+
+
+class _BlockingBatchStore(TransferRecordStore):
+    """Store whose ``apply_batch`` blocks until the test releases it."""
+
+    def __init__(self, path: Path) -> None:
+        super().__init__(path)
+        self.entered = threading.Event()
+        self.release = threading.Event()
+
+    def apply_batch(self, operations: Sequence[TransferRecordOperation]) -> int:
+        self.entered.set()
+        self.release.wait(5.0)
+        return super().apply_batch(operations)
+
+
+def test_non_awaiting_structural_writes_return_without_blocking(tmp_path: Path) -> None:
+    """GUI 模式：结构写只入队，磁盘被卡住时调用仍立即返回（<50ms）。"""
+    import time as _time
+
+    store = _BlockingBatchStore(tmp_path / "records.sqlite3")
+    adapter = TransferHistoryAdapter(store, await_structural_writes=False)
+
+    started = _time.perf_counter()
+    adapter.save_record(_record())
+    adapter.delete_records("upload", ["upload-gone"])
+    elapsed = _time.perf_counter() - started
+
+    assert elapsed < 0.05
+    assert store.entered.wait(2.0)
+    store.release.set()
+    assert adapter.flush()
+    assert [row.task_id for row in adapter.load_history()] == ["upload-1"]
+
+
+def test_awaiting_structural_writes_return_only_after_commit(tmp_path: Path) -> None:
+    """默认/测试模式：结构写返回时行已提交（无需再 flush 即可读回）。"""
+    import threading
+    import time as _time
+
+    store = _BlockingBatchStore(tmp_path / "records.sqlite3")
+    adapter = TransferHistoryAdapter(store)  # await_structural_writes=True
+    timer = threading.Timer(0.4, store.release.set)
+    timer.start()
+    try:
+        started = _time.perf_counter()
+        adapter.save_record(_record())
+        elapsed = _time.perf_counter() - started
+    finally:
+        timer.join()
+
+    assert elapsed >= 0.3
+    assert [row.task_id for row in store.load_all()] == ["upload-1"]
+
+
+def test_full_row_save_after_delete_recreates_row_but_progress_does_not(
+    store: TransferRecordStore,
+) -> None:
+    """声明的删除语义：整行 save 是显式重建；进度写永远不复活。
+
+    理由：窗口的冲突规则会先删除过期的历史行、紧接着用同一 (direction,
+    task_id) 回写活动行；若 save 不解除墓碑，活动行的历史会丢失。真实窗口里
+    历史加载与上传恢复都是每会话一次（`_transfer_history_loaded` /
+    `_upload_recovery_done` 守卫），删除之后不会再有恢复回写；唯一可达的
+    「删除后回写」是重新登录后的下载恢复——此时下载任务本身仍存在于
+    `DownloadTaskStore`，重建行是正确的。
+    """
+    adapter = TransferHistoryAdapter(store)
+    adapter.save_record(_record())
+    adapter.delete_records("upload", ["upload-1"])
+    assert adapter.flush()
+    assert adapter.load_history() == ()
+
+    # 删除已提交后，迟到进度不复活（进度是 UPDATE，不是 INSERT）。
+    adapter.update_record_progress(
+        "upload", "upload-1", bytes_done=9, active_connections=1, updated_at=90.0
+    )
+    assert adapter.flush()
+    assert adapter.load_history() == ()
+
+    # 显式整行重建（冲突规则后的活动行回写）才恢复该行。
+    adapter.save_record(_record(status="已暂停"))
+    assert adapter.flush()
+    restored = adapter.load_history()
+    assert [(record.task_id, record.status) for record in restored] == [
+        ("upload-1", "已暂停")
+    ]

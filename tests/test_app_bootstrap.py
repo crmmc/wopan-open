@@ -79,8 +79,8 @@ def test_build_login_window_returns_login_window(qapp: object) -> None:
 
 
 def test_application_args_uses_sys_argv_when_none(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(main_module.sys, "argv", ["openwopan", "--real"])
-    assert _application_args(None) == ["openwopan", "--real"]
+    monkeypatch.setattr(main_module.sys, "argv", ["__main__.py", "--real"])
+    assert _application_args(None) == ["OpenWoPan", "--real"]
 
 
 def test_main_runs_until_quit_with_smoke_test(

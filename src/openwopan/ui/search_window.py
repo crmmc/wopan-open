@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from collections.abc import Callable
 
-from PySide6.QtCore import QObject, QPoint, Qt, QThread, Signal
+from PySide6.QtCore import QObject, QPoint, Qt, Signal
 from PySide6.QtWidgets import (
     QAbstractItemView,
     QDialog,
@@ -15,7 +15,9 @@ from PySide6.QtWidgets import (
 )
 from qfluentwidgets import BodyLabel, TableWidget
 
+from openwopan.app.window_tasks import WindowTaskRunner
 from openwopan.ui.formatting import format_size as _format_item_size
+from openwopan.ui.table_cells import IDENTITY_ROLE, make_table_item
 from openwopan.wopan.client import SEARCH_DEFAULT_PAGE_SIZE
 from openwopan.wopan.models import WopanItem, WopanItemKind
 
@@ -97,6 +99,8 @@ class SearchResultsWindow(QDialog):
         search_callable: Callable[[str, int, int], list[WopanItem]],
         resolve_callable: Callable[[str], list[tuple[str, str]]],
         parent: QWidget | None = None,
+        *,
+        tasks: WindowTaskRunner | None = None,
     ) -> None:
         super().__init__(parent)
         self._search_callable = search_callable
@@ -106,10 +110,7 @@ class SearchResultsWindow(QDialog):
         self._has_more = False
         self._items: list[WopanItem] = []
         self._resolved_paths: dict[str, tuple[tuple[str, str], ...]] = {}
-        self._search_thread: QThread | None = None
-        self._search_worker: _PageWorker | None = None
-        self._resolve_thread: QThread | None = None
-        self._resolve_worker: _ResolveWorker | None = None
+        self._tasks = tasks or WindowTaskRunner(self)
         self.setWindowTitle("搜索结果")
         # 非模态浮层：双击结果跳转主窗口时本窗口保持可用、不被遮挡锁定
         self.setWindowFlag(Qt.WindowType.Window, True)
@@ -148,7 +149,7 @@ class SearchResultsWindow(QDialog):
 
     def start_search(self, keyword: str) -> None:
         """Run a fresh search for ``keyword`` and reset the result table."""
-        if self._search_thread is not None:
+        if self._tasks.busy("search"):
             return
         self._keyword = keyword
         self._page_no = 1
@@ -166,19 +167,17 @@ class SearchResultsWindow(QDialog):
         keyword = self._keyword
         if keyword is None:
             return
-        thread = QThread(self)
         worker = _PageWorker(self._search_callable, keyword, page_no)
-        worker.moveToThread(thread)
-        thread.started.connect(worker.run)
-        worker.succeeded.connect(self._on_page_succeeded)
-        worker.failed.connect(self._on_page_failed)
-        worker.succeeded.connect(thread.quit)
-        worker.failed.connect(thread.quit)
-        thread.finished.connect(self._clear_page_thread)
         self._page_no = page_no
-        self._search_thread = thread
-        self._search_worker = worker
-        thread.start()
+        self._tasks.launch(
+            "search",
+            worker,
+            [
+                (worker.succeeded, self._on_page_succeeded),
+                (worker.failed, self._on_page_failed),
+            ],
+            quit_signals=(worker.succeeded, worker.failed),
+        )
 
     def _on_page_succeeded(self, result: object) -> None:
         if not isinstance(result, list):
@@ -190,15 +189,21 @@ class SearchResultsWindow(QDialog):
         for offset, item in enumerate(items):
             row = previous + offset
             self._items.append(item)
-            self.result_table.setItem(row, COL_SEARCH_NAME, QTableWidgetItem(item.name))
+            self.result_table.setItem(
+                row,
+                COL_SEARCH_NAME,
+                make_table_item(item.name, identity=item.item_id),
+            )
             self.result_table.setItem(
                 row,
                 COL_SEARCH_SIZE,
-                QTableWidgetItem(_format_item_size(item.size, item.kind)),
+                make_table_item(_format_item_size(item.size, item.kind)),
             )
-            location_item = QTableWidgetItem(UNRESOLVED_LOCATION)
-            location_item.setData(Qt.ItemDataRole.UserRole, item.parent_id)
-            self.result_table.setItem(row, COL_SEARCH_LOCATION, location_item)
+            self.result_table.setItem(
+                row,
+                COL_SEARCH_LOCATION,
+                make_table_item(UNRESOLVED_LOCATION, identity=item.parent_id),
+            )
         self._has_more = len(items) >= SEARCH_DEFAULT_PAGE_SIZE
         if not self._items:
             self._set_status("未找到匹配文件")
@@ -209,14 +214,10 @@ class SearchResultsWindow(QDialog):
     def _on_page_failed(self, message: str) -> None:
         self._set_status(f"搜索失败：{message}")
 
-    def _clear_page_thread(self) -> None:
-        self._search_thread = None
-        self._search_worker = None
-
     def _on_table_scrolled(self, value: int) -> None:
         if self._keyword is None or not self._has_more:
             return
-        if self._search_thread is not None:
+        if self._tasks.busy("search"):
             return
         bar = self.result_table.verticalScrollBar()
         if value >= bar.maximum() - 4:
@@ -229,7 +230,7 @@ class SearchResultsWindow(QDialog):
         service caches chains, so resolving a page costs one call per unique
         folder (typically a handful); no viewport lazy-loading is needed.
         """
-        if self._resolve_thread is not None:
+        if self._tasks.busy("resolve"):
             return
         pending: list[str] = []
         for row in rows if rows is not None else range(self.result_table.rowCount()):
@@ -242,18 +243,16 @@ class SearchResultsWindow(QDialog):
         unique = list(dict.fromkeys(pending))
         if not unique:
             return
-        thread = QThread(self)
         worker = _ResolveWorker(self._resolve_callable, unique)
-        worker.moveToThread(thread)
-        thread.started.connect(worker.run)
-        worker.succeeded.connect(self._on_locations_resolved)
-        worker.failed.connect(self._on_resolve_failed)
-        worker.succeeded.connect(thread.quit)
-        worker.failed.connect(thread.quit)
-        thread.finished.connect(self._clear_resolve_thread)
-        self._resolve_thread = thread
-        self._resolve_worker = worker
-        thread.start()
+        self._tasks.launch(
+            "resolve",
+            worker,
+            [
+                (worker.succeeded, self._on_locations_resolved),
+                (worker.failed, self._on_resolve_failed),
+            ],
+            quit_signals=(worker.succeeded, worker.failed),
+        )
 
     def _on_locations_resolved(self, result: object) -> None:
         if not isinstance(result, list):
@@ -271,10 +270,6 @@ class SearchResultsWindow(QDialog):
         # 位置列保持"…"，面包屑跳转仍可点击后重试解析
         self._set_status(f"位置解析失败：{message}")
 
-    def _clear_resolve_thread(self) -> None:
-        self._resolve_thread = None
-        self._resolve_worker = None
-
     def _refresh_location_cells(self) -> None:
         for row in range(self.result_table.rowCount()):
             location_item = self.result_table.item(row, COL_SEARCH_LOCATION)
@@ -286,7 +281,15 @@ class SearchResultsWindow(QDialog):
                 location_item.setText(_format_path(path))
 
     def _result_item_at_row(self, row: int) -> WopanItem | None:
-        return self._items[row] if 0 <= row < len(self._items) else None
+        if row < 0 or row >= self.result_table.rowCount():
+            return None
+        cell = self.result_table.item(row, COL_SEARCH_NAME)
+        identity = cell.data(IDENTITY_ROLE) if cell is not None else None
+        if identity is not None:
+            return next((item for item in self._items if item.item_id == identity), None)
+        if row < len(self._items):
+            return self._items[row]
+        return None
 
     def _on_item_double_clicked(self, item: QTableWidgetItem) -> None:
         row = item.row()

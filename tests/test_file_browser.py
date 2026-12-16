@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 import os
 import threading
 import time
@@ -33,7 +34,7 @@ from openwopan.tasks.upload import (
     make_upload_task_id,
     server_file_name,
 )
-from openwopan.wopan.client import ROOT_DIRECTORY_ID, UploadResumeContext
+from openwopan.wopan.client import ROOT_DIRECTORY_ID, UploadResumeContext, WopanClient
 from openwopan.wopan.errors import (
     WopanAuthenticationError,
     WopanBusinessError,
@@ -249,6 +250,238 @@ def test_file_browser_service_deletes_many_items_in_one_request() -> None:
     ]
 
 
+def _batch_task_client(response: httpx.Response) -> tuple[WopanClient, list[httpx.Request]]:
+    captured: list[httpx.Request] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        captured.append(request)
+        return response
+
+    client = WopanClient(
+        "foo=bar; WoCloud-Web-Token=1234567890abcdef-token",
+        http_client=httpx.Client(transport=httpx.MockTransport(handler)),
+    )
+    return client, captured
+
+
+def test_file_browser_service_delete_items_uses_windows_batch_task() -> None:
+    client, captured = _batch_task_client(
+        httpx.Response(
+            200,
+            json={"meta": {"code": "200"}, "result": {"success": True, "finish": True}},
+        )
+    )
+    service = FileBrowserService(client)
+    folder = WopanItem(item_id="folder-1", name="Folder", kind=WopanItemKind.FOLDER)
+    file_item = WopanItem(
+        item_id="file-1", name="report.txt", kind=WopanItemKind.FILE, file_type="4"
+    )
+
+    service.delete_items([folder, file_item])
+
+    assert len(captured) == 1
+    request = captured[0]
+    assert request.method == "POST"
+    assert str(request.url) == "https://panservice.mail.wo.cn/wohome/pass/file/batch/createTask"
+    assert json.loads(request.content) == {
+        "taskType": "DELETE",
+        "sourceSpaceType": "0",
+        "sourceFileIds": ["file-1"],
+        "sourceDirectoryIds": ["folder-1"],
+        "deviceNo": "1001000021",
+    }
+
+
+def test_file_browser_service_delete_items_maps_batch_login_expiry() -> None:
+    client, _captured = _batch_task_client(
+        httpx.Response(200, json={"meta": {"code": "10002404", "message": "未登录"}})
+    )
+    service = FileBrowserService(client)
+    folder = WopanItem(item_id="folder-1", name="Folder", kind=WopanItemKind.FOLDER)
+
+    with pytest.raises(FileBrowserLoginRequiredError, match="重新登录"):
+        service.delete_items([folder])
+
+
+def test_file_browser_service_delete_items_maps_batch_failure() -> None:
+    client, _captured = _batch_task_client(
+        httpx.Response(
+            200,
+            json={
+                "meta": {"code": "200"},
+                "result": {"success": False, "finish": True, "failMessage": "部分文件删除失败"},
+            },
+        )
+    )
+    service = FileBrowserService(client)
+    file_item = WopanItem(item_id="file-1", name="report.txt", kind=WopanItemKind.FILE)
+
+    with pytest.raises(FileBrowserError, match="部分文件删除失败"):
+        service.delete_items([file_item])
+
+
+def test_file_browser_service_move_items_uses_windows_batch_move_task() -> None:
+    client, captured = _batch_task_client(
+        httpx.Response(
+            200,
+            json={"meta": {"code": "200"}, "result": {"success": True, "finish": True}},
+        )
+    )
+    service = FileBrowserService(client)
+    folder = WopanItem(item_id="folder-1", name="Folder", kind=WopanItemKind.FOLDER)
+    file_item = WopanItem(
+        item_id="file-1", name="report.txt", kind=WopanItemKind.FILE, file_type="4"
+    )
+
+    service.move_items([folder, file_item], "folder-2")
+
+    assert len(captured) == 1
+    request = captured[0]
+    assert request.method == "POST"
+    assert str(request.url) == "https://panservice.mail.wo.cn/wohome/pass/file/batch/createTask"
+    assert json.loads(request.content) == {
+        "taskType": "MOVE",
+        "sourceSpaceType": "0",
+        "sourceFileIds": ["file-1"],
+        "sourceDirectoryIds": ["folder-1"],
+        "deviceNo": "1001000021",
+        "targetSpaceType": "0",
+        "targetDirectoryId": "folder-2",
+        "targetFamilyId": "",
+        "sourceFamilyId": "",
+    }
+
+
+def test_file_browser_service_move_items_maps_batch_login_expiry() -> None:
+    client, _captured = _batch_task_client(
+        httpx.Response(200, json={"meta": {"code": "10002404", "message": "未登录"}})
+    )
+    service = FileBrowserService(client)
+    folder = WopanItem(item_id="folder-1", name="Folder", kind=WopanItemKind.FOLDER)
+
+    with pytest.raises(FileBrowserLoginRequiredError, match="重新登录"):
+        service.move_items([folder], "folder-2")
+
+
+@pytest.mark.parametrize(
+    ("result", "match"),
+    [
+        (
+            {"success": False, "finish": True, "failMessage": "部分文件移动失败"},
+            "部分文件移动失败",
+        ),
+        ({"success": True, "finish": False}, "批量任务处理中"),
+    ],
+    ids=["failed", "unfinished"],
+)
+def test_file_browser_service_move_items_maps_batch_failure(
+    result: dict[str, object], match: str
+) -> None:
+    client, _captured = _batch_task_client(
+        httpx.Response(200, json={"meta": {"code": "200"}, "result": result})
+    )
+    service = FileBrowserService(client)
+    file_item = WopanItem(item_id="file-1", name="report.txt", kind=WopanItemKind.FILE)
+
+    with pytest.raises(FileBrowserError, match=match):
+        service.move_items([file_item], "folder-2")
+
+
+def test_file_browser_service_move_items_maps_batch_business_error() -> None:
+    client, _captured = _batch_task_client(
+        httpx.Response(
+            200,
+            json={"meta": {"code": "5057", "message": "当前目录已被其他设备设为同步盘"}},
+        )
+    )
+    service = FileBrowserService(client)
+    folder = WopanItem(item_id="folder-1", name="Folder", kind=WopanItemKind.FOLDER)
+
+    with pytest.raises(FileBrowserError, match="当前目录已被其他设备设为同步盘"):
+        service.move_items([folder], "folder-2")
+
+
+def test_file_browser_service_copy_items_uses_windows_batch_copy_task() -> None:
+    client, captured = _batch_task_client(
+        httpx.Response(
+            200,
+            json={"meta": {"code": "200"}, "result": {"success": True, "finish": True}},
+        )
+    )
+    service = FileBrowserService(client)
+    folder = WopanItem(item_id="folder-1", name="Folder", kind=WopanItemKind.FOLDER)
+    file_item = WopanItem(
+        item_id="file-1", name="report.txt", kind=WopanItemKind.FILE, file_type="4"
+    )
+
+    service.copy_items([folder, file_item], "folder-2")
+
+    assert len(captured) == 1
+    request = captured[0]
+    assert request.method == "POST"
+    assert str(request.url) == "https://panservice.mail.wo.cn/wohome/pass/file/batch/createTask"
+    assert json.loads(request.content) == {
+        "taskType": "COPY",
+        "sourceSpaceType": "0",
+        "sourceFileIds": ["file-1"],
+        "sourceDirectoryIds": ["folder-1"],
+        "deviceNo": "1001000021",
+        "targetSpaceType": "0",
+        "targetDirectoryId": "folder-2",
+        "targetFamilyId": "",
+        "sourceFamilyId": "",
+    }
+
+
+def test_file_browser_service_copy_items_maps_batch_login_expiry() -> None:
+    client, _captured = _batch_task_client(
+        httpx.Response(200, json={"meta": {"code": "10002404", "message": "未登录"}})
+    )
+    service = FileBrowserService(client)
+    folder = WopanItem(item_id="folder-1", name="Folder", kind=WopanItemKind.FOLDER)
+
+    with pytest.raises(FileBrowserLoginRequiredError, match="重新登录"):
+        service.copy_items([folder], "folder-2")
+
+
+@pytest.mark.parametrize(
+    ("result", "match"),
+    [
+        (
+            {"success": False, "finish": True, "failMessage": "部分文件复制失败"},
+            "部分文件复制失败",
+        ),
+        ({"success": True, "finish": False}, "批量任务处理中"),
+    ],
+    ids=["failed", "unfinished"],
+)
+def test_file_browser_service_copy_items_maps_batch_failure(
+    result: dict[str, object], match: str
+) -> None:
+    client, _captured = _batch_task_client(
+        httpx.Response(200, json={"meta": {"code": "200"}, "result": result})
+    )
+    service = FileBrowserService(client)
+    file_item = WopanItem(item_id="file-1", name="report.txt", kind=WopanItemKind.FILE)
+
+    with pytest.raises(FileBrowserError, match=match):
+        service.copy_items([file_item], "folder-2")
+
+
+def test_file_browser_service_copy_items_maps_batch_business_error() -> None:
+    client, _captured = _batch_task_client(
+        httpx.Response(
+            200,
+            json={"meta": {"code": "5057", "message": "当前目录已被其他设备设为同步盘"}},
+        )
+    )
+    service = FileBrowserService(client)
+    folder = WopanItem(item_id="folder-1", name="Folder", kind=WopanItemKind.FOLDER)
+
+    with pytest.raises(FileBrowserError, match="当前目录已被其他设备设为同步盘"):
+        service.copy_items([folder], "folder-2")
+
+
 def test_file_browser_service_moves_many_items_in_one_request() -> None:
     client = FakeClient()
     service = FileBrowserService(client)  # type: ignore[arg-type]
@@ -359,178 +592,6 @@ def test_resolve_directory_path_rejects_empty_id() -> None:
 
     with pytest.raises(ValueError, match="directory_id"):
         service.resolve_directory_path("")
-
-
-def test_file_browser_service_downloads_file_to_local_path(tmp_path: Path) -> None:
-    requests: list[str] = []
-    content = b"download-content"
-
-    def handler(request: httpx.Request) -> httpx.Response:
-        requests.append(str(request.url))
-        if request.method == "HEAD":
-            return httpx.Response(200, headers={"Content-Length": str(len(content))})
-        _, range_value = request.headers["Range"].split("=", 1)
-        start_text, end_text = range_value.split("-", 1)
-        start, end = int(start_text), int(end_text)
-        return httpx.Response(
-            206,
-            content=content[start : end + 1],
-            headers={"Content-Range": f"bytes {start}-{end}/{len(content)}"},
-        )
-
-    client = FakeClient()
-    service = FileBrowserService(  # type: ignore[arg-type]
-        client,
-        http_client=httpx.Client(transport=httpx.MockTransport(handler)),
-    )
-    item = WopanItem(
-        item_id="file-1",
-        name="report.txt",
-        kind=WopanItemKind.FILE,
-        download_id="fid-1",
-    )
-    progress: list[tuple[int, int | None]] = []
-    local_path = tmp_path / "report.txt"
-
-    service.download_file(
-        item,
-        local_path,
-        lambda bytes_read, total_bytes: progress.append((bytes_read, total_bytes)),
-    )
-
-    assert client.downloaded_item_ids == ["fid-1"]
-    # 统一 Range 路径：HEAD 探测一次 + 单 Range GET 一次
-    assert requests.count("https://download.example.test/file") == 2
-    assert local_path.read_bytes() == content
-    # 统一 Range 路径进度：校验后初始 0 进度 + 分片 chunk 完成 + 合并完成
-    assert progress == [(0, 16), (16, 16), (16, 16)]
-    assert not local_path.with_name("report.txt.part").exists()
-
-
-@pytest.mark.parametrize(
-    ("sha256", "expected"),
-    [("abc123def", "abc123def"), (None, None)],
-    ids=["with-sha256", "without-sha256"],
-)
-def test_file_browser_service_passes_expected_sha256_to_downloader(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-    sha256: str | None,
-    expected: str | None,
-) -> None:
-    captured: dict[str, object] = {}
-
-    def fake_download_url(http_client, url, local_path, **kwargs):
-        captured.update(kwargs)
-        return DownloadResult(status="已完成", task_id=kwargs["task_id"], local_path=local_path)
-
-    monkeypatch.setattr("openwopan.app.file_browser.download_url", fake_download_url)
-    service = FileBrowserService(FakeClient())  # type: ignore[arg-type]
-    item = WopanItem(
-        item_id="file-1",
-        name="report.bin",
-        kind=WopanItemKind.FILE,
-        download_id="fid-1",
-        sha256=sha256,
-    )
-    local_path = tmp_path / "report.bin"
-
-    result = service.download_file(item, local_path)
-
-    assert result.status == "已完成"
-    assert captured["expected_sha256"] == expected
-    assert captured["download_id"] == "fid-1"
-
-
-def test_file_browser_service_downloads_file_with_ranges(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    monkeypatch.setattr("openwopan.tasks.download.BYTES_PER_MB", 4)
-    content = b"abcdefghijklmnopq"
-    requested_ranges: list[str | None] = []
-
-    def handler(request: httpx.Request) -> httpx.Response:
-        if request.method == "HEAD":
-            return httpx.Response(200, headers={"Content-Length": str(len(content))})
-        range_header = request.headers.get("Range")
-        requested_ranges.append(range_header)
-        assert range_header is not None
-        _, range_value = range_header.split("=", 1)
-        start_text, end_text = range_value.split("-", 1)
-        start = int(start_text)
-        end = int(end_text)
-        body = content[start : end + 1]
-        return httpx.Response(
-            206,
-            content=body,
-            headers={
-                "Content-Length": str(len(body)),
-                "Content-Range": f"bytes {start}-{end}/{len(content)}",
-            },
-        )
-
-    service = FileBrowserService(  # type: ignore[arg-type]
-        FakeClient(),
-        http_client=httpx.Client(transport=httpx.MockTransport(handler)),
-        settings=AppSettings(
-            max_download_threads=2,
-            download_part_mode="fixed",
-            download_part_size_mb=4,
-        ),
-    )
-    item = WopanItem(
-        item_id="file-1",
-        name="report.bin",
-        kind=WopanItemKind.FILE,
-        download_id="fid-1",
-    )
-    local_path = tmp_path / "report.bin"
-
-    service.download_file(item, local_path)
-
-    assert local_path.read_bytes() == content
-    assert requested_ranges == ["bytes=0-15", "bytes=16-16"]
-
-
-def test_file_browser_service_fails_when_range_is_unsupported(
-    tmp_path: Path,
-) -> None:
-    """R7：服务端忽略 Range 时明确失败，不再退回单流下载。"""
-    content = b"abcdefghijklmnopq"
-    requests: list[tuple[str, str | None]] = []
-
-    def handler(request: httpx.Request) -> httpx.Response:
-        requests.append((request.method, request.headers.get("Range")))
-        if request.method == "HEAD":
-            return httpx.Response(200, headers={"Content-Length": str(len(content))})
-        return httpx.Response(200, content=content)
-
-    service = FileBrowserService(  # type: ignore[arg-type]
-        FakeClient(),
-        http_client=httpx.Client(transport=httpx.MockTransport(handler)),
-        settings=AppSettings(
-            max_download_threads=2,
-            download_part_mode="fixed",
-            download_part_size_mb=4,
-        ),
-        download_store=DownloadTaskStore(tmp_path / "store"),
-    )
-    item = WopanItem(
-        item_id="file-1",
-        name="report.bin",
-        kind=WopanItemKind.FILE,
-        download_id="fid-1",
-    )
-    local_path = tmp_path / "report.bin"
-
-    with pytest.raises(FileBrowserError, match="服务器不支持断点续传下载"):
-        service.download_file(item, local_path)
-
-    assert not local_path.exists()
-    assert requests[0] == ("HEAD", None)
-    assert any(method == "GET" and range_header is not None for method, range_header in requests)
-    assert not any(method == "GET" and range_header is None for method, range_header in requests)
 
 
 def test_file_browser_service_uploads_file_to_parent(tmp_path: Path) -> None:
@@ -828,11 +889,17 @@ def test_file_browser_service_maps_recycle_protocol_errors() -> None:
 def test_file_browser_service_rejects_invalid_downloads(
     tmp_path: Path, kind: WopanItemKind, download_id: str | None, match: str
 ) -> None:
-    service = FileBrowserService(FakeClient())  # type: ignore[arg-type]
+    service = FileBrowserService(  # type: ignore[arg-type]
+        FakeClient(),
+        settings=AppSettings(enable_quick_transfer=False),
+        download_scheduler=DownloadScheduler(max_concurrent_downloads=1),
+    )
     item = WopanItem(item_id="item-1", name="item", kind=kind, download_id=download_id)
-
-    with pytest.raises(FileBrowserError, match=match):
-        service.download_file(item, tmp_path / "item")
+    try:
+        with pytest.raises(FileBrowserError, match=match):
+            service.submit_download(item, tmp_path / "item")
+    finally:
+        service.close_downloads()
 
 
 @pytest.mark.parametrize(
@@ -864,8 +931,9 @@ def test_file_browser_service_removes_partial_file_on_download_failure(tmp_path:
     service = FileBrowserService(  # type: ignore[arg-type]
         FakeClient(),
         http_client=httpx.Client(transport=httpx.MockTransport(handler)),
-        settings=AppSettings(retry_max_attempts=0),
+        settings=AppSettings(retry_max_attempts=0, enable_quick_transfer=False),
         download_store=store,
+        download_scheduler=DownloadScheduler(max_concurrent_downloads=1),
     )
     item = WopanItem(
         item_id="file-1",
@@ -874,14 +942,23 @@ def test_file_browser_service_removes_partial_file_on_download_failure(tmp_path:
         download_id="fid-1",
     )
     local_path = tmp_path / "report.txt"
+    try:
+        task_id = service.submit_download(item, local_path)
 
-    with pytest.raises(FileBrowserError, match="分片下载失败"):
-        service.download_file(item, local_path)
+        deadline = time.monotonic() + 5
+        state = None
+        while time.monotonic() < deadline:
+            state = store.load(task_id)
+            if state is not None and state.status == "失败":
+                break
+            time.sleep(0.01)
+    finally:
+        service.close_downloads()
 
+    assert state is not None and state.status == "失败"
     assert not local_path.exists()
     assert not local_path.with_name("report.txt.part").exists()
-    state = store.load(make_download_task_id("fid-1", local_path))
-    assert state is not None and state.status == "失败"
+    assert store.load(make_download_task_id("fid-1", local_path)) is not None
 
 
 def test_file_browser_service_maps_login_expiry() -> None:
@@ -931,7 +1008,9 @@ def test_file_browser_service_refreshes_expired_download_url(
     service = FileBrowserService(  # type: ignore[arg-type]
         RefreshingClient(),
         http_client=httpx.Client(transport=httpx.MockTransport(handler)),
+        settings=AppSettings(enable_quick_transfer=False),
         download_store=DownloadTaskStore(tmp_path / "store"),
+        download_scheduler=DownloadScheduler(max_concurrent_downloads=1),
     )
     item = WopanItem(
         item_id="file-1",
@@ -939,12 +1018,22 @@ def test_file_browser_service_refreshes_expired_download_url(
         kind=WopanItemKind.FILE,
         download_id="fid-1",
     )
+    local_path = tmp_path / "report.txt"
+    events: list[object] = []
+    service.set_download_event_callback(events.append)
+    try:
+        service.submit_download(item, local_path)
+        deadline = time.monotonic() + 5
+        while time.monotonic() < deadline:
+            if any(getattr(event, "status", "") == "已完成" for event in events):
+                break
+            time.sleep(0.01)
+    finally:
+        service.close_downloads()
 
-    result = service.download_file(item, tmp_path / "report.txt")
-
-    assert result.status == "已完成"
+    assert any(getattr(event, "status", "") == "已完成" for event in events)
     assert info_calls == ["fid-1", "fid-1"]
-    assert (tmp_path / "report.txt").read_bytes() == content
+    assert local_path.read_bytes() == content
     assert any(url.endswith("/fresh") for url in get_calls)
 
 
@@ -983,16 +1072,22 @@ def _http_status_error(status: int) -> httpx.HTTPStatusError:
 
 
 def test_file_browser_service_rejects_empty_download_path() -> None:
-    service = FileBrowserService(FakeClient())  # type: ignore[arg-type]
+    service = FileBrowserService(  # type: ignore[arg-type]
+        FakeClient(),
+        settings=AppSettings(enable_quick_transfer=False),
+        download_scheduler=DownloadScheduler(max_concurrent_downloads=1),
+    )
     item = WopanItem(
         item_id="file-1",
         name="report.txt",
         kind=WopanItemKind.FILE,
         download_id="fid-1",
     )
-
-    with pytest.raises(FileBrowserError, match="保存路径不能为空"):
-        service.download_file(item, Path(""))
+    try:
+        with pytest.raises(FileBrowserError, match="保存路径不能为空"):
+            service.submit_download(item, Path(""))
+    finally:
+        service.close_downloads()
 
 
 def test_file_browser_service_rejects_empty_upload_parent(tmp_path: Path) -> None:
@@ -2285,110 +2380,6 @@ def test_service_upload_without_store_keeps_legacy_behavior(tmp_path: Path) -> N
     assert service.recover_uploads() == ()
 
 
-class LegacyKeywordUploadClient(FakeClient):
-    """Backend without the resume keyword."""
-
-    def __init__(self) -> None:
-        super().__init__()
-        self.received: list[dict[str, object]] = []
-
-    def upload_file(
-        self,
-        parent_id: str,
-        local_path: Path,
-        *,
-        upload_name: str | None = None,
-        progress_callback=None,  # type: ignore[no-untyped-def]
-        cancel_requested=None,  # type: ignore[no-untyped-def]
-    ) -> WopanItem:
-        self.received.append(
-            {
-                "upload_name": upload_name,
-                "progress_callback": progress_callback,
-                "cancel_requested": cancel_requested,
-            }
-        )
-        return WopanItem(
-            item_id="legacy-file",
-            name=local_path.name,
-            kind=WopanItemKind.FILE,
-            parent_id=parent_id,
-            download_id="legacy-fid",
-            size=local_path.stat().st_size,
-        )
-
-
-class OlderUploadClient(LegacyKeywordUploadClient):
-    """Backend without the cancel_requested keyword either."""
-
-    def upload_file(  # type: ignore[override]
-        self,
-        parent_id: str,
-        local_path: Path,
-        *,
-        upload_name: str | None = None,
-        progress_callback=None,  # type: ignore[no-untyped-def]
-    ) -> WopanItem:
-        self.received.append({"upload_name": upload_name, "progress_callback": progress_callback})
-        return WopanItem(
-            item_id="older-file",
-            name=local_path.name,
-            kind=WopanItemKind.FILE,
-            parent_id=parent_id,
-            download_id="older-fid",
-            size=local_path.stat().st_size,
-        )
-
-
-class OldestUploadClient(FakeClient):
-    """Backend accepting only the historical keywords."""
-
-    def __init__(self) -> None:
-        super().__init__()
-        self.received: list[dict[str, object]] = []
-
-    def upload_file(
-        self,
-        parent_id: str,
-        local_path: Path,
-        *,
-        upload_part_size_mb: int = 5,
-        max_upload_threads: int = 16,
-        retry_max_attempts: int = 3,
-        upload_name: str | None = None,
-    ) -> WopanItem:
-        self.received.append({"upload_name": upload_name})
-        return WopanItem(
-            item_id="oldest-file",
-            name=local_path.name,
-            kind=WopanItemKind.FILE,
-            parent_id=parent_id,
-            download_id="oldest-fid",
-            size=local_path.stat().st_size,
-        )
-
-
-def test_service_upload_degrades_kwargs_for_older_backends(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """resume/cancel_requested/progress_callback 逐级降级重试。"""
-    monkeypatch.setattr("openwopan.wopan.client.BYTES_PER_MB", 1)
-    client = OldestUploadClient()
-    service, _resolved, _store = _resume_service(tmp_path, client=client)
-    service._upload_store = UploadTaskStore(tmp_path / "uploads2")
-    local_path = _three_part_file(tmp_path)
-
-    item = service.upload_file(
-        "folder-1",
-        local_path,
-        progress_callback=lambda done, total: None,
-        cancel_requested=lambda: False,
-    )
-
-    assert item.item_id == "oldest-file"
-    assert client.received[-1] == {"upload_name": None}
-
-
 class VolatileStore(UploadTaskStore):
     """Store whose update always loses the race against a concurrent delete."""
 
@@ -2458,40 +2449,6 @@ def test_service_upload_maps_stat_failure(tmp_path: Path, monkeypatch: pytest.Mo
 
     with pytest.raises(FileBrowserError, match="无法读取本地文件"):
         service.upload_file("folder-1", local_path)
-
-
-class BareUploadClient(FakeClient):
-    """Backend accepting nothing beyond the positional arguments."""
-
-    def upload_file(self, parent_id: str, local_path: Path) -> WopanItem:
-        return WopanItem(
-            item_id="bare-file",
-            name=local_path.name,
-            kind=WopanItemKind.FILE,
-            parent_id=parent_id,
-            download_id="bare-fid",
-            size=local_path.stat().st_size,
-        )
-
-
-def test_service_upload_reraises_type_error_without_droppable_kwargs(
-    tmp_path: Path,
-) -> None:
-    client = BareUploadClient()
-    service, _resolved, store = _resume_service(tmp_path, client=client)
-    local_path = _three_part_file(tmp_path)
-
-    with pytest.raises(TypeError):
-        service.upload_file(
-            "folder-1",
-            local_path,
-            progress_callback=lambda done, total: None,
-        )
-
-    task_id = make_upload_task_id("folder-1", local_path, None)
-    state = _state(store, task_id)
-    assert state is not None
-    assert state.status == "失败"
 
 
 def test_service_recovered_record_carries_upload_name_for_retry_key(
@@ -2597,3 +2554,888 @@ def test_discard_upload_sessions_without_store_is_noop() -> None:
     service.discard_upload_sessions(["task-a"])
 
     assert service.recover_uploads() == ()
+
+
+# ---------------------------------------------------------------------------
+# Coverage for T04 upload-engine adapters and recoverable pre-existing guards
+# ---------------------------------------------------------------------------
+
+
+def test_upload_engine_adapter_callback_and_unknown_paths(tmp_path: Path) -> None:
+    """T04 API: callback setters, unknown-id pause/resume/cancel/remove/discard."""
+    service = _resume_service(tmp_path)[0]
+    try:
+        received: list[object] = []
+        service.set_upload_event_callback(received.append)
+        service.set_download_event_callback(None)
+        local_path = tmp_path / "adapter.bin"
+        local_path.write_bytes(b"data")
+        task_id = service.submit_upload("folder-1", local_path, "adapter.bin")
+        deadline = time.monotonic() + 5
+        while time.monotonic() < deadline:
+            if any(
+                record.task_id == task_id and record.status == "已完成"
+                for record in service.upload_records()
+            ):
+                break
+            time.sleep(0.01)
+        assert any(getattr(event, "status", "") == "已完成" for event in received)
+        assert service.pause_upload("missing") is False
+        assert service.resume_upload("missing") is False
+        assert service.cancel_upload("missing") is False
+        assert service.discard_upload_task("missing") is False
+        assert service.remove_upload_task("missing") is True
+    finally:
+        service.close_downloads()
+        service.close_uploads()
+
+
+def test_cancel_upload_deletes_persisted_session_without_store(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """cancel(cleanup) on a paused restored row drops its session even if idle."""
+    store = UploadTaskStore(tmp_path / "uploads")
+    local_path = tmp_path / "paused.bin"
+    local_path.write_bytes(b"data")
+    store.save(
+        UploadTaskState(
+            task_id="paused-task",
+            file_name="paused.bin",
+            local_path=local_path,
+            parent_id="folder-1",
+            upload_name=None,
+            file_size=4,
+            file_mtime=local_path.stat().st_mtime,
+            part_size=5 * 1024 * 1024,
+            total_parts=1,
+            unique_id="u1",
+            batch_no="b1",
+            status="已暂停",
+        )
+    )
+    service = FileBrowserService(
+        FakeClient(),  # type: ignore[arg-type]
+        settings=AppSettings(enable_quick_transfer=False),
+        upload_store=store,
+    )
+    try:
+        assert service.recover_uploads() != ()
+        assert service.cancel_upload("paused-task", cleanup=True) is True
+        assert store.load("paused-task") is None
+    finally:
+        service.close_downloads()
+        service.close_uploads()
+
+
+def test_recover_downloads_marks_missing_id_and_failed_lookup(tmp_path: Path) -> None:
+    """Pre-existing download recovery guards stay covered after the refactor."""
+    store = DownloadTaskStore(tmp_path / "downloads")
+    store.save(
+        DownloadTaskState(
+            task_id="no-id",
+            file_name="no-id.bin",
+            save_path=tmp_path / "no-id.bin",
+            status="已暂停",
+            download_id=None,
+        )
+    )
+    store.save(
+        DownloadTaskState(
+            task_id="bad-lookup",
+            file_name="bad.bin",
+            save_path=tmp_path / "bad.bin",
+            status="已暂停",
+            download_id="missing-fid",
+        )
+    )
+
+    class _LookupFails(FakeClient):
+        def get_download_info(self, item_id: str) -> DownloadInfo:
+            raise WopanBusinessError("9999", "gone")
+
+    service = FileBrowserService(
+        _LookupFails(),  # type: ignore[arg-type]
+        settings=AppSettings(enable_quick_transfer=False),
+        download_store=store,
+    )
+    try:
+        records = service.recover_downloads()
+        by_id = {record.task_id: record for record in records}
+        assert by_id["no-id"].status == "失败"
+        assert by_id["no-id"].error == "文件缺少下载标识，请刷新后重试"
+        assert by_id["bad-lookup"].status == "失败"
+        assert "[9999] gone" in by_id["bad-lookup"].error
+    finally:
+        service.close_downloads()
+
+
+def test_copy_item_delegates_to_batch(tmp_path: Path) -> None:
+    client = FakeClient()
+    service = FileBrowserService(client)  # type: ignore[arg-type]
+    item = WopanItem(item_id="file-1", name="a.txt", kind=WopanItemKind.FILE)
+
+    service.copy_item(item, "folder-2")
+
+    assert client.copied_items == [("file-1", WopanItemKind.FILE, "folder-2")]
+
+
+def test_restart_rejected_session_cancel_and_failure_paths(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Restart-session retry handles cancel (preserve/delete) and failure."""
+    monkeypatch.setattr("openwopan.wopan.client.BYTES_PER_MB", 1)
+
+    class _RejectThenCancelClient(ResumeAwareUploadClient):
+        def __init__(self) -> None:
+            super().__init__()
+            self.reject = False
+            self.cancel_second = False
+            self.fail_second = False
+            self._request = httpx.Request("POST", "https://upload.example/x")
+            self._response = httpx.Response(500, request=self._request)
+
+        def upload_file(self, parent_id: str, local_path: Path, **kwargs: object) -> WopanItem:
+            resume = kwargs.get("resume")
+            if self.reject and isinstance(resume, UploadResumeContext) and resume.completed_indexes:
+                self.reject = False
+                self.upload_kwargs.append(kwargs)
+                raise httpx.HTTPStatusError(
+                    "Server Error", request=self._request, response=self._response
+                )
+            if self.cancel_second:
+                raise WopanUploadCancelledError("cancelled")
+            if self.fail_second:
+                raise WopanBusinessError("9999", "still broken")
+            return super().upload_file(parent_id, local_path, **kwargs)
+
+    client = _RejectThenCancelClient()
+    service, client, store = _resume_service(tmp_path, client=client)
+    local_path = tmp_path / "report.bin"
+    local_path.write_bytes(b"012345678901234")
+    client.part_results = [(1, "fid-1")]
+    client.upload_failure = WopanBusinessError("9999", "busy")
+    with pytest.raises(FileBrowserError):
+        service.upload_file("folder-1", local_path)
+
+    task_id = make_upload_task_id("folder-1", local_path, None)
+
+    def abandon_cancel() -> bool:
+        return False
+
+    abandon_cancel.preserve_session = True  # type: ignore[attr-defined]
+    client.upload_failure = None
+    client.reject = True
+    client.cancel_second = True
+    with pytest.raises(FileBrowserUploadCancelledError):
+        service.upload_file("folder-1", local_path, cancel_requested=abandon_cancel)
+    state = _state(store, task_id)
+    assert state is not None and state.status == "已暂停"
+
+    client.cancel_second = False
+    client.reject = True
+    client.fail_second = True
+    with pytest.raises(FileBrowserError, match="still broken"):
+        service.upload_file("folder-1", local_path, cancel_requested=lambda: False)
+    state = _state(store, task_id)
+    assert state is not None and state.status == "失败"
+
+
+def test_cancel_preserve_session_keyerror_is_swallowed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A concurrently deleted session leaves nothing to preserve."""
+    monkeypatch.setattr("openwopan.wopan.client.BYTES_PER_MB", 1)
+    client = ResumeAwareUploadClient()
+    client.upload_failure = WopanUploadCancelledError("cancelled")
+    store = VolatileStore(tmp_path / "uploads")
+    service = FileBrowserService(
+        client,  # type: ignore[arg-type]
+        settings=AppSettings(upload_part_size_mb=5),
+        upload_store=store,
+    )
+    local_path = _three_part_file(tmp_path)
+
+    def abandon_cancel() -> bool:
+        return False
+
+    abandon_cancel.preserve_session = True  # type: ignore[attr-defined]
+    with pytest.raises(FileBrowserUploadCancelledError):
+        service.upload_file("folder-1", local_path, cancel_requested=abandon_cancel)
+
+
+def test_prepare_folder_upload_cancelled_inside_tree_walk(
+    tmp_path: Path,
+) -> None:
+    """Each cancel checkpoint inside the walk aborts before the next create."""
+    local_root = _make_local_tree(tmp_path)
+
+    # (a) cancel after the root listing, before the first subfolder create.
+    client = FolderUploadFakeClient()
+    calls = {"count": 0}
+
+    def cancel_after_first_check() -> bool:
+        calls["count"] += 1
+        return calls["count"] >= 3
+
+    with pytest.raises(FileBrowserUploadCancelledError):
+        FileBrowserService(client).prepare_folder_upload(  # type: ignore[arg-type]
+            "0", local_root, cancel_requested=cancel_after_first_check
+        )
+
+    # (b) cancel between subfolder create and file upload checkpoints: stop
+    # after every folder was created but before any file is planned.
+    client_b = FolderUploadFakeClient()
+    created = {"count": 0}
+    original_create = client_b.create_folder
+
+    def counting_create(
+        parent_id: str, name: str, *, reuse_existing: bool = False
+    ) -> WopanItem:
+        created["count"] += 1
+        return original_create(parent_id, name, reuse_existing=reuse_existing)
+
+    client_b.create_folder = counting_create  # type: ignore[method-assign]
+    checks = {"count": 0}
+
+    def cancel_after_all_folders() -> bool:
+        checks["count"] += 1
+        return created["count"] >= 3 and checks["count"] >= 8
+
+    with pytest.raises(FileBrowserUploadCancelledError):
+        FileBrowserService(client_b).prepare_folder_upload(  # type: ignore[arg-type]
+            "0", local_root, cancel_requested=cancel_after_all_folders
+        )
+    assert created["count"] == 3
+
+
+def test_prepare_folder_upload_rejects_conflicting_subfolder_and_file_with_explicit_root(
+    tmp_path: Path,
+) -> None:
+    """Explicit root_name turns name collisions in the tree into hard errors."""
+    client = FolderUploadFakeClient()
+    client.existing_names["dir-1"] = {"相册"}
+    service = FileBrowserService(client)  # type: ignore[arg-type]
+    local_root = _make_local_tree(tmp_path)
+
+    with pytest.raises(FileBrowserError, match="上传目标已存在"):
+        service.prepare_folder_upload("0", local_root, root_name="photos")
+    assert client.created_folders == [("0", "photos")]
+
+    client_file = FolderUploadFakeClient()
+    client_file.existing_names["dir-1"] = {"top.txt"}
+    client_file.existing_names["dir-2"] = set()
+    with pytest.raises(FileBrowserError, match="上传目标已存在"):
+        FileBrowserService(client_file).prepare_folder_upload(  # type: ignore[arg-type]
+            "0", local_root, root_name="photos"
+        )
+
+
+def test_prepare_folder_upload_rejects_blank_root_name(tmp_path: Path) -> None:
+    """An explicitly empty root name is rejected before any cloud create."""
+    client = FolderUploadFakeClient()
+    service = FileBrowserService(client)  # type: ignore[arg-type]
+
+    with pytest.raises(FileBrowserError, match="上传文件夹名称不能为空"):
+        service.prepare_folder_upload("0", _make_local_tree(tmp_path), root_name="")
+    assert client.created_folders == []
+
+
+def test_recover_uploads_skips_unknown_task_after_concurrent_delete(
+    tmp_path: Path,
+) -> None:
+    """Recovery tolerates a session deleted between load_all and update."""
+    store = UploadTaskStore(root_path=tmp_path / "uploads")
+    local_path = tmp_path / "kept.bin"
+    local_path.write_bytes(b"data")
+    store.save(
+        UploadTaskState(
+            task_id="racing-task",
+            file_name="kept.bin",
+            local_path=local_path,
+            parent_id="folder-1",
+            upload_name=None,
+            file_size=4,
+            file_mtime=local_path.stat().st_mtime,
+            part_size=5 * 1024 * 1024,
+            total_parts=1,
+            unique_id="u1",
+            batch_no="b1",
+            status="进行中",
+        )
+    )
+    service = FileBrowserService(
+        FakeClient(),  # type: ignore[arg-type]
+        settings=AppSettings(enable_quick_transfer=False),
+        upload_store=store,
+    )
+    original_update = store.update
+
+    def update_then_delete(task_id: str, change: object) -> object:
+        store.delete(task_id)
+        return original_update(task_id, change)  # type: ignore[arg-type,return-value]
+
+    store.update = update_then_delete  # type: ignore[method-assign]
+    try:
+        assert service.recover_uploads() == ()
+    finally:
+        service.close_downloads()
+        service.close_uploads()
+
+
+def test_submit_download_duplicate_id_falls_back_to_unique(tmp_path: Path) -> None:
+    """A persisted record with the derived id makes submit pick a new id."""
+    from openwopan.tasks.scheduler import DownloadScheduler
+
+    client = FakeClient()
+    store = DownloadTaskStore(tmp_path / "downloads")
+    item = WopanItem(
+        item_id="file-1",
+        name="report.txt",
+        kind=WopanItemKind.FILE,
+        download_id="fid-1",
+    )
+    target = tmp_path / "report.txt"
+    derived = make_download_task_id("fid-1", target)
+    store.save(
+        DownloadTaskState(
+            task_id=derived,
+            file_name="report.txt",
+            save_path=target,
+            status="已暂停",
+            download_id="fid-1",
+        )
+    )
+    scheduler = DownloadScheduler(max_concurrent_downloads=1)
+    service = FileBrowserService(
+        client,  # type: ignore[arg-type]
+        settings=AppSettings(enable_quick_transfer=False),
+        download_store=store,
+        download_scheduler=scheduler,
+    )
+    try:
+        task_id = service.submit_download(item, target)
+        assert task_id != derived
+        assert task_id.startswith(derived)
+    finally:
+        service.close_downloads()
+
+
+def test_submit_download_rejects_when_scheduler_already_has_task(tmp_path: Path) -> None:
+    """Both submit attempts colliding raises the UI-facing duplicate error."""
+    from openwopan.tasks.scheduler import DownloadScheduler
+
+    client = FakeClient()
+    scheduler = DownloadScheduler(max_concurrent_downloads=1)
+
+    def always_duplicate(*_args: object, **_kwargs: object) -> str:
+        raise ValueError("duplicate")
+
+    scheduler.submit = always_duplicate  # type: ignore[method-assign]
+    service = FileBrowserService(
+        client,  # type: ignore[arg-type]
+        settings=AppSettings(enable_quick_transfer=False),
+        download_scheduler=scheduler,
+    )
+    item = WopanItem(
+        item_id="file-1",
+        name="report.txt",
+        kind=WopanItemKind.FILE,
+        download_id="fid-1",
+    )
+    try:
+        with pytest.raises(FileBrowserError, match="下载任务已存在"):
+            service.submit_download(item, tmp_path / "report.txt")
+    finally:
+        service.close_downloads()
+
+
+def test_remove_executing_upload_waits_successfully_within_timeout(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The wait-success arc: worker observes cancel and exits in time."""
+    from openwopan.tasks.upload_engine import UploadEngine
+
+    def cooperative(spec: object, control: object, progress: object) -> WopanItem:
+        deadline = time.monotonic() + 5
+        while time.monotonic() < deadline:
+            if control.stop_result() is not None:  # type: ignore[attr-defined]
+                raise RuntimeError("stopped")
+            time.sleep(0.005)
+        return WopanItem(item_id="x", name="x", kind=WopanItemKind.FILE)
+
+    service = FileBrowserService(
+        FakeClient(),  # type: ignore[arg-type]
+        settings=AppSettings(enable_quick_transfer=False),
+        upload_engine=UploadEngine(execute=cooperative, max_concurrent_uploads=1),
+    )
+    local_path = tmp_path / "coop.bin"
+    local_path.write_bytes(b"x")
+    try:
+        task_id = service.submit_upload("0", local_path, "coop.bin")
+        deadline = time.monotonic() + 5
+        while time.monotonic() < deadline:
+            if any(r.task_id == task_id and r.status == "上传中" for r in service.upload_records()):
+                break
+            time.sleep(0.01)
+        assert service.remove_upload_task(task_id, timeout=2.0) is True
+    finally:
+        service.close_uploads()
+
+
+def test_cancel_terminal_upload_still_clears_session(tmp_path: Path) -> None:
+    """cancel(cleanup) on a terminal task is a no-op that still drops the session."""
+    from openwopan.tasks.upload_engine import UploadEngine
+
+    store = UploadTaskStore(tmp_path / "uploads")
+    local_path = tmp_path / "done.bin"
+    local_path.write_bytes(b"data")
+    service = FileBrowserService(
+        FakeClient(),  # type: ignore[arg-type]
+        settings=AppSettings(enable_quick_transfer=False),
+        upload_store=store,
+        upload_engine=UploadEngine(
+            execute=lambda spec, control, progress: WopanItem(
+                item_id="x", name="done.bin", kind=WopanItemKind.FILE
+            ),
+            max_concurrent_uploads=1,
+        ),
+    )
+    try:
+        task_id = service.submit_upload("0", local_path, "done.bin")
+        deadline = time.monotonic() + 5
+        while time.monotonic() < deadline:
+            if any(r.task_id == task_id and r.status == "已完成" for r in service.upload_records()):
+                break
+            time.sleep(0.01)
+        # The session id is derived from the target; a stale copy must go too.
+        derived = make_upload_task_id("0", local_path, "done.bin")
+        store.save(
+            UploadTaskState(
+                task_id=derived,
+                file_name="done.bin",
+                local_path=local_path,
+                parent_id="0",
+                upload_name="done.bin",
+                file_size=4,
+                file_mtime=local_path.stat().st_mtime,
+                part_size=5 * 1024 * 1024,
+                total_parts=1,
+                unique_id="u1",
+                batch_no="b1",
+                status="已暂停",
+            )
+        )
+        assert service.cancel_upload(task_id, cleanup=True) is False
+        assert store.load(derived) is None
+    finally:
+        service.close_uploads()
+
+
+def test_recover_downloads_skips_terminal_states(tmp_path: Path) -> None:
+    store = DownloadTaskStore(tmp_path / "downloads")
+    for task_id, status in (("done", "已完成"), ("cancelled", "已取消")):
+        store.save(
+            DownloadTaskState(
+                task_id=task_id,
+                file_name=f"{task_id}.bin",
+                save_path=tmp_path / f"{task_id}.bin",
+                status=status,
+                download_id=f"fid-{task_id}",
+            )
+        )
+    service = FileBrowserService(
+        FakeClient(),  # type: ignore[arg-type]
+        settings=AppSettings(enable_quick_transfer=False),
+        download_store=store,
+    )
+    try:
+        # Terminal rows are not requeued; recover_downloads returns the same
+        # persisted record list (display contract), with no scheduler tasks.
+        records = service.recover_downloads()
+        assert {record.task_id for record in records} == {"done", "cancelled"}
+        scheduler = service._download_scheduler  # type: ignore[attr-defined]
+        assert scheduler.active_task_ids() == ()
+    finally:
+        service.close_downloads()
+
+
+def test_download_task_refresh_url_callback_resolves(tmp_path: Path) -> None:
+    """The refresh-url closure built for a queued task returns a fresh URL."""
+    from openwopan.tasks.scheduler import DownloadScheduler
+
+    client = FakeClient()
+    scheduler = DownloadScheduler(max_concurrent_downloads=1)
+    captured: list[object] = []
+
+    def capture(task: object, control: object, callbacks: object) -> object:
+        captured.append(task)
+        from openwopan.tasks.download import DownloadResult
+
+        return DownloadResult(
+            status="已完成", task_id=task.task_id, local_path=task.local_path  # type: ignore[attr-defined]
+        )
+
+    scheduler._executor = capture  # type: ignore[attr-defined]
+    service = FileBrowserService(
+        client,  # type: ignore[arg-type]
+        settings=AppSettings(enable_quick_transfer=False),
+        download_scheduler=scheduler,
+    )
+    try:
+        service.submit_download(
+            WopanItem(
+                item_id="f1", name="r.txt", kind=WopanItemKind.FILE, download_id="fid-r"
+            ),
+            tmp_path / "r.txt",
+        )
+        deadline = time.monotonic() + 5
+        while time.monotonic() < deadline and not captured:
+            time.sleep(0.01)
+        task = captured[0]
+        assert task.refresh_url() == "https://download.example.test/file"  # type: ignore[attr-defined]
+    finally:
+        service.close_downloads()
+
+
+@pytest.mark.parametrize(
+    ("item", "path", "match"),
+    [
+        (
+            WopanItem(item_id="f1", name="a.bin", kind=WopanItemKind.FILE, download_id=None),
+            "empty",
+            "保存路径不能为空",
+        ),
+        (
+            WopanItem(item_id="f1", name="a.bin", kind=WopanItemKind.FILE, download_id=None),
+            "named",
+            "文件缺少下载标识",
+        ),
+    ],
+)
+def test_submit_download_validations(
+    tmp_path: Path, item: WopanItem, path: str, match: str
+) -> None:
+    service = FileBrowserService(
+        FakeClient(),  # type: ignore[arg-type]
+        settings=AppSettings(enable_quick_transfer=False),
+        download_scheduler=DownloadScheduler(max_concurrent_downloads=1),
+    )
+    target = Path("") if path == "empty" else tmp_path / "a.bin"
+    try:
+        with pytest.raises(FileBrowserError, match=match):
+            service.submit_download(item, target)
+    finally:
+        service.close_downloads()
+
+
+def test_should_restart_rejected_session_returns_false_without_5xx(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A non-5xx resume failure never triggers the full re-upload path."""
+    monkeypatch.setattr("openwopan.wopan.client.BYTES_PER_MB", 1)
+    client = ResumeAwareUploadClient()
+    client.part_results = [(1, "fid-1")]
+    client.upload_failure = WopanBusinessError("9999", "busy")
+    service, client, store = _resume_service(tmp_path, client=client)
+    local_path = _three_part_file(tmp_path)
+    with pytest.raises(FileBrowserError):
+        service.upload_file("folder-1", local_path)
+
+    client.upload_failure = WopanBusinessError("9999", "still busy")
+    client.part_results = []
+    with pytest.raises(FileBrowserError, match="still busy"):
+        service.upload_file("folder-1", local_path)
+    assert len(client.uploaded_files) == 2  # no extra restart attempt
+
+
+def test_should_restart_rejected_session_false_when_state_deleted(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A 5xx resume whose state was purged mid-flight keeps the normal failure."""
+    monkeypatch.setattr("openwopan.wopan.client.BYTES_PER_MB", 1)
+    client = ResumeAwareUploadClient()
+    service, client, store = _resume_service(tmp_path, client=client)
+    local_path = _three_part_file(tmp_path)
+    client.part_results = [(1, "fid-1")]
+    client.upload_failure = WopanBusinessError("9999", "busy")
+    with pytest.raises(FileBrowserError):
+        service.upload_file("folder-1", local_path)
+
+    task_id = make_upload_task_id("folder-1", local_path, None)
+    request = httpx.Request("POST", "https://upload.example/x")
+    response = httpx.Response(500, request=request)
+    client.part_results = []
+    client.upload_failure = httpx.HTTPStatusError(
+        "Server Error", request=request, response=response
+    )
+    original_load = store.load
+
+    def load_simulating_concurrent_purge(candidate: str):  # type: ignore[no-untyped-def]
+        if candidate == task_id:
+            return None  # another process removed the session mid-flight
+        return original_load(candidate)
+
+    store.load = load_simulating_concurrent_purge  # type: ignore[method-assign]
+    with pytest.raises(FileBrowserError, match="500"):
+        service.upload_file("folder-1", local_path)
+
+
+def test_should_restart_rejected_session_gates(tmp_path: Path) -> None:
+    """Restart gating: only a 5xx-caused failure on a still-matching session."""
+    service, _client, store = _resume_service(tmp_path)
+    local_path = tmp_path / "gate.bin"
+    local_path.write_bytes(b"x")
+    state = _persisted_state(store, local_path)
+    matching = UploadResumeContext(
+        unique_id=state.unique_id,
+        batch_no=state.batch_no,
+        completed_indexes=frozenset(state.completed_indexes),
+        known_fid="",
+    )
+    request = httpx.Request("POST", "https://upload.example/x")
+    server_error = httpx.HTTPStatusError(
+        "Server Error", request=request, response=httpx.Response(500, request=request)
+    )
+    business = FileBrowserError("HTTP 500")
+    business.__cause__ = server_error
+    task_id = state.task_id
+
+    assert service._should_restart_rejected_session(
+        store, task_id, resume=None, error=business
+    ) is False
+    empty = UploadResumeContext(unique_id="u", batch_no="b", completed_indexes=frozenset())
+    assert service._should_restart_rejected_session(
+        store, task_id, resume=empty, error=business
+    ) is False
+    not_five_xx = FileBrowserError("HTTP 404")
+    not_five_xx.__cause__ = httpx.HTTPStatusError(
+        "Not Found", request=request, response=httpx.Response(404, request=request)
+    )
+    assert service._should_restart_rejected_session(
+        store, task_id, resume=matching, error=not_five_xx
+    ) is False
+    assert service._should_restart_rejected_session(
+        store, task_id, resume=matching, error=FileBrowserError("no cause")
+    ) is False
+    assert service._should_restart_rejected_session(
+        store, "missing-task", resume=matching, error=business
+    ) is False
+    assert service._should_restart_rejected_session(
+        store, task_id, resume=matching, error=business
+    ) is True
+
+
+def _persisted_state(store: UploadTaskStore, local_path: Path) -> UploadTaskState:
+    from openwopan.tasks.upload import UploadTaskState as State
+
+    state = State(
+        task_id=make_upload_task_id("folder-1", local_path, None),
+        file_name=local_path.name,
+        local_path=local_path,
+        parent_id="folder-1",
+        upload_name=None,
+        file_size=local_path.stat().st_size,
+        file_mtime=local_path.stat().st_mtime,
+        part_size=5 * 1024 * 1024,
+        total_parts=3,
+        unique_id="u1",
+        batch_no="b1",
+        status="已暂停",
+        completed_indexes=[1],
+    )
+    store.save(state)
+    return state
+
+
+@pytest.mark.parametrize(
+    ("failure", "preserve", "prepare", "expected_status"),
+    [
+        (WopanUploadCancelledError("stop"), True, "present", "已暂停"),
+        (WopanUploadCancelledError("stop"), False, "present", None),
+        (WopanBusinessError("9999", "broken"), False, "present", "失败"),
+    ],
+    ids=["abandon-keeps", "cancel-deletes", "fail-marks"],
+)
+def test_restart_rejected_session_cancel_and_failure_cleanup(
+    tmp_path: Path,
+    failure: Exception,
+    preserve: bool,
+    prepare: str,
+    expected_status: str | None,
+) -> None:
+    """Restart re-upload maps cancel/abandon/failure onto the persisted session."""
+    client = ResumeAwareUploadClient()
+    client.upload_failure = failure
+    service, _client, store = _resume_service(tmp_path, client=client)
+    local_path = tmp_path / "restart.bin"
+    local_path.write_bytes(b"data")
+    state = _persisted_state(store, local_path)
+    if prepare == "deleted":
+        store.delete(state.task_id)
+
+    def cancel_requested() -> bool:
+        return False
+
+    cancel_requested.preserve_session = preserve  # type: ignore[attr-defined]
+
+    with pytest.raises((FileBrowserUploadCancelledError, FileBrowserError)):
+        service._restart_rejected_upload_session(
+            store,
+            state.task_id,
+            parent_id="folder-1",
+            local_path=local_path,
+            upload_name=None,
+            progress_callback=None,
+            cancel_requested=cancel_requested,
+        )
+
+    saved = store.load(state.task_id)
+    if expected_status is None:
+        assert saved is None
+    else:
+        assert saved is not None and saved.status == expected_status
+
+
+def test_restart_rejected_session_success_deletes_session(tmp_path: Path) -> None:
+    client = ResumeAwareUploadClient()
+    service, _client, store = _resume_service(tmp_path, client=client)
+    local_path = tmp_path / "ok.bin"
+    local_path.write_bytes(b"data")
+    state = _persisted_state(store, local_path)
+
+    item = service._restart_rejected_upload_session(
+        store,
+        state.task_id,
+        parent_id="folder-1",
+        local_path=local_path,
+        upload_name=None,
+        progress_callback=None,
+        cancel_requested=None,
+    )
+
+    assert item.item_id == "uploaded-file"
+    assert store.load(state.task_id) is None
+
+
+@pytest.mark.parametrize(
+    ("stop_after", "created"),
+    [(2, 0), (4, 1)],
+    ids=["after-scan", "after-first-subfolder"],
+)
+def test_prepare_folder_upload_cancel_checkpoints(
+    tmp_path: Path, stop_after: int, created: int
+) -> None:
+    """Each cancel checkpoint aborts before creating the next cloud node."""
+    client = FolderUploadFakeClient()
+    service = FileBrowserService(client)  # type: ignore[arg-type]
+    calls = {"count": 0}
+
+    def cancel_requested() -> bool:
+        calls["count"] += 1
+        return calls["count"] >= stop_after
+
+    with pytest.raises(FileBrowserUploadCancelledError, match="上传已取消"):
+        service.prepare_folder_upload(
+            "0", _make_local_tree(tmp_path), cancel_requested=cancel_requested
+        )
+
+    assert len(client.created_folders) == created
+
+
+def test_prepare_folder_upload_cancel_right_before_subfolder_create(
+    tmp_path: Path,
+) -> None:
+    """Cancellation between name resolution and create_folder (line 1279)."""
+    client = FolderUploadFakeClient()
+    service = FileBrowserService(client)  # type: ignore[arg-type]
+    calls = {"count": 0}
+
+    def cancel_requested() -> bool:
+        calls["count"] += 1
+        # Call order: 1 initial, 2 after scan, 3 before root create, 4 at the
+        # subfolder loop start, 5 right before create_folder: stop at the fifth.
+        return calls["count"] >= 5
+
+    with pytest.raises(FileBrowserUploadCancelledError, match="上传已取消"):
+        service.prepare_folder_upload(
+            "0", _make_local_tree(tmp_path), cancel_requested=cancel_requested
+        )
+    assert client.created_folders == [("0", "photos")]
+
+
+def test_prepare_folder_upload_cancel_before_job_build(tmp_path: Path) -> None:
+    """Cancellation after the whole tree walk, before the job is assembled."""
+    client = FolderUploadFakeClient()
+    service = FileBrowserService(client)  # type: ignore[arg-type]
+    calls = {"count": 0}
+
+    def cancel_requested() -> bool:
+        calls["count"] += 1
+        # Two folders x two checks (4-7) and two files (8-9) precede it.
+        return calls["count"] >= 10
+
+    with pytest.raises(FileBrowserUploadCancelledError, match="上传已取消"):
+        service.prepare_folder_upload(
+            "0", _make_local_tree(tmp_path), cancel_requested=cancel_requested
+        )
+
+
+def test_restart_rejected_session_swallows_concurrently_deleted_session(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A session purged during the restart retry has nothing to record."""
+    client = ResumeAwareUploadClient()
+    client.upload_failure = WopanUploadCancelledError("stop")
+    service, _client, store = _resume_service(tmp_path, client=client)
+    local_path = tmp_path / "gone.bin"
+    local_path.write_bytes(b"data")
+    state = _persisted_state(store, local_path)
+
+    def update_missing(task_id: str, change: object) -> object:
+        raise KeyError(task_id)
+
+    def delete_missing(task_id: str) -> None:
+        return None
+
+    monkeypatch.setattr(store, "update", update_missing)
+    monkeypatch.setattr(store, "delete", delete_missing)
+
+    def abandon() -> bool:
+        return False
+
+    abandon.preserve_session = True  # type: ignore[attr-defined]
+    with pytest.raises(FileBrowserUploadCancelledError):
+        service._restart_rejected_upload_session(
+            store,
+            state.task_id,
+            parent_id="folder-1",
+            local_path=local_path,
+            upload_name=None,
+            progress_callback=None,
+            cancel_requested=abandon,
+        )
+
+
+def test_restart_rejected_session_swallows_failure_after_concurrent_delete(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A failure recorded after the session was purged is logged, not raised."""
+    client = ResumeAwareUploadClient()
+    client.upload_failure = WopanBusinessError("9999", "broken")
+    service, _client, store = _resume_service(tmp_path, client=client)
+    local_path = tmp_path / "gone2.bin"
+    local_path.write_bytes(b"data")
+    state = _persisted_state(store, local_path)
+    monkeypatch.setattr(
+        store, "update", lambda task_id, change: (_ for _ in ()).throw(KeyError(task_id))
+    )
+    with pytest.raises(FileBrowserError, match="broken"):
+        service._restart_rejected_upload_session(
+            store,
+            state.task_id,
+            parent_id="folder-1",
+            local_path=local_path,
+            upload_name=None,
+            progress_callback=None,
+            cancel_requested=None,
+        )

@@ -27,12 +27,12 @@ def _static_exec_result(result: object) -> Callable[..., object]:
     return _run
 
 
-def test_application_args_preserves_explicit_args() -> None:
-    assert _application_args(["openwopan", "--flag"]) == ["openwopan", "--flag"]
+def test_application_args_uses_product_name_and_preserves_extra_args() -> None:
+    assert _application_args(["__main__.py", "--flag"]) == ["OpenWoPan", "--flag"]
 
 
 def test_application_args_supplies_program_name_for_empty_args() -> None:
-    assert _application_args([]) == ["openwopan"]
+    assert _application_args([]) == ["OpenWoPan"]
 
 
 def test_session_marker_path_is_next_to_log_file(tmp_path: Path) -> None:
@@ -125,7 +125,11 @@ def test_main_handles_session_marker_and_crash_dialogs(
     monkeypatch.setattr(main_module, "setTheme", lambda _theme: None)
     monkeypatch.setattr(main_module, "build_dependencies", lambda: dependencies)
     monkeypatch.setattr(main_module, "AppDependencies", lambda **kwargs: SimpleNamespace(**kwargs))
-    monkeypatch.setattr(main_module, "MainWindow", lambda **_kwargs: object())
+    monkeypatch.setattr(
+        main_module,
+        "MainWindow",
+        lambda **_kwargs: SimpleNamespace(show=lambda: None),
+    )
     monkeypatch.setattr(
         main_module,
         "ApplicationController",
