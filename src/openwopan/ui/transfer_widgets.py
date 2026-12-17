@@ -33,9 +33,7 @@ class TopBarWidgets:
     frame: QFrame
     title: BodyLabel
     segmented: SegmentedWidget
-    upload_filter_label: BodyLabel
     upload_filter_combo: ComboBox
-    download_filter_label: BodyLabel
     download_filter_combo: ComboBox
     open_folder_button: PushButton
     cancel_prepare_button: PushButton
@@ -56,24 +54,25 @@ def build_top_bar(parent: QWidget) -> TopBarWidgets:
     layout.addWidget(title)
     layout.addWidget(segmented)
     layout.addStretch(1)
+    # 宽度预算（真机 2026-10-12）：最小窗口 850 时本行可用 658，
+    # 最挤状态是目录创建中的下载页（标题+分段+过滤+取消+打开目录）。
+    # 组合框按最长项"进行中"收为 110；"状态"文字标签冗余（选项本身
+    # 就是状态名）不占行宽；取消按钮短文案，完整语义走 tooltip。
     combos: dict[str, ComboBox] = {}
-    labels: dict[str, BodyLabel] = {}
     for direction, names in (
         ("upload", UPLOAD_STATUS_FILTERS),
         ("download", DOWNLOAD_STATUS_FILTERS),
     ):
-        label = BodyLabel("状态", top_bar)
         combo = ComboBox(top_bar)
         combo.addItems(list(names))
         for index, name in enumerate(names):
             combo.setItemData(index, name)
-        combo.setMinimumWidth(140)
-        labels[direction] = label
+        combo.setMinimumWidth(110)
         combos[direction] = combo
-        layout.addWidget(label)
         layout.addWidget(combo)
     open_folder_button = PushButton(FIF.FOLDER.icon(), "打开下载文件夹", top_bar)
-    cancel_prepare_button = PushButton(FIF.CANCEL.icon(), "取消目录创建", top_bar)
+    cancel_prepare_button = PushButton(FIF.CANCEL.icon(), "取消创建", top_bar)
+    cancel_prepare_button.setToolTip("取消目录创建")
     cancel_prepare_button.hide()
     layout.addWidget(cancel_prepare_button)
     layout.addWidget(open_folder_button)
@@ -81,9 +80,7 @@ def build_top_bar(parent: QWidget) -> TopBarWidgets:
         frame=top_bar,
         title=title,
         segmented=segmented,
-        upload_filter_label=labels["upload"],
         upload_filter_combo=combos["upload"],
-        download_filter_label=labels["download"],
         download_filter_combo=combos["download"],
         open_folder_button=open_folder_button,
         cancel_prepare_button=cancel_prepare_button,
@@ -122,15 +119,17 @@ def build_batch_toolbar(parent: QWidget) -> tuple[QFrame, dict[str, Any]]:
     layout.setContentsMargins(12, 4, 12, 4)
     layout.setSpacing(6)
     buttons: dict[str, Any] = {}
-    for name, icon, text in (
-        ("select_all", FIF.CHECKBOX, "全选"),
-        ("invert", FIF.SYNC, "反选"),
-        ("pause", FIF.PAUSE, "暂停"),
-        ("resume", FIF.PLAY, "继续"),
-        ("retry", FIF.SYNC, "重试"),
-        ("delete", FIF.DELETE, "删除"),
+    # 纯文字按钮：六个图标各省 22px，最小窗口宽度下整行才有余量
+    # （真机 2026-10-12，上传栏带"重试"共需 669 超可用 61px）。
+    for name, text in (
+        ("select_all", "全选"),
+        ("invert", "反选"),
+        ("pause", "暂停"),
+        ("resume", "继续"),
+        ("retry", "重试"),
+        ("delete", "删除"),
     ):
-        button = PushButton(icon.icon(), text, frame)
+        button = PushButton(text, frame)
         button.setFixedHeight(28)
         buttons[name] = button
         layout.addWidget(button)

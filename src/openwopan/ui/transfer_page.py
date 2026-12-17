@@ -41,8 +41,6 @@ class TransferPage(TransferLifecycleMixin, QWidget):
         download_frame: QFrame
         upload_batch_buttons: dict[str, Any]
         download_batch_buttons: dict[str, Any]
-        upload_filter_label: BodyLabel
-        download_filter_label: BodyLabel
         upload_filter_combo: ComboBox
         download_filter_combo: ComboBox
         top_bar_frame: QFrame
@@ -86,9 +84,7 @@ class TransferPage(TransferLifecycleMixin, QWidget):
         self.top_bar_frame = bar.frame
         self.title_label = bar.title
         self.segmented_widget = bar.segmented
-        self.upload_filter_label = bar.upload_filter_label
         self.upload_filter_combo = bar.upload_filter_combo
-        self.download_filter_label = bar.download_filter_label
         self.download_filter_combo = bar.download_filter_combo
         self.open_download_folder_button = bar.open_folder_button
         self.cancel_folder_prepare_button = bar.cancel_prepare_button
@@ -172,9 +168,7 @@ class TransferPage(TransferLifecycleMixin, QWidget):
         is_upload = route_key == "upload"
         self.upload_frame.setVisible(is_upload)
         self.download_frame.setVisible(not is_upload)
-        self.upload_filter_label.setVisible(is_upload)
         self.upload_filter_combo.setVisible(is_upload)
-        self.download_filter_label.setVisible(not is_upload)
         self.download_filter_combo.setVisible(not is_upload)
         self.open_download_folder_button.setVisible(not is_upload)
         # The freshly shown table may have skipped widgets while hidden

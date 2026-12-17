@@ -11,7 +11,12 @@ from typing import IO, Any
 
 from platformdirs import user_log_path
 
-from openwopan.storage.settings import APP_AUTHOR, APP_NAME, AppSettings
+from openwopan.storage.settings import (
+    APP_AUTHOR,
+    APP_NAME,
+    AppSettings,
+    resolve_log_level,
+)
 
 LOG_FILE_NAME = "openwopan.log"
 CRASH_LOG_FILE_NAME = "openwopan-crash.log"
@@ -27,12 +32,16 @@ def app_log_path() -> Path:
 
 
 def configure_logging(settings: AppSettings, log_path: Path | None = None) -> Path:
-    """Configure OpenWoPan file logging without recording credential material."""
+    """Configure OpenWoPan file logging without recording credential material.
+
+    The level comes from :func:`resolve_log_level`, so ``OPENWOPAN_LOG_LEVEL``
+    can raise verbosity for one dev session without editing settings.json.
+    """
     target_path = log_path or app_log_path()
     target_path.parent.mkdir(parents=True, exist_ok=True)
 
     logger = logging.getLogger("openwopan")
-    set_logging_level(settings.log_level)
+    set_logging_level(resolve_log_level(settings))
     logger.propagate = False
 
     for handler in list(logger.handlers):

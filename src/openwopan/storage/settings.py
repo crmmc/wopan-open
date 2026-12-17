@@ -1,6 +1,9 @@
 from __future__ import annotations
 
 import json
+import logging
+import os
+from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -14,6 +17,9 @@ DEFAULT_LOG_LEVEL = "INFO"
 SUPPORTED_LOG_LEVELS = frozenset({"DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL"})
 DEFAULT_DOWNLOAD_PATH = Path.home() / "Downloads"
 SUPPORTED_DOWNLOAD_PART_MODES = frozenset({"auto", "fixed"})
+LOG_LEVEL_ENV = "OPENWOPAN_LOG_LEVEL"
+
+LOGGER = logging.getLogger(__name__)
 
 
 def _bounded_int(value: object, default: int, min_value: int, max_value: int) -> int:
@@ -115,6 +121,31 @@ def load_app_settings(path: Path | None = None) -> AppSettings:
     if not isinstance(raw, dict):
         raise ValueError("settings file must contain a JSON object")
     return _read_app_settings(raw)
+
+
+def resolve_log_level(settings: AppSettings, environ: Mapping[str, str] | None = None) -> str:
+    """Return the effective log level, letting ``OPENWOPAN_LOG_LEVEL`` win.
+
+    The override is resolved here but deliberately never written back into
+    :class:`AppSettings`: a leftover env var must not be persisted to
+    settings.json by the settings page, so the user's saved preference keeps
+    meaning whatever they picked in the app. Blank and unknown values are
+    ignored with a warning instead of failing startup -- a typo in a shell
+    export should not cost the whole session.
+    """
+    source = os.environ if environ is None else environ
+    raw_value = source.get(LOG_LEVEL_ENV, "").strip()
+    if not raw_value:
+        return settings.log_level
+    candidate = raw_value.upper()
+    if candidate not in SUPPORTED_LOG_LEVELS:
+        LOGGER.warning(
+            "settings.log_level_env.ignored value=%s supported=%s",
+            raw_value,
+            ",".join(sorted(SUPPORTED_LOG_LEVELS)),
+        )
+        return settings.log_level
+    return candidate
 
 
 def ensure_app_settings_file(settings: AppSettings, path: Path | None = None) -> Path:

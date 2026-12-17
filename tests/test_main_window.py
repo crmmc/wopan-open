@@ -30,6 +30,7 @@ from openwopan.ui.main_window import (
     FILE_TYPE_FILTER_ALL,
     FILE_TYPE_FILTER_FILES,
     FILE_TYPE_FILTER_FOLDERS,
+    MAIN_WINDOW_MINIMUM_SIZE,
     ROOT_DISPLAY_NAME,
     TRANSFER_COL_ACTION,
     TRANSFER_COL_NAME,
@@ -392,7 +393,10 @@ def test_main_window_matches_sibling_file_layout_invariants(qapp: QApplication) 
     assert storage_top_layout.itemAt(1).widget() is file_interface.storage_value_label
     assert file_interface.storage_value_label.text() == "-- / --"
     assert file_interface.storage_progress_bar.value() == 0
-    assert file_interface.search_bar.width() == 200
+    # 搜索框弹性宽度（140-200）而非固定宽：行宽不足时先压缩搜索框，
+    # 保住动作按钮的完整文案（真机 2026-10-12）。
+    assert file_interface.search_bar.minimumWidth() == 140
+    assert file_interface.search_bar.maximumWidth() == 200
     assert not file_interface.upload_button_group.isEnabled()
     assert not file_interface.upload_file_action.isEnabled()
     assert not file_interface.upload_folder_action.isEnabled()
@@ -414,6 +418,44 @@ def test_main_window_starts_maximized(qapp: QApplication) -> None:
     window = MainWindow()
 
     assert window.windowState() & Qt.WindowState.WindowMaximized
+
+
+def test_file_action_bar_keeps_full_text_at_minimum_width(
+    qapp: QApplication,
+) -> None:
+    """最小窗口宽度下动作按钮文案必须完整显示（真机 2026-10-12）。
+
+    Qt 布局在行宽不足时会突破按钮最小宽度强压，"新建文件夹/上传文件"
+    的文字与图标互相遮挡。搜索框已移入导航行（面包屑所在行空余充足），
+    按钮行在最小宽度下必须仍有余量，任何可达宽度都不允许收起文字。
+    """
+    window = MainWindow()
+    # FluentWindow 未显示时布局激活不传导到堆叠内容区（fi 恒为 100px），
+    # 用 DontShowOnScreen 真实走一遍 show→resize 事件链。
+    window.setAttribute(Qt.WidgetAttribute.WA_DontShowOnScreen, True)
+    window.setWindowState(Qt.WindowState.WindowNoState)
+    window.show()
+    qapp.processEvents()
+    fi = window.file_interface
+
+    # 低于最小宽度要被钳到 850：该宽度下按钮行必须完整容纳全部文案。
+    window.resize(700, 600)
+    qapp.processEvents()
+    assert window.width() == 850
+    assert fi.new_folder_button.text() == "新建文件夹"
+    assert fi.upload_button.text() == "上传文件"
+    assert fi.download_button.text() == "下载"
+    assert fi.delete_button.text() == "删除"
+    # 搜索框在导航行（按钮行不受其挤占），弹性宽度（140-200）吸收波动。
+    assert fi.nav_bar_layout.indexOf(fi.search_bar) >= 0
+    assert fi.action_bar_layout.indexOf(fi.search_bar) == -1
+    assert fi.search_bar.minimumWidth() == 140
+    assert fi.search_bar.maximumWidth() == 200
+
+    window.resize(1200, 600)
+    qapp.processEvents()
+    assert fi.new_folder_button.text() == "新建文件夹"
+    assert fi.upload_button.text() == "上传文件"
 
 
 def test_transfer_interface_matches_sibling_layout_invariants(qapp: QApplication) -> None:
@@ -459,6 +501,33 @@ def test_transfer_interface_matches_sibling_layout_invariants(qapp: QApplication
     assert not transfer.download_frame.isHidden()
     assert not transfer.open_download_folder_button.isHidden()
     assert transfer.upload_frame.isHidden()
+
+
+def test_transfer_rows_fit_at_minimum_window_width(qapp: QApplication) -> None:
+    """最小窗口宽度下传输页各行必须容纳全部控件（真机 2026-10-12）。
+
+    最挤状态是目录创建中的下载页顶部行（标题+分段+过滤+取消+打开
+    目录），其次上传页批量栏（多一个"重试"）；任一行超宽时 Qt 会
+    突破控件最小宽度强压，按钮与标签文字被裁。
+
+    断言用布局最小宽对比理论可用宽，不读实际几何——测试基类是
+    QMainWindow 降级壳，导航宽度与真实 FluentWindow 不一致。
+    """
+    transfer = TransferInterface()
+    transfer.cancel_folder_prepare_button.show()
+    transfer._on_segment_changed("download")
+
+    # 最小窗口 850 - 左导航 121 - 页边距 48 - 行内边距 24。
+    available_at_minimum = MAIN_WINDOW_MINIMUM_SIZE[0] - 121 - 48 - 24
+    top_need = transfer.top_bar_frame.layout().minimumSize().width()
+    assert top_need <= available_at_minimum, f"顶部行需 {top_need} > 可用 {available_at_minimum}"
+
+    transfer._on_segment_changed("upload")
+    batch_bar = transfer.upload_frame.layout().itemAt(0).widget()
+    batch_need = batch_bar.layout().minimumSize().width()
+    assert (
+        batch_need <= available_at_minimum
+    ), f"批量栏需 {batch_need} > 可用 {available_at_minimum}"
 
 
 def test_main_window_loads_root_and_enters_child_folder(qapp: QApplication) -> None:
