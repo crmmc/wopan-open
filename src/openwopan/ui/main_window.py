@@ -205,7 +205,10 @@ __all__ = [
 ]
 
 MAIN_WINDOW_DEFAULT_SIZE = (900, 600)
-MAIN_WINDOW_MINIMUM_SIZE = (800, 600)
+# 850 而非 800：传输页顶部行最挤状态（目录创建中的下载页）需 628，
+# 800 时可用仅 608 必然溢出；850 起所有页所有行均有余量
+# （真机 2026-10-12，200% DPI 逻辑桌面仅 960 宽）。
+MAIN_WINDOW_MINIMUM_SIZE = (850, 600)
 
 
 def _join_distinct_errors(*errors: str | None) -> str:
@@ -1103,7 +1106,10 @@ class FileInterface(QWidget):
         self.type_filter_combo.setEnabled(False)
         self.search_bar = SearchLineEdit(top_bar)
         self.search_bar.setPlaceholderText("搜索文件")
-        self.search_bar.setFixedWidth(200)
+        # 弹性宽度（140-200）：搜索框放在下面导航行，面包屑行有大量
+        # 空余可吸收，按钮行因此不受搜索框挤占。
+        self.search_bar.setMinimumWidth(140)
+        self.search_bar.setMaximumWidth(200)
         self.search_bar.setEnabled(False)
 
         action_layout.addWidget(self.new_folder_button)
@@ -1112,7 +1118,6 @@ class FileInterface(QWidget):
         action_layout.addWidget(self.delete_button)
         action_layout.addWidget(self.type_filter_combo)
         action_layout.addStretch(1)
-        action_layout.addWidget(self.search_bar)
 
         nav_layout = QHBoxLayout()
         self.nav_bar_layout = nav_layout
@@ -1131,11 +1136,20 @@ class FileInterface(QWidget):
         self.refresh_button = PushButton(FIF.UPDATE.icon(), "刷新", top_bar)
         nav_layout.addWidget(self.back_button)
         nav_layout.addWidget(self.breadcrumb_frame, 1)
+        nav_layout.addWidget(self.search_bar)
         nav_layout.addWidget(self.refresh_button)
 
         top_layout.addLayout(action_layout)
         top_layout.addLayout(nav_layout)
         self._main_layout.addWidget(top_bar)
+
+        # 动作按钮的完整文案恒定显示：搜索框移入导航行后，按钮行在
+        # 最小窗口宽度下也有充足余量，文字遮挡问题从布局上消除
+        # （真机 2026-10-12，纯图标紧凑态方案因小屏逻辑宽度过窄被弃用）。
+        self.new_folder_button.setToolTip("新建文件夹")
+        self.upload_button.setToolTip("上传文件")
+        self.download_button.setToolTip("下载")
+        self.delete_button.setToolTip("删除")
 
     def _build_operation_busy_bar(self) -> None:
         """Build the slim indeterminate busy bar for batch folder operations."""
