@@ -23,7 +23,12 @@ from openwopan.app.controller import (
     MainWindowBoundary,
 )
 from openwopan.app.logging_config import configure_logging, install_crash_reporting
-from openwopan.storage.settings import APP_NAME, ensure_app_settings_file, load_app_settings
+from openwopan.storage.settings import (
+    APP_NAME,
+    ensure_app_settings_file,
+    load_app_settings,
+    resolve_log_level,
+)
 from openwopan.ui.crash_dialog import show_crash_dialog, show_unclean_shutdown_notice
 from openwopan.ui.login_window import LoginWindow
 from openwopan.ui.main_window import MainWindow
@@ -116,7 +121,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     write_session_marker(marker_path)
     LOGGER.info(
         "app.start log_level=%s settings_path=%s log_path=%s crash_log_path=%s",
-        settings.log_level,
+        resolve_log_level(settings),
         settings_path,
         log_path,
         crash_log_path,

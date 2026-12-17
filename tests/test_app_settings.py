@@ -7,11 +7,13 @@ import pytest
 
 from openwopan.storage import settings as settings_module
 from openwopan.storage.settings import (
+    LOG_LEVEL_ENV,
     SETTINGS_FILE_NAME,
     AppSettings,
     app_settings_path,
     ensure_app_settings_file,
     load_app_settings,
+    resolve_log_level,
     save_app_settings,
 )
 
@@ -76,6 +78,41 @@ def test_load_app_settings_requires_json_object(tmp_path: Path) -> None:
 
     with pytest.raises(ValueError, match="JSON object"):
         load_app_settings(path)
+
+
+def test_resolve_log_level_defaults_to_saved_level() -> None:
+    assert resolve_log_level(AppSettings(log_level="WARNING"), {}) == "WARNING"
+
+
+def test_resolve_log_level_reads_process_env(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv(LOG_LEVEL_ENV, "error")
+
+    assert resolve_log_level(AppSettings(log_level="INFO")) == "ERROR"
+
+
+@pytest.mark.parametrize(
+    ("value", "expected"),
+    [
+        ("debug", "DEBUG"),
+        ("  Debug  ", "DEBUG"),
+        ("", "INFO"),
+        ("   ", "INFO"),
+        ("VERBOSE", "INFO"),
+    ],
+)
+def test_resolve_log_level_normalizes_and_ignores_unknown_values(
+    value: str, expected: str
+) -> None:
+    settings = AppSettings(log_level="INFO")
+
+    assert resolve_log_level(settings, {LOG_LEVEL_ENV: value}) == expected
+
+
+def test_resolve_log_level_does_not_mutate_settings() -> None:
+    settings = AppSettings(log_level="INFO")
+
+    assert resolve_log_level(settings, {LOG_LEVEL_ENV: "DEBUG"}) == "DEBUG"
+    assert settings.log_level == "INFO"
 
 
 def test_ensure_app_settings_file_keeps_existing_file(tmp_path: Path) -> None:

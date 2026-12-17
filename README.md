@@ -70,12 +70,28 @@ uv run openwopan
 
 ### 开发命令
 
+有 GNU Make 时用 `make`（见 `Makefile`，`make help` 列出全部目标）：
+
+```bash
+make dev     # 源码启动，DEBUG 日志
+make test    # 全部测试
+make lint    # ruff + mypy
+make check   # lint + test，提交前跑这个
+make smoke   # 冒烟启动，初始化完依赖立刻退出
+```
+
+没有 make 时，以下命令完全等价：
+
 ```bash
 uv run pytest
 uv run ruff check src tests
 uv run mypy src
+OPENWOPAN_LOG_LEVEL=DEBUG uv run openwopan
 OPENWOPAN_SMOKE_TEST=1 uv run openwopan
 ```
+
+`OPENWOPAN_LOG_LEVEL`（DEBUG/INFO/WARNING/ERROR/CRITICAL）只覆盖当前进程的日志级别，不会写回
+`settings.json`；取值非法时忽略并沿用配置文件里的级别。
 
 ## 技术栈
 

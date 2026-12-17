@@ -1477,6 +1477,10 @@ def test_range_download_part_network_error_is_fatal(
         _run_ranges(tmp_path, handler)
 
 
+@pytest.mark.skipif(
+    os.name == "nt",
+    reason="Windows 上 chmod 0o500 不会阻止目录内写入，异常路径无法触发",
+)
 def test_range_download_part_write_failure_is_fatal(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,

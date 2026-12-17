@@ -33,6 +33,21 @@ def test_configure_logging_writes_openwopan_log_file(tmp_path: object) -> None:
     assert "debug-visible" in log_path.read_text(encoding="utf-8")
 
 
+def test_configure_logging_applies_log_level_env_override(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    log_path = tmp_path / "openwopan.log"
+    monkeypatch.setenv("OPENWOPAN_LOG_LEVEL", "WARNING")
+
+    configure_logging(AppSettings(log_level="DEBUG"), log_path)
+    logging.getLogger("openwopan.test").info("filtered-by-env")
+    for handler in logging.getLogger("openwopan").handlers:
+        handler.flush()
+
+    assert logging.getLogger("openwopan").level == logging.WARNING
+    assert "filtered-by-env" not in log_path.read_text(encoding="utf-8")
+
+
 def test_set_logging_level_applies_to_openwopan_logger(tmp_path: object) -> None:
     log_path = tmp_path / "openwopan.log"  # type: ignore[operator]
     configure_logging(AppSettings(log_level="INFO"), log_path)
