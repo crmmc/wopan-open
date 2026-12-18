@@ -243,6 +243,8 @@ def test_main_handles_session_marker_and_crash_dialogs(
     monkeypatch.setattr(main_module, "QApplication", _FakeApplication)
     monkeypatch.setattr(main_module, "FluentTranslator", lambda: object())
     monkeypatch.setattr(main_module, "setTheme", lambda _theme: None)
+    monkeypatch.setattr(main_module, "install_linux_frameless_workaround", lambda: False)
+    monkeypatch.setattr(main_module, "install_linux_edge_resize_handles", lambda _window: None)
     monkeypatch.setattr(main_module, "build_dependencies", lambda: dependencies)
     monkeypatch.setattr(main_module, "AppDependencies", lambda **kwargs: SimpleNamespace(**kwargs))
     monkeypatch.setattr(

@@ -30,6 +30,10 @@ from openwopan.storage.settings import (
     resolve_log_level,
 )
 from openwopan.ui.crash_dialog import show_crash_dialog, show_unclean_shutdown_notice
+from openwopan.ui.linux_compat import (
+    install_linux_edge_resize_handles,
+    install_linux_frameless_workaround,
+)
 from openwopan.ui.login_window import LoginWindow
 from openwopan.ui.main_window import MainWindow
 
@@ -137,14 +141,16 @@ def main(argv: Sequence[str] | None = None) -> int:
     )
     write_session_marker(marker_path)
     configure_linux_platform_defaults()
+    linux_frameless_workaround = install_linux_frameless_workaround()
     LOGGER.info(
         "app.start log_level=%s settings_path=%s log_path=%s crash_log_path=%s "
-        "qt_qpa_platform=%s",
+        "qt_qpa_platform=%s linux_frameless_workaround=%s",
         resolve_log_level(settings),
         settings_path,
         log_path,
         crash_log_path,
         os.environ.get("QT_QPA_PLATFORM", ""),
+        linux_frameless_workaround,
     )
 
     QApplication.setHighDpiScaleFactorRoundingPolicy(
@@ -175,6 +181,10 @@ def main(argv: Sequence[str] | None = None) -> int:
         log_path=log_path,
         transfer_record_store=dependencies.transfer_record_store,
     )
+    # Local binding keeps the resize handles alive until app.exec() returns.
+    linux_resize_handles = install_linux_edge_resize_handles(window)
+    if linux_resize_handles is not None:
+        LOGGER.info("app.linux_edge_resize_handles installed=true")
     controller = ApplicationController(
         dependencies, cast(MainWindowBoundary, window), _build_login_window, app.quit
     )
