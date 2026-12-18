@@ -4,7 +4,7 @@ import logging
 import os
 import platform
 import sys
-from collections.abc import Sequence
+from collections.abc import MutableMapping, Sequence
 from pathlib import Path
 from typing import Any, cast
 
@@ -95,6 +95,23 @@ class _RetainingStyleFactory:
         return getattr(self._factory, name)
 
 
+def configure_linux_platform_defaults(
+    environ: MutableMapping[str, str] | None = None,
+    platform_name: str | None = None,
+) -> None:
+    """Default Linux Wayland sessions to XWayland unless QT_QPA_PLATFORM is set."""
+    env = os.environ if environ is None else environ
+    current_platform = sys.platform if platform_name is None else platform_name
+    if not current_platform.startswith("linux") or env.get("QT_QPA_PLATFORM"):
+        return
+    wayland_session = env.get("XDG_SESSION_TYPE", "").lower() == "wayland"
+    if not wayland_session and not env.get("WAYLAND_DISPLAY"):
+        return
+    if not env.get("DISPLAY"):
+        return
+    env["QT_QPA_PLATFORM"] = "xcb"
+
+
 def _retain_fluent_style_instances() -> None:
     """Keep qfluentwidgets' per-widget QStyle instances alive on Windows."""
     if sys.platform != "win32" or QT_VERSION < (6, 8, 0):
@@ -119,12 +136,15 @@ def main(argv: Sequence[str] | None = None) -> int:
         on_crash=_show_crash_dialog_for_log,
     )
     write_session_marker(marker_path)
+    configure_linux_platform_defaults()
     LOGGER.info(
-        "app.start log_level=%s settings_path=%s log_path=%s crash_log_path=%s",
+        "app.start log_level=%s settings_path=%s log_path=%s crash_log_path=%s "
+        "qt_qpa_platform=%s",
         resolve_log_level(settings),
         settings_path,
         log_path,
         crash_log_path,
+        os.environ.get("QT_QPA_PLATFORM", ""),
     )
 
     QApplication.setHighDpiScaleFactorRoundingPolicy(

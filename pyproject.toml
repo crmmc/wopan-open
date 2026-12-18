@@ -5,7 +5,7 @@ description = "Open source desktop client for China Unicom WoPan."
 readme = "README.md"
 requires-python = ">=3.12"
 dependencies = [
-    "pyside6",
+    "pyside6>=6.12.1",
     "pyside6-fluent-widgets[full]>=1.11.1",
     "cryptography>=49.0.0",
     "httpx",
