@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import os
+import sys
 from collections.abc import Callable
 from pathlib import Path
 from types import SimpleNamespace
@@ -10,6 +12,7 @@ from openwopan.app import main as main_module
 from openwopan.app.main import (
     _application_args,
     clear_session_marker,
+    configure_linux_platform_defaults,
     detect_and_clear_stale_marker,
     session_marker_path,
     write_session_marker,
@@ -58,6 +61,123 @@ def test_detect_and_clear_stale_marker(tmp_path: Path) -> None:
     marker_path.touch()
     assert detect_and_clear_stale_marker(marker_path) is True
     assert not marker_path.exists()
+
+
+@pytest.mark.parametrize(
+    ("platform_name", "environ", "expected"),
+    [
+        (
+            "linux",
+            {
+                "XDG_SESSION_TYPE": "wayland",
+                "WAYLAND_DISPLAY": "wayland-0",
+                "DISPLAY": ":0",
+            },
+            {
+                "XDG_SESSION_TYPE": "wayland",
+                "WAYLAND_DISPLAY": "wayland-0",
+                "DISPLAY": ":0",
+                "QT_QPA_PLATFORM": "xcb",
+            },
+        ),
+        (
+            "linux",
+            {"XDG_SESSION_TYPE": "wayland", "DISPLAY": ":0"},
+            {"XDG_SESSION_TYPE": "wayland", "DISPLAY": ":0", "QT_QPA_PLATFORM": "xcb"},
+        ),
+        (
+            "linux",
+            {"WAYLAND_DISPLAY": "wayland-0", "DISPLAY": ":0"},
+            {"WAYLAND_DISPLAY": "wayland-0", "DISPLAY": ":0", "QT_QPA_PLATFORM": "xcb"},
+        ),
+        (
+            "linux",
+            {"XDG_SESSION_TYPE": "Wayland", "DISPLAY": ":0"},
+            {"XDG_SESSION_TYPE": "Wayland", "DISPLAY": ":0", "QT_QPA_PLATFORM": "xcb"},
+        ),
+        (
+            "linux",
+            {"XDG_SESSION_TYPE": "wayland", "DISPLAY": ":0", "QT_QPA_PLATFORM": ""},
+            {"XDG_SESSION_TYPE": "wayland", "DISPLAY": ":0", "QT_QPA_PLATFORM": "xcb"},
+        ),
+        (
+            "linux",
+            {
+                "XDG_SESSION_TYPE": "x11",
+                "WAYLAND_DISPLAY": "wayland-0",
+                "DISPLAY": ":0",
+            },
+            {
+                "XDG_SESSION_TYPE": "x11",
+                "WAYLAND_DISPLAY": "wayland-0",
+                "DISPLAY": ":0",
+                "QT_QPA_PLATFORM": "xcb",
+            },
+        ),
+        (
+            "linux",
+            {"XDG_SESSION_TYPE": "wayland", "WAYLAND_DISPLAY": "wayland-0"},
+            {"XDG_SESSION_TYPE": "wayland", "WAYLAND_DISPLAY": "wayland-0"},
+        ),
+        (
+            "linux",
+            {"XDG_SESSION_TYPE": "wayland", "DISPLAY": ":0", "QT_QPA_PLATFORM": "wayland"},
+            {"XDG_SESSION_TYPE": "wayland", "DISPLAY": ":0", "QT_QPA_PLATFORM": "wayland"},
+        ),
+        (
+            "linux",
+            {"XDG_SESSION_TYPE": "wayland", "DISPLAY": ":0", "QT_QPA_PLATFORM": "xcb"},
+            {"XDG_SESSION_TYPE": "wayland", "DISPLAY": ":0", "QT_QPA_PLATFORM": "xcb"},
+        ),
+        (
+            "linux",
+            {"XDG_SESSION_TYPE": "wayland", "DISPLAY": ":0", "QT_QPA_PLATFORM": "offscreen"},
+            {"XDG_SESSION_TYPE": "wayland", "DISPLAY": ":0", "QT_QPA_PLATFORM": "offscreen"},
+        ),
+        (
+            "linux",
+            {"XDG_SESSION_TYPE": "x11", "DISPLAY": ":0"},
+            {"XDG_SESSION_TYPE": "x11", "DISPLAY": ":0"},
+        ),
+        (
+            "linux",
+            {"XDG_SESSION_TYPE": "x11", "WAYLAND_DISPLAY": "", "DISPLAY": ":0"},
+            {"XDG_SESSION_TYPE": "x11", "WAYLAND_DISPLAY": "", "DISPLAY": ":0"},
+        ),
+        (
+            "darwin",
+            {"XDG_SESSION_TYPE": "wayland", "DISPLAY": ":0"},
+            {"XDG_SESSION_TYPE": "wayland", "DISPLAY": ":0"},
+        ),
+        (
+            "win32",
+            {"XDG_SESSION_TYPE": "wayland", "DISPLAY": ":0"},
+            {"XDG_SESSION_TYPE": "wayland", "DISPLAY": ":0"},
+        ),
+    ],
+)
+def test_configure_linux_platform_defaults(
+    platform_name: str,
+    environ: dict[str, str],
+    expected: dict[str, str],
+) -> None:
+    env = dict(environ)
+    configure_linux_platform_defaults(env, platform_name)
+    assert env == expected
+
+
+def test_configure_linux_platform_defaults_uses_process_environment(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(sys, "platform", "linux")
+    monkeypatch.setenv("XDG_SESSION_TYPE", "wayland")
+    monkeypatch.setenv("WAYLAND_DISPLAY", "wayland-0")
+    monkeypatch.setenv("DISPLAY", ":0")
+    monkeypatch.delenv("QT_QPA_PLATFORM", raising=False)
+
+    configure_linux_platform_defaults()
+
+    assert os.environ["QT_QPA_PLATFORM"] == "xcb"
 
 
 @pytest.mark.parametrize(
@@ -123,6 +243,8 @@ def test_main_handles_session_marker_and_crash_dialogs(
     monkeypatch.setattr(main_module, "QApplication", _FakeApplication)
     monkeypatch.setattr(main_module, "FluentTranslator", lambda: object())
     monkeypatch.setattr(main_module, "setTheme", lambda _theme: None)
+    monkeypatch.setattr(main_module, "install_linux_frameless_workaround", lambda: False)
+    monkeypatch.setattr(main_module, "install_linux_edge_resize_handles", lambda _window: None)
     monkeypatch.setattr(main_module, "build_dependencies", lambda: dependencies)
     monkeypatch.setattr(main_module, "AppDependencies", lambda **kwargs: SimpleNamespace(**kwargs))
     monkeypatch.setattr(

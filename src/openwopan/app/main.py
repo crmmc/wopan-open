@@ -4,7 +4,7 @@ import logging
 import os
 import platform
 import sys
-from collections.abc import Sequence
+from collections.abc import MutableMapping, Sequence
 from pathlib import Path
 from typing import Any, cast
 
@@ -30,6 +30,10 @@ from openwopan.storage.settings import (
     resolve_log_level,
 )
 from openwopan.ui.crash_dialog import show_crash_dialog, show_unclean_shutdown_notice
+from openwopan.ui.linux_compat import (
+    install_linux_edge_resize_handles,
+    install_linux_frameless_workaround,
+)
 from openwopan.ui.login_window import LoginWindow
 from openwopan.ui.main_window import MainWindow
 
@@ -95,6 +99,23 @@ class _RetainingStyleFactory:
         return getattr(self._factory, name)
 
 
+def configure_linux_platform_defaults(
+    environ: MutableMapping[str, str] | None = None,
+    platform_name: str | None = None,
+) -> None:
+    """Default Linux Wayland sessions to XWayland unless QT_QPA_PLATFORM is set."""
+    env = os.environ if environ is None else environ
+    current_platform = sys.platform if platform_name is None else platform_name
+    if not current_platform.startswith("linux") or env.get("QT_QPA_PLATFORM"):
+        return
+    wayland_session = env.get("XDG_SESSION_TYPE", "").lower() == "wayland"
+    if not wayland_session and not env.get("WAYLAND_DISPLAY"):
+        return
+    if not env.get("DISPLAY"):
+        return
+    env["QT_QPA_PLATFORM"] = "xcb"
+
+
 def _retain_fluent_style_instances() -> None:
     """Keep qfluentwidgets' per-widget QStyle instances alive on Windows."""
     if sys.platform != "win32" or QT_VERSION < (6, 8, 0):
@@ -119,12 +140,17 @@ def main(argv: Sequence[str] | None = None) -> int:
         on_crash=_show_crash_dialog_for_log,
     )
     write_session_marker(marker_path)
+    configure_linux_platform_defaults()
+    linux_frameless_workaround = install_linux_frameless_workaround()
     LOGGER.info(
-        "app.start log_level=%s settings_path=%s log_path=%s crash_log_path=%s",
+        "app.start log_level=%s settings_path=%s log_path=%s crash_log_path=%s "
+        "qt_qpa_platform=%s linux_frameless_workaround=%s",
         resolve_log_level(settings),
         settings_path,
         log_path,
         crash_log_path,
+        os.environ.get("QT_QPA_PLATFORM", ""),
+        linux_frameless_workaround,
     )
 
     QApplication.setHighDpiScaleFactorRoundingPolicy(
@@ -155,6 +181,10 @@ def main(argv: Sequence[str] | None = None) -> int:
         log_path=log_path,
         transfer_record_store=dependencies.transfer_record_store,
     )
+    # Local binding keeps the resize handles alive until app.exec() returns.
+    linux_resize_handles = install_linux_edge_resize_handles(window)
+    if linux_resize_handles is not None:
+        LOGGER.info("app.linux_edge_resize_handles installed=true")
     controller = ApplicationController(
         dependencies, cast(MainWindowBoundary, window), _build_login_window, app.quit
     )

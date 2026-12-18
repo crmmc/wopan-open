@@ -68,6 +68,20 @@ uv sync
 uv run openwopan
 ```
 
+### Linux 使用说明
+
+Ubuntu/Debian 需要安装 xcb 平台插件依赖：
+
+```bash
+sudo apt install libxcb-cursor0
+```
+
+Wayland 桌面会话下程序默认使用 XWayland（`QT_QPA_PLATFORM=xcb`），避免 Qt WebEngine 在原生 Wayland 下出现登录页空白。如需强制原生 Wayland，显式设置平台后启动：
+
+```bash
+QT_QPA_PLATFORM=wayland uv run openwopan
+```
+
 ### 开发命令
 
 有 GNU Make 时用 `make`（见 `Makefile`，`make help` 列出全部目标）：
