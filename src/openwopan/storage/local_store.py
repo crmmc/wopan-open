@@ -262,6 +262,7 @@ class LocalStore:
             if isinstance(blob, bytes):
                 value = _decrypt_credential(self._encryption_key(), service, name, blob)
         if value is None:
+            # nosemgrep: python-logger-credential-disclosure
             LOGGER.warning("credentials.decrypt_failed service=%s", service)
         return value
 
@@ -311,11 +312,13 @@ class LocalStore:
         with connection:
             connection.execute(_SQL_CREATE_SETTINGS)
             connection.execute(_SQL_CREATE_CREDENTIALS)
+            # nosemgrep: formatted-sql-query, sqlalchemy-execute-raw-query
             connection.execute(_SQL_SET_SCHEMA_VERSION)
 
     def _ensure_storage(self) -> None:
         parent = self._db_path.parent
         parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+        # nosemgrep: insecure-file-permissions
         os.chmod(parent, 0o700)
         if not self._db_path.exists():
             descriptor = os.open(self._db_path, os.O_CREAT | os.O_RDWR, 0o600)
