@@ -23,9 +23,10 @@ from openwopan.app.controller import (
     MainWindowBoundary,
 )
 from openwopan.app.logging_config import configure_logging, install_crash_reporting
+from openwopan.storage.legacy_settings_migration import migrate_legacy_settings
 from openwopan.storage.settings import (
     APP_NAME,
-    ensure_app_settings_file,
+    ensure_app_settings,
     load_app_settings,
     resolve_log_level,
 )
@@ -128,8 +129,9 @@ def _retain_fluent_style_instances() -> None:
 
 def main(argv: Sequence[str] | None = None) -> int:
     """Start the OpenWoPan desktop application."""
+    migration_result = migrate_legacy_settings()
     settings = load_app_settings()
-    settings_path = ensure_app_settings_file(settings)
+    store_path = ensure_app_settings(settings)
     log_path = configure_logging(settings)
     marker_path = session_marker_path(log_path)
     unclean_previous_session = detect_and_clear_stale_marker(marker_path)
@@ -143,12 +145,13 @@ def main(argv: Sequence[str] | None = None) -> int:
     configure_linux_platform_defaults()
     linux_frameless_workaround = install_linux_frameless_workaround()
     LOGGER.info(
-        "app.start log_level=%s settings_path=%s log_path=%s crash_log_path=%s "
-        "qt_qpa_platform=%s linux_frameless_workaround=%s",
+        "app.start log_level=%s store_path=%s log_path=%s crash_log_path=%s "
+        "legacy_settings_migration=%s qt_qpa_platform=%s linux_frameless_workaround=%s",
         resolve_log_level(settings),
-        settings_path,
+        store_path,
         log_path,
         crash_log_path,
+        migration_result,
         os.environ.get("QT_QPA_PLATFORM", ""),
         linux_frameless_workaround,
     )
@@ -177,7 +180,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     )
     window = MainWindow(
         settings=settings,
-        settings_path=settings_path,
+        store_path=store_path,
         log_path=log_path,
         transfer_record_store=dependencies.transfer_record_store,
     )

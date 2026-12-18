@@ -35,7 +35,8 @@ def configure_logging(settings: AppSettings, log_path: Path | None = None) -> Pa
     """Configure OpenWoPan file logging without recording credential material.
 
     The level comes from :func:`resolve_log_level`, so ``OPENWOPAN_LOG_LEVEL``
-    can raise verbosity for one dev session without editing settings.json.
+    can raise verbosity for one dev session without editing the local SQLite
+    settings store.
     """
     target_path = log_path or app_log_path()
     target_path.parent.mkdir(parents=True, exist_ok=True)

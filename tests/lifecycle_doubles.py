@@ -10,13 +10,13 @@ from types import SimpleNamespace
 from typing import cast
 
 import httpx
+from credential_doubles import memory_credential_store
 from PySide6.QtWidgets import QApplication
 from stalled_http_source import StalledHTTPSource
 from test_app_controller import FakeLoginWindow
 
 from openwopan.app.bootstrap import AppDependencies
 from openwopan.app.controller import ApplicationController
-from openwopan.storage.credentials import CredentialStore
 from openwopan.storage.settings import AppSettings
 from openwopan.storage.transfer_records import TransferRecordStore
 from openwopan.tasks.download import DownloadTaskStore
@@ -44,7 +44,7 @@ def make_controller(
 ) -> tuple[ApplicationController, FakeLoginWindow]:
     login = FakeLoginWindow()
     dependencies = AppDependencies(
-        credential_store=CredentialStore(),
+        credential_store=memory_credential_store(),
         web_login_coordinator=cast(object, coordinator),  # type: ignore[arg-type]
         file_browser_factory=lambda _cookie, _settings: FakeLifecycleBrowser(),
         settings=AppSettings(),

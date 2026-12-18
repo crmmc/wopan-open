@@ -68,7 +68,7 @@ class FakeCredentialStore:
 
     def save_session_cookie(self, account_id: str, cookie_header: str) -> None:
         if self.fail_save:
-            raise RuntimeError("keyring unavailable")
+            raise RuntimeError("credential store unavailable")
         self.saved_account_id = account_id
         self.saved_cookie_header = cookie_header
         if self.cookies_by_account is not None:
@@ -165,7 +165,7 @@ def test_web_login_coordinator_does_not_return_session_when_save_fails() -> None
     coordinator = WebLoginCoordinator(store, lambda _cookie: validator)
     result = WebLoginResult.from_cookie_header('WoCloud-Web-Token=%22token-value%22')
 
-    with pytest.raises(RuntimeError, match="keyring unavailable"):
+    with pytest.raises(RuntimeError, match="credential store unavailable"):
         coordinator.complete(result)
 
 

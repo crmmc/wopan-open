@@ -37,7 +37,7 @@ OpenWoPan 是面向中国联通云盘的开源桌面客户端。项目使用 PyS
 | 断点续传 | 下载任务支持暂停、继续、取消、失败记录和续传状态展示 |
 | 传输可靠性 | 上传任务重启后恢复为"已暂停"可手动继续；下载分片带完整性校验；传输记录 30 天自动清理 |
 | 传输中心 | 上传/下载任务分 tab 展示，显示进度、速度、状态和批量操作 |
-| 安全边界 | Cookie 保存到系统安全凭据存储，不写入普通配置文件 |
+| 安全边界 | Cookie 经机器绑定密钥加密保存在本地 SQLite 凭据库，不写入普通配置文件 |
 | Fluent Design | 基于 PySide6-Fluent-Widgets，界面风格对齐现代桌面应用 |
 | 工程化 | pytest、ruff、mypy 覆盖核心流程和边界行为 |
 
@@ -105,7 +105,7 @@ OPENWOPAN_SMOKE_TEST=1 uv run openwopan
 ```
 
 `OPENWOPAN_LOG_LEVEL`（DEBUG/INFO/WARNING/ERROR/CRITICAL）只覆盖当前进程的日志级别，不会写回
-`settings.json`；取值非法时忽略并沿用配置文件里的级别。
+本地 SQLite 设置存储；取值非法时忽略并沿用配置里的级别。
 
 ## 技术栈
 
@@ -113,8 +113,8 @@ OPENWOPAN_SMOKE_TEST=1 uv run openwopan
 |:---|:---|
 | GUI 框架 | PySide6 + PySide6-Fluent-Widgets |
 | HTTP 客户端 | httpx |
-| 凭据存储 | keyring |
-| 本地配置 | platformdirs + JSON |
+| 凭据存储 | 加密 SQLite（机器绑定密钥） |
+| 本地配置 | SQLite（本地存储） |
 | 包管理 | uv |
 | 质量保证 | pytest + ruff + mypy |
 

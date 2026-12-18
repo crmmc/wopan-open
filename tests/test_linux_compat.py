@@ -182,7 +182,9 @@ def test_main_installs_linux_workarounds_in_order(
         transfer_record_store=None,
     )
     monkeypatch.setattr(main_module, "load_app_settings", lambda: AppSettings())
-    monkeypatch.setattr(main_module, "ensure_app_settings_file", lambda _settings: tmp_path)
+    monkeypatch.setattr(
+        main_module, "ensure_app_settings", lambda _settings: tmp_path / "local_store.sqlite3"
+    )
     monkeypatch.setattr(main_module, "configure_logging", lambda _settings: log_path)
     monkeypatch.setattr(
         main_module,

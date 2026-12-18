@@ -9,7 +9,6 @@ dependencies = [
     "pyside6-fluent-widgets[full]>=1.11.1",
     "cryptography>=49.0.0",
     "httpx",
-    "keyring",
     "platformdirs",
 ]
 
@@ -72,6 +71,5 @@ module = [
     "qfluentwidgets.*",
     "qframelesswindow",
     "qframelesswindow.*",
-    "keyring",
 ]
 ignore_missing_imports = true

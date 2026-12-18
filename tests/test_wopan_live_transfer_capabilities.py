@@ -52,11 +52,11 @@ def live_wopan() -> Iterator[LiveWopanContext]:
     store = CredentialStore()
     account_id = store.get_last_account_id()
     if account_id is None:
-        pytest.skip("no saved OpenWoPan account id in keyring")
+        pytest.skip("no saved OpenWoPan account id in credential store")
 
     cookie_header = store.get_session_cookie(account_id)
     if cookie_header is None:
-        pytest.skip("no saved OpenWoPan session cookie in keyring")
+        pytest.skip("no saved OpenWoPan session cookie in credential store")
 
     try:
         token = extract_wocloud_token(cookie_header)

@@ -18,7 +18,7 @@ import openwopan.ui.main_window as main_window_module
 import openwopan.ui.transfer_table as transfer_table_module
 from openwopan.app.file_browser import FileBrowserError, FileBrowserLoginRequiredError
 from openwopan.auth.session import AuthSession
-from openwopan.storage.settings import AppSettings
+from openwopan.storage.settings import AppSettings, load_app_settings
 from openwopan.tasks.scheduler import DownloadTaskEvent
 from openwopan.tasks.transfer_record import TransferRecord
 from openwopan.ui.main_window import (
@@ -794,11 +794,11 @@ def test_settings_interface_persists_non_transfer_settings(
     qapp: QApplication,
     tmp_path: Path,
 ) -> None:
-    settings_path = tmp_path / "settings.json"
+    store_path = tmp_path / "local_store.sqlite3"
     log_path = tmp_path / "openwopan.log"
     window = MainWindow(
         settings=AppSettings(log_level="INFO", stay_logged_in=True),
-        settings_path=settings_path,
+        store_path=store_path,
         log_path=log_path,
     )
 
@@ -809,16 +809,19 @@ def test_settings_interface_persists_non_transfer_settings(
 
     assert window.setting_interface.settings().stay_logged_in is False
     assert window.setting_interface.settings().log_level == "ERROR"
+    saved = load_app_settings(store_path)
+    assert saved.stay_logged_in is False
+    assert saved.log_level == "ERROR"
 
 
 def test_settings_interface_persists_transfer_settings(
     qapp: QApplication,
     tmp_path: Path,
 ) -> None:
-    settings_path = tmp_path / "settings.json"
+    store_path = tmp_path / "local_store.sqlite3"
     window = MainWindow(
         settings=AppSettings(default_download_path=tmp_path / "downloads"),
-        settings_path=settings_path,
+        store_path=store_path,
     )
 
     window.setting_interface.ask_download_location_card.setChecked(False)
@@ -842,6 +845,16 @@ def test_settings_interface_persists_transfer_settings(
     assert settings.download_part_size_mb == 12
     assert settings.download_part_mode == "fixed"
     assert settings.upload_part_size_mb == 8
+    saved = load_app_settings(store_path)
+    assert saved.ask_download_location is False
+    assert saved.max_download_threads == 4
+    assert saved.max_upload_threads == 6
+    assert saved.max_concurrent_downloads == 2
+    assert saved.max_concurrent_uploads == 1
+    assert saved.retry_max_attempts == 5
+    assert saved.download_part_size_mb == 12
+    assert saved.download_part_mode == "fixed"
+    assert saved.upload_part_size_mb == 8
 
 
 def test_main_window_does_not_enter_file_rows(qapp: QApplication) -> None:

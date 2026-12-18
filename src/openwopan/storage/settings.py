@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import json
 import logging
 import os
 from collections.abc import Mapping
@@ -8,11 +7,23 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from platformdirs import user_config_path
+from openwopan.storage.local_store import APP_AUTHOR, APP_NAME, LocalStore, default_store_path
 
-APP_AUTHOR = "OpenWoPan"
-APP_NAME = "OpenWoPan"
-SETTINGS_FILE_NAME = "settings.json"
+__all__ = [
+    "APP_AUTHOR",
+    "APP_NAME",
+    "DEFAULT_DOWNLOAD_PATH",
+    "DEFAULT_LOG_LEVEL",
+    "LOG_LEVEL_ENV",
+    "SUPPORTED_DOWNLOAD_PART_MODES",
+    "SUPPORTED_LOG_LEVELS",
+    "AppSettings",
+    "ensure_app_settings",
+    "load_app_settings",
+    "resolve_log_level",
+    "save_app_settings",
+]
+
 DEFAULT_LOG_LEVEL = "INFO"
 SUPPORTED_LOG_LEVELS = frozenset({"DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL"})
 DEFAULT_DOWNLOAD_PATH = Path.home() / "Downloads"
@@ -105,21 +116,31 @@ class AppSettings:
             object.__setattr__(self, "download_part_mode", "auto")
 
 
-def app_settings_path() -> Path:
-    """Return the user-editable settings file path."""
-    return user_config_path(APP_NAME, APP_AUTHOR) / SETTINGS_FILE_NAME
+def _settings_to_dict(settings: AppSettings) -> dict[str, Any]:
+    """Serialize settings into the local store's key/value mapping."""
+    return {
+        "last_account_id": settings.last_account_id,
+        "log_level": settings.log_level,
+        "stay_logged_in": settings.stay_logged_in,
+        "default_download_path": str(settings.default_download_path),
+        "ask_download_location": settings.ask_download_location,
+        "max_download_threads": settings.max_download_threads,
+        "max_upload_threads": settings.max_upload_threads,
+        "max_concurrent_downloads": settings.max_concurrent_downloads,
+        "max_concurrent_uploads": settings.max_concurrent_uploads,
+        "retry_max_attempts": settings.retry_max_attempts,
+        "upload_part_size_mb": settings.upload_part_size_mb,
+        "download_part_size_mb": settings.download_part_size_mb,
+        "download_part_mode": settings.download_part_mode,
+        "enable_quick_transfer": settings.enable_quick_transfer,
+    }
 
 
 def load_app_settings(path: Path | None = None) -> AppSettings:
-    """Load user settings from JSON, returning defaults when no file exists."""
-    settings_path = path or app_settings_path()
-    if not settings_path.exists():
+    """Load settings from the local SQLite store, returning defaults when absent."""
+    raw = LocalStore(path).read_settings()
+    if raw is None:
         return AppSettings()
-
-    with settings_path.open("r", encoding="utf-8") as file:
-        raw = json.load(file)
-    if not isinstance(raw, dict):
-        raise ValueError("settings file must contain a JSON object")
     return _read_app_settings(raw)
 
 
@@ -127,8 +148,8 @@ def resolve_log_level(settings: AppSettings, environ: Mapping[str, str] | None =
     """Return the effective log level, letting ``OPENWOPAN_LOG_LEVEL`` win.
 
     The override is resolved here but deliberately never written back into
-    :class:`AppSettings`: a leftover env var must not be persisted to
-    settings.json by the settings page, so the user's saved preference keeps
+    :class:`AppSettings`: a leftover env var must not be persisted to the local
+    SQLite storage by the settings page, so the user's saved preference keeps
     meaning whatever they picked in the app. Blank and unknown values are
     ignored with a warning instead of failing startup -- a typo in a shell
     export should not cost the whole session.
@@ -148,41 +169,20 @@ def resolve_log_level(settings: AppSettings, environ: Mapping[str, str] | None =
     return candidate
 
 
-def ensure_app_settings_file(settings: AppSettings, path: Path | None = None) -> Path:
-    """Create the user settings file when it does not exist."""
-    settings_path = path or app_settings_path()
-    if settings_path.exists():
-        return settings_path
-    return save_app_settings(settings, settings_path)
+def ensure_app_settings(settings: AppSettings, path: Path | None = None) -> Path:
+    """Write the given settings when the local store has no settings rows yet."""
+    store_path = path or default_store_path()
+    store = LocalStore(store_path)
+    if not store.has_settings():
+        store.write_settings(_settings_to_dict(settings))
+    return store_path
 
 
 def save_app_settings(settings: AppSettings, path: Path | None = None) -> Path:
-    """Persist non-sensitive user settings to JSON."""
-    settings_path = path or app_settings_path()
-    settings_path.parent.mkdir(parents=True, exist_ok=True)
-    with settings_path.open("w", encoding="utf-8") as file:
-        json.dump(
-            {
-                "last_account_id": settings.last_account_id,
-                "log_level": settings.log_level,
-                "stay_logged_in": settings.stay_logged_in,
-                "default_download_path": str(settings.default_download_path),
-                "ask_download_location": settings.ask_download_location,
-                "max_download_threads": settings.max_download_threads,
-                "max_upload_threads": settings.max_upload_threads,
-                "max_concurrent_downloads": settings.max_concurrent_downloads,
-                "max_concurrent_uploads": settings.max_concurrent_uploads,
-                "retry_max_attempts": settings.retry_max_attempts,
-                "upload_part_size_mb": settings.upload_part_size_mb,
-                "download_part_size_mb": settings.download_part_size_mb,
-                "download_part_mode": settings.download_part_mode,
-                "enable_quick_transfer": settings.enable_quick_transfer,
-            },
-            file,
-            indent=2,
-        )
-        file.write("\n")
-    return settings_path
+    """Persist non-sensitive user settings to the local SQLite store."""
+    store_path = path or default_store_path()
+    LocalStore(store_path).write_settings(_settings_to_dict(settings))
+    return store_path
 
 
 def _read_app_settings(raw: dict[str, Any]) -> AppSettings:

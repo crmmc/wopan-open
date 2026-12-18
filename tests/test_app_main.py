@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import logging
 import os
 import sys
 from collections.abc import Callable
@@ -28,6 +29,17 @@ def _static_exec_result(result: object) -> Callable[..., object]:
         return result
 
     return _run
+
+
+class _LogCaptureHandler(logging.Handler):
+    """Collect formatted messages without relying on logger propagation."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.messages: list[str] = []
+
+    def emit(self, record: logging.LogRecord) -> None:
+        self.messages.append(record.getMessage())
 
 
 def test_application_args_uses_product_name_and_preserves_extra_args() -> None:
@@ -187,6 +199,7 @@ def test_configure_linux_platform_defaults_uses_process_environment(
 def test_main_handles_session_marker_and_crash_dialogs(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
     stale_marker: bool,
     smoke_test: bool,
     expected_notice_calls: int,
@@ -226,9 +239,30 @@ def test_main_handles_session_marker_and_crash_dialogs(
         file_browser_factory=object(),
         transfer_record_store=None,
     )
-    monkeypatch.setattr(main_module, "load_app_settings", lambda: AppSettings())
-    monkeypatch.setattr(main_module, "ensure_app_settings_file", lambda _settings: tmp_path)
-    monkeypatch.setattr(main_module, "configure_logging", lambda _settings: log_path)
+    store_path = tmp_path / "local_store.sqlite3"
+    events: list[str] = []
+    window_kwargs: list[dict[str, object]] = []
+
+    def _migrate() -> str:
+        events.append("migrate")
+        return "imported"
+
+    def _load() -> AppSettings:
+        events.append("load")
+        return AppSettings()
+
+    def _ensure(_settings: AppSettings) -> Path:
+        events.append("ensure")
+        return store_path
+
+    def _configure(_settings: AppSettings) -> Path:
+        events.append("configure_logging")
+        return log_path
+
+    monkeypatch.setattr(main_module, "migrate_legacy_settings", _migrate)
+    monkeypatch.setattr(main_module, "load_app_settings", _load)
+    monkeypatch.setattr(main_module, "ensure_app_settings", _ensure)
+    monkeypatch.setattr(main_module, "configure_logging", _configure)
 
     def _install_crash_reporting(
         path: Path,
@@ -247,11 +281,11 @@ def test_main_handles_session_marker_and_crash_dialogs(
     monkeypatch.setattr(main_module, "install_linux_edge_resize_handles", lambda _window: None)
     monkeypatch.setattr(main_module, "build_dependencies", lambda: dependencies)
     monkeypatch.setattr(main_module, "AppDependencies", lambda **kwargs: SimpleNamespace(**kwargs))
-    monkeypatch.setattr(
-        main_module,
-        "MainWindow",
-        lambda **_kwargs: SimpleNamespace(show=lambda: None),
-    )
+    def _make_main_window(**kwargs: object) -> SimpleNamespace:
+        window_kwargs.append(kwargs)
+        return SimpleNamespace(show=lambda: None)
+
+    monkeypatch.setattr(main_module, "MainWindow", _make_main_window)
     monkeypatch.setattr(
         main_module,
         "ApplicationController",
@@ -273,13 +307,28 @@ def test_main_handles_session_marker_and_crash_dialogs(
         return True
 
     monkeypatch.setattr(main_module, "show_unclean_shutdown_notice", _fake_notice)
+    caplog.set_level(logging.INFO, logger=main_module.LOGGER.name)
+    log_capture = _LogCaptureHandler()
+    main_module.LOGGER.addHandler(log_capture)
     if smoke_test:
         monkeypatch.setenv(main_module.SMOKE_TEST_ENV, "1")
     else:
         monkeypatch.delenv(main_module.SMOKE_TEST_ENV, raising=False)
 
-    assert main_module.main(["openwopan"]) == 0
+    try:
+        assert main_module.main(["openwopan"]) == 0
+    finally:
+        main_module.LOGGER.removeHandler(log_capture)
 
+    assert events == ["migrate", "load", "ensure", "configure_logging"]
+    assert window_kwargs[0]["store_path"] == store_path
+    assert "settings_path" not in window_kwargs[0]
+    start_messages = [
+        message for message in log_capture.messages if message.startswith("app.start ")
+    ]
+    assert len(start_messages) == 1
+    assert f"store_path={store_path}" in start_messages[0]
+    assert "legacy_settings_migration=imported" in start_messages[0]
     assert len(crash_callbacks) == 1
     crash_callbacks[0](log_path)
     assert crash_dialog_paths == [tmp_path]

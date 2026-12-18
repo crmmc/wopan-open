@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import inspect
-import json
+from pathlib import Path
 
 import pytest
 
@@ -12,9 +12,10 @@ from openwopan.app.bootstrap import AppDependencies, build_dependencies
 from openwopan.auth.session import AuthSession
 from openwopan.auth.web_login import WebLoginCoordinator
 from openwopan.storage.credentials import CredentialStore
+from openwopan.storage.local_store import LocalStore
 from openwopan.storage.settings import (
     AppSettings,
-    ensure_app_settings_file,
+    ensure_app_settings,
     load_app_settings,
     save_app_settings,
 )
@@ -72,37 +73,29 @@ def test_app_settings_rejects_invalid_stay_logged_in() -> None:
         AppSettings(stay_logged_in="yes")  # type: ignore[arg-type]
 
 
-def test_app_settings_loads_user_config_and_creates_default_file(tmp_path: object) -> None:
-    settings_path = tmp_path / "settings.json"  # type: ignore[operator]
-    settings_path.write_text(
-        json.dumps({"log_level": "warning", "stay_logged_in": False}),
-        encoding="utf-8",
+def test_app_settings_loads_user_config_and_creates_default_store(tmp_path: Path) -> None:
+    settings_path = tmp_path / "local_store.sqlite3"
+    LocalStore(settings_path, machine_id="test-machine").write_settings(
+        {"log_level": "warning", "stay_logged_in": False}
     )
 
     settings = load_app_settings(settings_path)
-    created_path = ensure_app_settings_file(settings, tmp_path / "new-settings.json")  # type: ignore[operator]
+    created_path = ensure_app_settings(settings, tmp_path / "new-store" / "local_store.sqlite3")
 
     assert settings.log_level == "WARNING"
     assert settings.stay_logged_in is False
     assert created_path.exists()
-    created = json.loads(created_path.read_text(encoding="utf-8"))
-    assert created["log_level"] == "WARNING"
-    assert created["stay_logged_in"] is False
-    assert created["ask_download_location"] is True
-    assert created["max_download_threads"] == 8
-    assert created["max_upload_threads"] == 4
-    assert created["max_concurrent_downloads"] == 4
-    assert created["max_concurrent_uploads"] == 3
+    assert load_app_settings(created_path) == settings
 
 
-def test_app_settings_save_round_trips_user_config(tmp_path: object) -> None:
-    settings_path = tmp_path / "settings.json"  # type: ignore[operator]
+def test_app_settings_save_round_trips_user_config(tmp_path: Path) -> None:
+    settings_path = tmp_path / "local_store.sqlite3"
 
     save_app_settings(
         AppSettings(
             log_level="error",
             stay_logged_in=False,
-            default_download_path=tmp_path / "downloads",  # type: ignore[operator]
+            default_download_path=tmp_path / "downloads",
             ask_download_location=False,
             max_download_threads=8,
             max_upload_threads=4,
@@ -119,7 +112,7 @@ def test_app_settings_save_round_trips_user_config(tmp_path: object) -> None:
 
     assert settings.log_level == "ERROR"
     assert settings.stay_logged_in is False
-    assert settings.default_download_path == tmp_path / "downloads"  # type: ignore[operator]
+    assert settings.default_download_path == tmp_path / "downloads"
     assert settings.ask_download_location is False
     assert settings.max_download_threads == 8
     assert settings.max_upload_threads == 4
@@ -131,22 +124,19 @@ def test_app_settings_save_round_trips_user_config(tmp_path: object) -> None:
     assert settings.download_part_mode == "fixed"
 
 
-def test_app_settings_clamps_transfer_numeric_values(tmp_path: object) -> None:
-    settings_path = tmp_path / "settings.json"  # type: ignore[operator]
-    settings_path.write_text(
-        json.dumps(
-            {
-                "max_download_threads": "oops",
-                "max_upload_threads": 99,
-                "max_concurrent_downloads": -3,
-                "max_concurrent_uploads": "bad",
-                "retry_max_attempts": None,
-                "upload_part_size_mb": 100,
-                "download_part_size_mb": "NaN",
-                "download_part_mode": "bad",
-            }
-        ),
-        encoding="utf-8",
+def test_app_settings_clamps_transfer_numeric_values(tmp_path: Path) -> None:
+    settings_path = tmp_path / "local_store.sqlite3"
+    LocalStore(settings_path, machine_id="test-machine").write_settings(
+        {
+            "max_download_threads": "oops",
+            "max_upload_threads": 99,
+            "max_concurrent_downloads": -3,
+            "max_concurrent_uploads": "bad",
+            "retry_max_attempts": None,
+            "upload_part_size_mb": 100,
+            "download_part_size_mb": "NaN",
+            "download_part_mode": "bad",
+        }
     )
 
     settings = load_app_settings(settings_path)
