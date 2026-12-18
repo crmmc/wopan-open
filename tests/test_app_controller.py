@@ -5,9 +5,11 @@ import threading
 import time
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Any
 
 import pytest
+from credential_doubles import memory_credential_store
 from PySide6.QtCore import QEvent, QObject
 from PySide6.QtCore import QThread as RealQThread
 from PySide6.QtWidgets import QApplication
@@ -23,6 +25,7 @@ from openwopan.auth.web_login import (
     WebLoginResult,
 )
 from openwopan.storage.credentials import CredentialStore
+from openwopan.storage.local_store import LocalStore
 from openwopan.storage.settings import AppSettings
 from openwopan.ui.main_window import MainWindow
 from openwopan.wopan.models import (
@@ -122,7 +125,7 @@ class FakeLoginCoordinator:
     def persist(self, session: AuthSession, login_result: Any) -> None:
         self.persisted_cookie_headers.append(login_result.cookie_header)
         if self.fail_persist:
-            raise RuntimeError("keyring unavailable")
+            raise RuntimeError("credential store unavailable")
 
     def restore_last_session(self) -> RestoredWebLogin | None:
         self.restore_called = True
@@ -165,6 +168,7 @@ def _build_harness(
     restored_login: RestoredWebLogin | Exception | None = None,
     settings: AppSettings | None = None,
     fail_persist: bool = False,
+    credential_store: CredentialStore | None = None,
 ) -> ControllerHarness:
     login_window = FakeLoginWindow()
     coordinator = FakeLoginCoordinator(
@@ -172,8 +176,9 @@ def _build_harness(
     )
     quit_calls: list[str] = []
     app_settings = settings or AppSettings()
+    store = memory_credential_store() if credential_store is None else credential_store
     dependencies = AppDependencies(
-        credential_store=CredentialStore(),
+        credential_store=store,
         web_login_coordinator=coordinator,  # type: ignore[arg-type]
         file_browser_factory=lambda _cookie, _settings: FakeFileBrowser(),  # type: ignore[arg-type]
         settings=app_settings,
@@ -344,7 +349,7 @@ def test_controller_prompts_login_when_file_browser_factory_fails(qapp: object) 
     coordinator = FakeLoginCoordinator(restored_login=restored_login)
     quit_calls: list[str] = []
     dependencies = AppDependencies(
-        credential_store=CredentialStore(),
+        credential_store=memory_credential_store(),
         web_login_coordinator=coordinator,  # type: ignore[arg-type]
         file_browser_factory=_FailingFactory(),  # type: ignore[arg-type]
         settings=AppSettings(),
@@ -372,14 +377,14 @@ class _FailingFactory:
 
 
 class _FailingCredentialStore(CredentialStore):
-    def __init__(self) -> None:  # noqa: D107 - test double, no keyring access
+    def __init__(self) -> None:  # noqa: D107 - test double, no credential store access
         pass
 
     def delete_session_cookie(self, account_id: str) -> None:
-        raise RuntimeError("keyring locked")
+        raise RuntimeError("credential store locked")
 
     def delete_last_account_id(self) -> None:
-        raise RuntimeError("keyring locked")
+        raise RuntimeError("credential store locked")
 
 
 def test_controller_logout_survives_credential_cleanup_failure(qapp: object) -> None:
@@ -470,7 +475,7 @@ def test_controller_logout_discards_browser_login_window(qapp: object) -> None:
     created: list[FakeLoginWindow] = []
     coordinator = FakeLoginCoordinator()
     dependencies = AppDependencies(
-        credential_store=CredentialStore(),
+        credential_store=memory_credential_store(),
         web_login_coordinator=coordinator,  # type: ignore[arg-type]
         file_browser_factory=lambda _cookie, _settings: FakeFileBrowser(),  # type: ignore[arg-type]
         settings=AppSettings(),
@@ -530,7 +535,7 @@ def test_controller_login_failure_from_discarded_window_is_ignored(
         return window
 
     dependencies = AppDependencies(
-        credential_store=CredentialStore(),
+        credential_store=memory_credential_store(),
         web_login_coordinator=FakeLoginCoordinator(),  # type: ignore[arg-type]
         file_browser_factory=lambda _cookie, _settings: FakeFileBrowser(),  # type: ignore[arg-type]
         settings=AppSettings(),
@@ -563,7 +568,7 @@ def test_controller_logout_discards_stale_login_result(
     created: list[FakeLoginWindow] = []
     coordinator = FakeLoginCoordinator()
     dependencies = AppDependencies(
-        credential_store=CredentialStore(),
+        credential_store=memory_credential_store(),
         web_login_coordinator=coordinator,  # type: ignore[arg-type]
         file_browser_factory=lambda _cookie, _settings: FakeFileBrowser(),  # type: ignore[arg-type]
         settings=AppSettings(),
@@ -670,7 +675,7 @@ def test_controller_complete_login_factory_failure_without_window(qapp: object) 
     token = "12345678-1234-1234-1234-123456789abc"
 
     dependencies = AppDependencies(
-        credential_store=CredentialStore(),
+        credential_store=memory_credential_store(),
         web_login_coordinator=FakeLoginCoordinator(),  # type: ignore[arg-type]
         file_browser_factory=_FailingFactory(),  # type: ignore[arg-type]
         settings=AppSettings(),
@@ -690,36 +695,31 @@ def test_controller_complete_login_factory_failure_without_window(qapp: object) 
 
 
 def test_controller_logout_deletes_credentials_on_success(
-    qapp: object, monkeypatch: object
+    qapp: object, tmp_path: Path
 ) -> None:
-    @dataclass
-    class _LocalKeyring:
-        values: dict[tuple[str, str], str]
-
-        def set_password(self, service_name: str, key: str, value: str) -> None:
-            self.values[(service_name, key)] = value
-
-        def get_password(self, service_name: str, key: str) -> str | None:
-            return self.values.get((service_name, key))
-
-        def delete_password(self, service_name: str, key: str) -> None:
-            self.values.pop((service_name, key), None)
-
-    fake_keyring = _LocalKeyring(
-        values={("openwopan", "wopan-session:last-account-id"): "user-1"}
+    store = CredentialStore(
+        store=LocalStore(
+            db_path=tmp_path / "local_store.sqlite3",
+            machine_id="test-machine",
+        )
     )
-    monkeypatch.setattr("openwopan.storage.credentials.keyring", fake_keyring)  # type: ignore[attr-defined]
     cookie_header = "WoCloud-Web-Token=%22token-value%22"
+    store.save_session_cookie("user-1", cookie_header)
+    store.save_last_account_id("user-1")
     restored_login = RestoredWebLogin(
         session=AuthSession(account_id="user-1"),
         cookie_header=cookie_header,
     )
-    harness = _build_harness(restored_login=restored_login)
+    harness = _build_harness(restored_login=restored_login, credential_store=store)
     harness.controller.start()
+
+    assert store.get_last_account_id() == "user-1"
+    assert store.get_session_cookie("user-1") == cookie_header
 
     harness.controller.logout()
 
-    assert ("svc", "wopan-session:last-account-id") not in fake_keyring.values
+    assert store.get_last_account_id() is None
+    assert store.get_session_cookie("user-1") is None
     assert harness.login_window.shown is True
 
 
@@ -747,7 +747,7 @@ def test_controller_logout_pending_worker_does_not_block_new_login(
 
     coordinator = FakeLoginCoordinator()
     dependencies = AppDependencies(
-        credential_store=CredentialStore(),
+        credential_store=memory_credential_store(),
         web_login_coordinator=coordinator,  # type: ignore[arg-type]
         file_browser_factory=lambda _cookie, _settings: FakeFileBrowser(),  # type: ignore[arg-type]
         settings=AppSettings(),
@@ -856,7 +856,7 @@ def test_controller_restore_updates_main_window_on_gui_thread(
         )
     )
     dependencies = AppDependencies(
-        credential_store=CredentialStore(),
+        credential_store=memory_credential_store(),
         web_login_coordinator=coordinator,  # type: ignore[arg-type]
         file_browser_factory=lambda _cookie, _settings: FakeFileBrowser(),  # type: ignore[arg-type]
         settings=AppSettings(),
@@ -895,7 +895,7 @@ def test_controller_stale_login_result_does_not_persist_credentials(
     finish_validation = threading.Event()
 
     class _RecordingCredentialStore(CredentialStore):
-        def __init__(self) -> None:  # noqa: D107 - test double, no keyring access
+        def __init__(self) -> None:  # noqa: D107 - test double, no credential store access
             pass
 
         def save_session_cookie(self, account_id: str, cookie_header: str) -> None:
@@ -1000,7 +1000,7 @@ def test_controller_complete_login_updates_main_window_on_gui_thread(
 
     coordinator = _ThreadCapturingCoordinator()
     dependencies = AppDependencies(
-        credential_store=CredentialStore(),
+        credential_store=memory_credential_store(),
         web_login_coordinator=coordinator,  # type: ignore[arg-type]
         file_browser_factory=lambda _cookie, _settings: FakeFileBrowser(),  # type: ignore[arg-type]
         settings=AppSettings(),

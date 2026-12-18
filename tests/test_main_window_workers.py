@@ -39,7 +39,7 @@ from openwopan.app.file_browser import (
 from openwopan.app.transfer_history import TransferHistoryAdapter
 from openwopan.app.window_tasks import BrowserOperationWorker
 from openwopan.auth.session import AuthSession
-from openwopan.storage.settings import AppSettings
+from openwopan.storage.settings import AppSettings, load_app_settings
 from openwopan.storage.transfer_records import TransferRecordStore
 from openwopan.tasks.download import DownloadTaskState, DownloadTaskStore
 from openwopan.tasks.scheduler import DownloadTaskEvent
@@ -2772,7 +2772,12 @@ def test_download_folder_click_updates_settings_when_folder_selected(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     browser = WorkerFileBrowser()
-    window = MainWindow(browser, settings=AppSettings(default_download_path=tmp_path))
+    store_path = tmp_path / "local_store.sqlite3"
+    window = MainWindow(
+        browser,
+        settings=AppSettings(default_download_path=tmp_path),
+        store_path=store_path,
+    )
     new_folder = tmp_path / "new-downloads"
     new_folder.mkdir()
     monkeypatch.setattr(main_window_module, "QFileDialog", FakeFileDialog)
@@ -2782,6 +2787,7 @@ def test_download_folder_click_updates_settings_when_folder_selected(
 
     assert window.setting_interface.settings().default_download_path == new_folder
     assert browser.update_settings_calls[-1].default_download_path == new_folder
+    assert load_app_settings(store_path).default_download_path == new_folder
 
 
 def test_download_folder_click_cancelled_keeps_settings(
@@ -2805,8 +2811,8 @@ def test_open_log_file_and_settings_folder_launch_desktop_service(
 ) -> None:
     opened: list[object] = []
     log_path = tmp_path / "openwopan.log"
-    settings_path = tmp_path / "settings.json"
-    window = MainWindow(settings_path=settings_path, log_path=log_path)
+    store_path = tmp_path / "local_store.sqlite3"
+    window = MainWindow(store_path=store_path, log_path=log_path)
     monkeypatch.setattr(main_window_module.QDesktopServices, "openUrl", staticmethod(opened.append))
 
     window.setting_interface.open_log_file_card.clicked.emit()
@@ -2820,13 +2826,15 @@ def test_open_log_file_and_settings_folder_launch_desktop_service(
 
 def test_settings_change_propagates_to_browser(qapp: QApplication, tmp_path: Path) -> None:
     browser = WorkerFileBrowser()
-    window = MainWindow(browser, settings_path=tmp_path / "settings.json")
+    store_path = tmp_path / "local_store.sqlite3"
+    window = MainWindow(browser, store_path=store_path)
 
     # Pick a value away from the default so the spin box actually emits.
     window.setting_interface.download_threads_spin_box.setValue(10)
 
     assert window.setting_interface.settings().max_download_threads == 10
     assert browser.update_settings_calls[-1].max_download_threads == 10
+    assert load_app_settings(store_path).max_download_threads == 10
 
 
 def test_settings_change_ignores_non_settings_payload(qapp: QApplication) -> None:

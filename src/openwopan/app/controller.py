@@ -313,7 +313,7 @@ class ApplicationController(QObject):
         # not reopen the previous account or close the next window.
         # Credentials are not persisted here: the worker only validates and builds
         # the backend. A discarded attempt must never write its account back into
-        # the keyring after logout cleared it, so persistence happens in
+        # the credential store after logout cleared it, so persistence happens in
         # ``_on_login_succeeded`` once the origin check has passed.
         def complete() -> object:
             login_result = WebLoginResult.from_cookie_header(cookie_header)

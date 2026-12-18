@@ -83,7 +83,8 @@ from openwopan.app.logging_config import app_log_path, set_logging_level
 from openwopan.app.shutdown import SHUTDOWN_TIMEOUT_MS, ShutdownCoordinator
 from openwopan.app.window_tasks import WindowTaskRunner
 from openwopan.auth.session import AuthSession
-from openwopan.storage.settings import AppSettings, app_settings_path, save_app_settings
+from openwopan.storage.local_store import default_store_path
+from openwopan.storage.settings import AppSettings, save_app_settings
 from openwopan.storage.transfer_records import TransferRecordStore
 from openwopan.tasks.download import DownloadTaskRecord
 from openwopan.tasks.scheduler import DownloadTaskEvent
@@ -695,13 +696,13 @@ class SettingsInterface(ScrollArea):
         self,
         settings: AppSettings,
         *,
-        settings_path: Path | None = None,
+        store_path: Path | None = None,
         log_path: Path | None = None,
         parent: QWidget | None = None,
     ) -> None:
         super().__init__(parent=parent)
         self._settings = settings
-        self._settings_path = settings_path or app_settings_path()
+        self._store_path = store_path or default_store_path()
         self._log_path = log_path or app_log_path()
         self.scroll_widget = QWidget()
         self.expand_layout = ExpandLayout(self.scroll_widget)
@@ -853,8 +854,8 @@ class SettingsInterface(ScrollArea):
         self.open_settings_folder_card = PushSettingCard(
             "打开位置",
             FIF.FOLDER,
-            "配置文件",
-            str(self._settings_path),
+            "本地数据文件",
+            str(self._store_path),
             self.about_group,
         )
         self.about_card = PrimaryPushSettingCard(
@@ -943,7 +944,7 @@ class SettingsInterface(ScrollArea):
 
     def _replace_settings(self, **changes: Any) -> None:
         self._settings = replace(self._settings, **changes)
-        save_app_settings(self._settings, self._settings_path)
+        save_app_settings(self._settings, self._store_path)
         self.settings_changed.emit(self._settings)
 
     def _on_stay_logged_in_changed(self, checked: bool) -> None:
@@ -1004,7 +1005,7 @@ class SettingsInterface(ScrollArea):
         QDesktopServices.openUrl(QUrl.fromLocalFile(str(self._log_path)))
 
     def _open_settings_folder(self) -> None:
-        QDesktopServices.openUrl(QUrl.fromLocalFile(str(self._settings_path.parent)))
+        QDesktopServices.openUrl(QUrl.fromLocalFile(str(self._store_path.parent)))
 
 
 class FileInterface(QWidget):
@@ -1515,7 +1516,7 @@ class MainWindow(_MainWindowBase):
         file_browser: FileBrowserBackend | None = None,
         *,
         settings: AppSettings | None = None,
-        settings_path: Path | None = None,
+        store_path: Path | None = None,
         log_path: Path | None = None,
         transfer_record_store: TransferRecordStore | None = None,
     ) -> None:
@@ -1655,7 +1656,7 @@ class MainWindow(_MainWindowBase):
         self.account_interface = AccountInterface(self)
         self.setting_interface = SettingsInterface(
             self._settings,
-            settings_path=settings_path,
+            store_path=store_path,
             log_path=log_path,
             parent=self,
         )

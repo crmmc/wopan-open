@@ -23,7 +23,22 @@ from PySide6.QtWidgets import QApplication, QWidget
 
 import openwopan.app.controller as controller_module
 import openwopan.app.directory_requests as directory_requests_module
+import openwopan.app.main as main_module
 import openwopan.app.window_tasks as window_tasks_module
+
+
+@pytest.fixture(autouse=True)
+def _stub_legacy_settings_migration() -> Iterator[None]:
+    """Keep main() tests from reading or deleting the real legacy settings.json.
+
+    Deliberately avoids the ``monkeypatch`` fixture: making an autouse fixture
+    depend on it moves its teardown after ``qt_memory_hygiene`` deletes widgets,
+    and restoring a stubbed Qt viewport method then segfaults.
+    """
+    original = main_module.migrate_legacy_settings
+    main_module.migrate_legacy_settings = lambda: "no_legacy_file"
+    yield
+    main_module.migrate_legacy_settings = original
 
 
 class SyncQThread(QThread):

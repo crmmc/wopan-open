@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import logging
 from collections.abc import Callable
+from pathlib import Path
 
 import pytest
 
@@ -28,6 +29,17 @@ def _stub_crash_reporting(monkeypatch: pytest.MonkeyPatch) -> None:
         "install_crash_reporting",
         lambda _path, on_crash=None: None,
     )
+
+
+class _LogCaptureHandler(logging.Handler):
+    """Collect formatted messages without relying on logger propagation."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.messages: list[str] = []
+
+    def emit(self, record: logging.LogRecord) -> None:
+        self.messages.append(record.getMessage())
 
 
 def test_build_dependencies_wires_default_graph() -> None:
@@ -86,6 +98,7 @@ def test_application_args_uses_sys_argv_when_none(monkeypatch: pytest.MonkeyPatc
 def test_main_runs_until_quit_with_smoke_test(
     qapp: object,
     monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
     tmp_path: object,
 ) -> None:
     """main() 冒烟路径：真实构建窗口与依赖，SMOKE_TEST 环境变量让事件循环立即退出。"""
@@ -120,18 +133,44 @@ def test_main_runs_until_quit_with_smoke_test(
 
     monkeypatch.setattr(main_module, "QApplication", _SingletonQApplication)
     monkeypatch.setenv(main_module.SMOKE_TEST_ENV, "1")
-    monkeypatch.setattr(
-        main_module, "load_app_settings", lambda: AppSettings(log_level="INFO")
-    )
-    monkeypatch.setattr(
-        main_module, "ensure_app_settings_file", lambda _s: tmp_path / "settings.json"  # type: ignore[operator]
-    )
-    monkeypatch.setattr(main_module, "configure_logging", lambda _s: tmp_path / "openwopan.log")  # type: ignore[operator]
+    events: list[str] = []
 
-    exit_code = main(["openwopan"])
+    def _migrate() -> str:
+        events.append("migrate")
+        return "no_legacy_file"
+
+    def _load() -> AppSettings:
+        events.append("load")
+        return AppSettings(log_level="INFO")
+
+    def _ensure(_settings: AppSettings) -> Path:
+        events.append("ensure")
+        return tmp_path / "local_store.sqlite3"  # type: ignore[operator]
+
+    def _configure(_settings: AppSettings) -> Path:
+        events.append("configure_logging")
+        return tmp_path / "openwopan.log"  # type: ignore[operator]
+
+    monkeypatch.setattr(main_module, "migrate_legacy_settings", _migrate)
+    monkeypatch.setattr(main_module, "load_app_settings", _load)
+    monkeypatch.setattr(main_module, "ensure_app_settings", _ensure)
+    monkeypatch.setattr(main_module, "configure_logging", _configure)
+    caplog.set_level(logging.INFO, logger=main_module.LOGGER.name)
+    log_capture = _LogCaptureHandler()
+    main_module.LOGGER.addHandler(log_capture)
+    try:
+        exit_code = main(["openwopan"])
+    finally:
+        main_module.LOGGER.removeHandler(log_capture)
 
     assert exit_code == 0
     assert os.environ[main_module.SMOKE_TEST_ENV] == "1"
+    assert events == ["migrate", "load", "ensure", "configure_logging"]
+    start_messages = [
+        message for message in log_capture.messages if message.startswith("app.start ")
+    ]
+    assert len(start_messages) == 1
+    assert "legacy_settings_migration=no_legacy_file" in start_messages[0]
 
 
 def test_main_schedules_controller_start_without_smoke_test(
@@ -147,10 +186,9 @@ def test_main_schedules_controller_start_without_smoke_test(
         main_module, "load_app_settings", lambda: AppSettings(log_level="INFO")
     )
     monkeypatch.setattr(
-        main_module, "ensure_app_settings_file", lambda _s: tmp_path / "settings.json"  # type: ignore[operator]
+        main_module, "ensure_app_settings", lambda _s: tmp_path / "local_store.sqlite3"  # type: ignore[operator]
     )
     monkeypatch.setattr(main_module, "configure_logging", lambda _s: tmp_path / "openwopan.log")  # type: ignore[operator]
-
 
     class _SingletonQApplication:
         """Reuses the existing QApplication so main() runs against a live Qt app."""
@@ -236,7 +274,7 @@ def test_main_skips_font_setup_on_non_darwin_platform(
         main_module, "load_app_settings", lambda: AppSettings(log_level="INFO")
     )
     monkeypatch.setattr(
-        main_module, "ensure_app_settings_file", lambda _s: tmp_path / "settings.json"  # type: ignore[operator]
+        main_module, "ensure_app_settings", lambda _s: tmp_path / "local_store.sqlite3"  # type: ignore[operator]
     )
     monkeypatch.setattr(main_module, "configure_logging", lambda _s: tmp_path / "openwopan.log")  # type: ignore[operator]
 
