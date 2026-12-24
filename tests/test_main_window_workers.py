@@ -3458,11 +3458,18 @@ def test_download_action_buttons_keep_geometry_during_progress(
                 assert cell.contains(top_left + QPoint(button.width() - 1, button.height() - 1))
 
     transfer.update_record("download", "d-1", status="已暂停", can_resume=True)
+    # The default order moves the paused row behind the still-active d-2;
+    # both swapped rows get new action widgets, the untouched d-3 keeps its.
+    assert [record.task_id for record in transfer._filtered_download_records()] == [
+        "d-2",
+        "d-1",
+        "d-3",
+    ]
     assert table.cellWidget(0, 5) is not widgets[0]
-    assert table.cellWidget(1, 5) is widgets[1]
+    assert table.cellWidget(1, 5) is not widgets[1]
     assert table.cellWidget(2, 5) is widgets[2]
     resume_button = next(
-        child for child in table.cellWidget(0, 5).findChildren(QWidget) if child.toolTip() == "继续"
+        child for child in table.cellWidget(1, 5).findChildren(QWidget) if child.toolTip() == "继续"
     )
     assert resume_button.isEnabled()
 

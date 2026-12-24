@@ -21,9 +21,10 @@ from openwopan.ui.transfer_table import (
     TRANSFER_COL_STATUS,
 )
 
-# Header-click status rank: active transfers first, then waiting and
-# intermediate stages, then paused/failed, terminal statuses last. Unknown
-# statuses (future vocabulary) sort after every known one.
+# Status rank shared by the default row order and the status-column sort:
+# active transfers first, then waiting and intermediate stages, then
+# paused/failed, terminal statuses last. Unknown statuses (future vocabulary)
+# sort after every known one.
 TRANSFER_STATUS_SORT_RANK = {
     "上传中": 0, "下载中": 0, "等待中": 1, "创建目录中": 2, "校验中": 2,
     "合并中": 2, "已暂停": 3, "失败": 4, "已完成": 5, "已取消": 6,
@@ -207,7 +208,12 @@ def filter_records(
     direction: str,
     sort_state: TableSortState,
 ) -> list[TransferRecord]:
-    """Account scope, status filter, then the header-click sort."""
+    """Account scope, status filter, then the header-click sort.
+
+    Without a header-click sort, rows keep the status rank order (active
+    first, finished last) so completed history never hides running tasks;
+    ties keep the backing list's insertion order.
+    """
     if account_id:
         scoped = [record for record in records if record.account_id in ("", account_id)]
     else:
@@ -221,7 +227,9 @@ def filter_records(
         visible = [record for record in scoped if record.status in active]
     else:
         visible = [record for record in scoped if record.status == status_filter]
-    return sorted_view(visible, sort_state, TRANSFER_TABLE_SORT_KEYS)
+    if sort_state.column in TRANSFER_TABLE_SORT_KEYS:
+        return sorted_view(visible, sort_state, TRANSFER_TABLE_SORT_KEYS)
+    return sorted(visible, key=transfer_record_status_rank)
 
 
 def filter_count_key(status: str, direction: str) -> str | None:
