@@ -1218,7 +1218,9 @@ def test_transfer_filter_change_clears_stale_selection(qapp: QApplication) -> No
         )
     )
 
-    table.selectRow(0)
+    # The default order puts the active row first; the finished row sits
+    # below it.
+    table.selectRow(1)
     assert interface.upload_batch_buttons["count"].text() == "已选 1 项"
 
     # Filtering to another status shrinks the visible set; the selected row
@@ -2076,6 +2078,83 @@ def test_transfer_sort_by_status_rank_unknown_last(qapp: QApplication) -> None:
     ]
 
 
+def test_transfer_default_order_keeps_active_rows_before_finished(
+    qapp: QApplication,
+) -> None:
+    """No header sort: active rows first, finished rows last; ties keep
+    insertion order so completed history never hides a running upload."""
+    transfer = TransferInterface()
+    transfer.add_upload_record(_upload_record("t-1", "done-a.txt", status="已完成"))
+    transfer.add_upload_record(_upload_record("t-2", "queued.txt", status="等待中"))
+    transfer.add_upload_record(_upload_record("t-3", "done-b.txt", status="已完成"))
+    transfer.add_upload_record(_upload_record("t-4", "active.txt", status="上传中"))
+
+    assert _transfer_row_names(transfer, transfer.upload_table) == [
+        "active.txt",
+        "queued.txt",
+        "done-a.txt",
+        "done-b.txt",
+    ]
+
+
+def test_transfer_default_order_download_active_rows_before_finished(
+    qapp: QApplication,
+) -> None:
+    transfer = TransferInterface()
+    transfer.add_download_record(
+        _upload_record("d-1", "done.bin", direction="download", status="已完成")
+    )
+    transfer.add_download_record(
+        _upload_record("d-2", "failed.bin", direction="download", status="失败")
+    )
+    transfer.add_download_record(
+        _upload_record("d-3", "active.bin", direction="download", status="下载中")
+    )
+
+    assert _transfer_row_names(transfer, transfer.download_table) == [
+        "active.bin",
+        "failed.bin",
+        "done.bin",
+    ]
+
+
+def test_transfer_finishing_task_moves_behind_active_rows(qapp: QApplication) -> None:
+    """A status change re-renders the structure, so the row that just finished
+    leaves the active block immediately instead of staying on top."""
+    transfer = TransferInterface()
+    transfer.add_upload_record(_upload_record("t-1", "first.txt", status="上传中"))
+    transfer.add_upload_record(_upload_record("t-2", "second.txt", status="等待中"))
+
+    transfer.update_record("upload", "t-1", status="已完成")
+
+    assert _transfer_row_names(transfer, transfer.upload_table) == [
+        "second.txt",
+        "first.txt",
+    ]
+
+
+def test_transfer_clearing_header_sort_restores_active_first_order(
+    qapp: QApplication,
+) -> None:
+    transfer = TransferInterface()
+    transfer.add_upload_record(_upload_record("t-1", "a-done.txt", status="已完成"))
+    transfer.add_upload_record(_upload_record("t-2", "b-active.txt", status="上传中"))
+
+    transfer._on_table_header_clicked("upload", TRANSFER_COL_NAME)
+    assert _transfer_row_names(transfer, transfer.upload_table) == [
+        "a-done.txt",
+        "b-active.txt",
+    ]
+    transfer._on_table_header_clicked("upload", TRANSFER_COL_NAME)  # descending
+    transfer._on_table_header_clicked("upload", TRANSFER_COL_NAME)  # sort cleared
+
+    assert transfer._upload_sort_state.column is None
+    assert _transfer_row_names(transfer, transfer.upload_table) == [
+        "b-active.txt",
+        "a-done.txt",
+    ]
+
+
 @pytest.mark.parametrize("column", [TRANSFER_COL_PROGRESS, TRANSFER_COL_SPEED, TRANSFER_COL_ACTION])
 def test_transfer_dynamic_columns_ignore_header_clicks(qapp: QApplication, column: int) -> None:
     transfer = TransferInterface()
@@ -2207,16 +2286,20 @@ def test_progress_callback_fields_stay_coalesced(
 def test_render_fast_path_diffs_without_item_reallocation(
     qapp: QApplication, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """行序不变的刷新走 diff 快路径：不新建 item、保留选中、只更新变化文本。"""
+    """行序不变的刷新走 diff 快路径：不新建 item、保留选中、只更新变化文本。
+
+    校验中→合并中在同一状态档位，默认排序不移动这一行。"""
     transfer = TransferInterface()
     for index in range(30):
-        transfer.add_upload_record(
-            _upload_record(f"u-{index}", f"ep{index:02d}.mkv", status="上传中"),
+        transfer.add_download_record(
+            _upload_record(
+                f"d-{index}", f"ep{index:02d}.mkv", direction="download", status="校验中"
+            ),
             render=False,
         )
-    transfer._render_upload_table()
-    transfer.upload_table.selectRow(3)
-    assert len(transfer.upload_table.selectionModel().selectedRows()) == 1
+    transfer._render_download_table()
+    transfer.download_table.selectRow(3)
+    assert len(transfer.download_table.selectionModel().selectedRows()) == 1
 
     created = [0]
     original_item = transfer_table_module.QTableWidgetItem
@@ -2228,14 +2311,14 @@ def test_render_fast_path_diffs_without_item_reallocation(
 
     monkeypatch.setattr(transfer_table_module, "QTableWidgetItem", _CountingItem)
 
-    transfer.update_record("upload", "u-5", bytes_done=50, total_bytes=100)
-    transfer.update_record("upload", "u-6", status="已暂停", can_resume=True)
+    transfer.update_record("download", "d-5", bytes_done=50, total_bytes=100)
+    transfer.update_record("download", "d-6", status="合并中")
     transfer.flush_progress_render()
 
     assert created[0] == 0
-    assert len(transfer.upload_table.selectionModel().selectedRows()) == 1
-    assert transfer.upload_table.item(5, TRANSFER_COL_PROGRESS).text().startswith("50%")
-    assert transfer.upload_table.item(6, TRANSFER_COL_STATUS).text() == "已暂停"
+    assert len(transfer.download_table.selectionModel().selectedRows()) == 1
+    assert transfer.download_table.item(5, TRANSFER_COL_PROGRESS).text().startswith("50%")
+    assert transfer.download_table.item(6, TRANSFER_COL_STATUS).text() == "合并中"
 
 
 def test_action_widgets_windowed_when_shown(qapp: QApplication) -> None:
@@ -2375,8 +2458,8 @@ def test_transfer_status_filter_in_progress_aggregates_pipeline_statuses(
     )
 
     assert _transfer_row_names(transfer, transfer.upload_table) == [
-        "queued.txt",
         "active.txt",
+        "queued.txt",
         "preparing.txt",
     ]
 
@@ -2434,8 +2517,8 @@ def test_transfer_download_filter_in_progress_aggregates_pipeline_statuses(
     )
 
     assert _transfer_row_names(transfer, transfer.download_table) == [
-        "queued.bin",
         "active.bin",
+        "queued.bin",
         "merging.bin",
     ]
 
