@@ -34,6 +34,7 @@ jobs:
     outputs:
       tag: ${{ steps.version.outputs.tag }}
       product_version: ${{ steps.version.outputs.product_version }}
+      release_notes_path: ${{ steps.version.outputs.release_notes_path }}
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -49,8 +50,14 @@ jobs:
           base_version="${{ inputs['base-version'] }}"
           product_version="${base_version#v}"
           tag="${base_version}-${date_part}-${short_sha}"
+          release_notes_path="release-notes/${base_version}.md"
+          if [[ ! -s "${release_notes_path}" ]]; then
+            echo "Missing or empty release notes: ${release_notes_path}" >&2
+            exit 1
+          fi
           echo "tag=${tag}" >> "$GITHUB_OUTPUT"
           echo "product_version=${product_version}" >> "$GITHUB_OUTPUT"
+          echo "release_notes_path=${release_notes_path}" >> "$GITHUB_OUTPUT"
           echo "Release tag: ${tag}"
 
   build:
@@ -190,6 +197,7 @@ jobs:
     needs:
       - build
       - version
+      - validate-release-notes
     runs-on: ubuntu-22.04
     timeout-minutes: 10
     steps:
@@ -210,6 +218,56 @@ jobs:
         with:
           tag_name: ${{ needs.version.outputs.tag }}
           name: ${{ needs.version.outputs.tag }}
-          body_path: CHANGELOG.md
+          body_path: ${{ needs.version.outputs.release_notes_path }}
           draft: true
           files: release-assets/*
+
+  validate-release-notes:
+    needs:
+      - version
+    runs-on: ubuntu-22.04
+    timeout-minutes: 5
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Validate release notes
+        env:
+          RELEASE_NOTES_PATH: ${{ needs.version.outputs.release_notes_path }}
+        run: |
+          python - "${RELEASE_NOTES_PATH}" <<'PY'
+          from pathlib import Path
+          import sys
+
+          path = Path(sys.argv[1])
+          text = path.read_text(encoding="utf-8")
+          allowed = ("## 改动", "## bug fix")
+          sections = {}
+          current = None
+          for raw_line in text.splitlines():
+              line = raw_line.strip()
+              if not line:
+                  continue
+              if line.startswith("#"):
+                  if line not in allowed or line in sections:
+                      raise SystemExit(
+                          "Release notes may only contain one each of "
+                          "'## 改动' and '## bug fix'"
+                      )
+                  sections[line] = []
+                  current = line
+                  continue
+              if not line.startswith("- ") or not line[2:].strip() or current is None:
+                  raise SystemExit(
+                      "Release notes may only contain headings and bullet items"
+                  )
+              sections[current].append(line)
+          if not sections:
+              raise SystemExit("Release notes must contain at least one section")
+          if any(not bullets for bullets in sections.values()):
+              raise SystemExit("Each release notes section must contain a bullet")
+          bullets = sum(len(items) for items in sections.values())
+          print(f"Validated {path}: {bullets} release note(s)")
+          PY
