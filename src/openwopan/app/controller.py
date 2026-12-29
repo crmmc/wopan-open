@@ -215,6 +215,7 @@ class ApplicationController(QObject):
             file_browser = self._dependencies.file_browser_factory(
                 restored_login.cookie_header,
                 self._dependencies.settings,
+                restored_login.session.account_id,
             )
         except Exception:
             return "file_browser_failed", None, None
@@ -321,6 +322,7 @@ class ApplicationController(QObject):
             file_browser = self._dependencies.file_browser_factory(
                 cookie_header,
                 self._dependencies.settings,
+                session.account_id,
             )
             return session, file_browser, login_result
 

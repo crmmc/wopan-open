@@ -31,7 +31,7 @@ class AppDependencies:
 
     credential_store: CredentialStore
     web_login_coordinator: WebLoginCoordinator
-    file_browser_factory: Callable[[str, AppSettings | None], FileBrowserService]
+    file_browser_factory: Callable[[str, AppSettings | None, str], FileBrowserService]
     settings: AppSettings = AppSettings()
     # Constructing the store performs no I/O; the database opens when the main
     # window builds its history adapter.

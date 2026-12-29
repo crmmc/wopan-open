@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import threading
 from collections.abc import Iterator
@@ -83,6 +84,31 @@ def test_make_upload_task_id_ignores_path_aliasing(tmp_path: Path) -> None:
     assert direct == aliased
 
 
+def test_make_upload_task_id_scopes_by_account(tmp_path: Path) -> None:
+    local_path = tmp_path / "report.bin"
+    local_path.write_bytes(b"x")
+
+    anonymous = make_upload_task_id("parent-1", local_path, None)
+    account_a = make_upload_task_id("parent-1", local_path, None, account_id="account-a")
+    account_a_again = make_upload_task_id("parent-1", local_path, None, account_id="account-a")
+    account_b = make_upload_task_id("parent-1", local_path, None, account_id="account-b")
+
+    assert account_a == account_a_again
+    assert len(account_a) == 24
+    assert len({anonymous, account_a, account_b}) == 3
+
+
+def test_make_upload_task_id_empty_account_does_not_match_legacy_formula(
+    tmp_path: Path,
+) -> None:
+    local_path = tmp_path / "report.bin"
+    local_path.write_bytes(b"x")
+    resolved = local_path.expanduser().resolve(strict=False)
+    legacy = hashlib.sha256(f"parent-1|{resolved}|".encode()).hexdigest()[:24]
+
+    assert make_upload_task_id("parent-1", local_path, None) != legacy
+
+
 def test_store_save_load_roundtrip(store: UploadTaskStore) -> None:
     state = _make_state()
     store.save(state)
@@ -100,6 +126,56 @@ def test_store_save_load_roundtrip(store: UploadTaskStore) -> None:
     assert loaded.batch_no == "20260926101010"
     assert loaded.completed_indexes == [1, 2, 3]
     assert loaded.updated_at >= loaded.created_at
+
+
+def test_store_save_load_roundtrips_account_id(store: UploadTaskStore) -> None:
+    state = UploadTaskState(
+        task_id="account-task",
+        file_name="report.bin",
+        local_path=Path("/tmp/report.bin"),
+        parent_id="parent-1",
+        upload_name=None,
+        file_size=1024,
+        file_mtime=1_700_000_000.0,
+        part_size=512,
+        total_parts=3,
+        unique_id="1730000000000",
+        batch_no="20260926101010",
+        account_id="account-a",
+    )
+    store.save(state)
+
+    loaded = store.load("account-task")
+
+    assert loaded is not None
+    assert loaded.account_id == "account-a"
+
+
+def test_store_skips_legacy_state_json_without_account_id(store: UploadTaskStore) -> None:
+    state = UploadTaskState(
+        task_id="legacy-task",
+        file_name="report.bin",
+        local_path=Path("/tmp/report.bin"),
+        parent_id="parent-1",
+        upload_name=None,
+        file_size=1024,
+        file_mtime=1_700_000_000.0,
+        part_size=512,
+        total_parts=3,
+        unique_id="1730000000000",
+        batch_no="20260926101010",
+        fid="fid-legacy",
+        completed_indexes=[1, 2],
+    )
+    store.save(state)
+    path = store.task_path("legacy-task")
+    raw = json.loads(path.read_text(encoding="utf-8"))
+    raw.pop("account_id", None)
+    path.write_text(json.dumps(raw), encoding="utf-8")
+
+    assert store.load("legacy-task") is None
+    assert store.load_all() == []
+    assert path.exists()
 
 
 def test_store_load_missing_returns_none(store: UploadTaskStore) -> None:
