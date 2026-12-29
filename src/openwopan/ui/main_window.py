@@ -4,10 +4,11 @@ import logging
 import os
 import re
 import threading
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Iterable, Sequence
 from dataclasses import dataclass, replace
 from functools import partial
 from pathlib import Path
+from time import monotonic
 from typing import TYPE_CHECKING, Any, Literal, cast
 
 from PySide6.QtCore import (
@@ -210,6 +211,23 @@ MAIN_WINDOW_DEFAULT_SIZE = (900, 600)
 # 800 时可用仅 608 必然溢出；850 起所有页所有行均有余量
 # （真机 2026-10-12，200% DPI 逻辑桌面仅 960 宽）。
 MAIN_WINDOW_MINIMUM_SIZE = (850, 600)
+# 新后端恢复下载前等待已退场后端 worker 退出的共享预算（沿用关窗 3000 ms）。
+DOWNLOAD_BACKEND_WAIT_SECONDS = SHUTDOWN_TIMEOUT_MS / 1000.0
+
+
+def _wait_retired_download_workers(
+    backends: Iterable[FileBrowserBackend], timeout_seconds: float
+) -> frozenset[str]:
+    """Wait bounded time for retired backends' download workers to exit."""
+    deadline = monotonic() + max(0.0, timeout_seconds)
+    active: set[str] = set()
+    for backend in backends:
+        wait_for_workers = getattr(backend, "wait_for_download_workers", None)
+        if not callable(wait_for_workers):
+            continue
+        remaining = max(0.0, deadline - monotonic())
+        active.update(wait_for_workers(remaining))
+    return frozenset(active)
 
 
 def _join_distinct_errors(*errors: str | None) -> str:
@@ -1588,6 +1606,7 @@ class MainWindow(_MainWindowBase):
         self._download_reserved_targets: set[Path] = set()
         self._download_recovery_done = False
         self._download_recovery_failed = False
+        self._retired_download_backends: list[FileBrowserBackend] = []
         self._upload_recovery_done = False
         self._download_operations: list[tuple[str, str, Callable[[], object]]] = []
         self._upload_task_id: str | None = None
@@ -2002,6 +2021,7 @@ class MainWindow(_MainWindowBase):
             # 任务由新 backend 的恢复流程按持久化状态重新入队。
             # 先同步摘 sink，旧 hub 的待交付批次不得再触碰本窗口。
             self._detach_event_sinks()
+            self._retire_download_backend(self._file_browser)
             close_downloads = getattr(self._file_browser, "close_downloads", None)
             if callable(close_downloads):
                 try:
@@ -2277,6 +2297,7 @@ class MainWindow(_MainWindowBase):
         if file_browser is not None:
             # 先同步摘 sink：旧 hub 的待交付批次不得再触碰已解绑的窗口。
             self._detach_event_sinks()
+            self._retire_download_backend(file_browser)
             close_downloads = getattr(file_browser, "close_downloads", None)
             close_uploads = getattr(file_browser, "close_uploads", None)
             if callable(close_downloads) or callable(close_uploads):
@@ -2317,6 +2338,11 @@ class MainWindow(_MainWindowBase):
 
     def _ignore_backend_close_result(self, result: object) -> None:
         pass
+
+    def _retire_download_backend(self, backend: FileBrowserBackend) -> None:
+        """Keep a replaced/logged-out backend until its download workers exit."""
+        if not any(retired is backend for retired in self._retired_download_backends):
+            self._retired_download_backends.append(backend)
 
     def _log_backend_close_failure(self, message: str) -> None:
         LOGGER.warning("main_window.detach.close_backend_failed error=%s", message)
@@ -5687,9 +5713,17 @@ class MainWindow(_MainWindowBase):
         # 重新登录会再次触发 set_file_browser，二次恢复会把同一批持久化
         # 下载重新入队。
         self._download_recovery_done = True
+        retired = tuple(self._retired_download_backends)
+
+        def recover_after_retired_workers() -> object:
+            skip_ids = _wait_retired_download_workers(
+                retired, DOWNLOAD_BACKEND_WAIT_SECONDS
+            )
+            return recover(skip_task_ids=tuple(sorted(skip_ids)))
+
         self._tasks.run(
             "download_recovery",
-            recover,
+            recover_after_retired_workers,
             on_succeeded=self._on_download_recovery_succeeded,
             on_failed=self._on_download_recovery_failed,
             on_login_required=self._on_download_recovery_failed,

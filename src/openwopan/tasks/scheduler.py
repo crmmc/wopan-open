@@ -205,6 +205,7 @@ class DownloadScheduler:
         self._executor = executor
         self._pool = _DaemonDownloadPool(self._pool_max_workers)
         self._lock = threading.RLock()
+        self._idle_condition = threading.Condition(self._lock)
         self._tasks: dict[str, DownloadTaskInput] = {}
         self._states: dict[str, DownloadTaskState] = {}
         self._controls: dict[str, DownloadTaskControl] = {}
@@ -367,6 +368,17 @@ class DownloadScheduler:
         with self._lock:
             return tuple(self._futures)
 
+    def wait_for_active_tasks(self, timeout: float) -> tuple[str, ...]:
+        """Wait up to ``timeout`` seconds for in-flight workers to finish."""
+        deadline = time.monotonic() + max(0.0, timeout)
+        with self._idle_condition:
+            while self._futures:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    break
+                self._idle_condition.wait(remaining)
+            return tuple(self._futures)
+
     def close(self, *, wait: bool = True) -> None:
         """Stop accepting work and cooperatively cancel active tasks."""
         with self._lock:
@@ -464,6 +476,7 @@ class DownloadScheduler:
         self._controls.pop(task_id, None)
         self._active_connections.pop(task_id, None)
         self._last_progress_persisted.pop(task_id, None)
+        self._idle_condition.notify_all()
 
     def _progress(self, task_id: str, done: int, total: int | None) -> None:
         with self._lock:

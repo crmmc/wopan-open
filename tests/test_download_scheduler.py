@@ -989,3 +989,43 @@ def test_daemon_pool_repeated_cancel_shutdown_skips_stop_sentinels() -> None:
     finally:
         release.set()
         pool.shutdown(wait=True)
+
+
+def test_wait_for_active_tasks_times_out_with_inflight_ids_and_returns_after_release(
+    tmp_path: Path,
+) -> None:
+    started = threading.Event()
+    release = threading.Event()
+
+    def execute(
+        task: DownloadTaskInput,
+        _control: DownloadTaskControl,
+        _callbacks: DownloadCallbacks,
+    ) -> DownloadResult:
+        started.set()
+        assert release.wait(5)
+        return DownloadResult("已完成", task.task_id, task.local_path)
+
+    scheduler = DownloadScheduler(max_concurrent_downloads=1, executor=execute)
+    try:
+        scheduler.submit(_task(tmp_path, "blocked"))
+        assert started.wait(2.0)
+        began = time.monotonic()
+        assert scheduler.wait_for_active_tasks(0.05) == ("blocked",)
+        assert time.monotonic() - began < 1.0
+        assert scheduler.wait_for_active_tasks(0.0) == ("blocked",)
+        release.set()
+        assert scheduler.wait_for_active_tasks(1.0) == ()
+    finally:
+        release.set()
+        scheduler.close()
+
+
+def test_wait_for_active_tasks_without_active_tasks_returns_empty() -> None:
+    scheduler = DownloadScheduler(max_concurrent_downloads=1)
+    try:
+        began = time.monotonic()
+        assert scheduler.wait_for_active_tasks(5.0) == ()
+        assert time.monotonic() - began < 1.0
+    finally:
+        scheduler.close()

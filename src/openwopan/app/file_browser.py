@@ -4,7 +4,7 @@ import logging
 import threading
 import time
 import uuid
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Iterable, Sequence
 from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Protocol, cast
@@ -19,6 +19,7 @@ from openwopan.app.socket_registry import (
 from openwopan.storage.settings import AppSettings
 from openwopan.tasks.download import (
     DownloadTaskRecord,
+    DownloadTaskState,
     DownloadTaskStore,
     make_download_task_id,
 )
@@ -180,7 +181,9 @@ class FileBrowserBackend(Protocol):
     def cancel_download(self, task_id: str, *, cleanup: bool = False) -> bool:
         """Cancel one download task."""
 
-    def recover_downloads(self) -> tuple[DownloadTaskRecord, ...]:
+    def recover_downloads(
+        self, *, skip_task_ids: Iterable[str] = ()
+    ) -> tuple[DownloadTaskRecord, ...]:
         """Restore persisted download tasks."""
 
     def download_records(self) -> tuple[DownloadTaskRecord, ...]:
@@ -242,6 +245,12 @@ def _merge_existing_item(items: dict[str, WopanItem], name: str) -> WopanItem | 
 def _server_name_taken(taken: set[str], name: str) -> bool:
     """Whether ``name`` collides with taken cloud names, truncation-aware."""
     return name in taken or server_file_name(name) in taken
+
+
+def _mark_download_paused(state: DownloadTaskState) -> None:
+    """Normalize a held download state without touching its parts."""
+    state.status = "已暂停"
+    state.error = ""
 
 
 class FileBrowserService:
@@ -613,13 +622,23 @@ class FileBrowserService:
         """Cancel one queued or active download task."""
         return self._download_scheduler.cancel(task_id, cleanup=cleanup)
 
-    def recover_downloads(self) -> tuple[DownloadTaskRecord, ...]:
+    def recover_downloads(
+        self, *, skip_task_ids: Iterable[str] = ()
+    ) -> tuple[DownloadTaskRecord, ...]:
         """Resolve persisted download ids and requeue recoverable tasks."""
+        skipped = frozenset(skip_task_ids)
         tasks: list[DownloadTaskInput] = []
         for state in self._download_store.load_all():
             if state.status in {"已完成", "已取消"}:
                 continue
+            held = state.task_id in skipped
+            if held and state.status not in {"已暂停", "失败"}:
+                # update() re-reads the latest part rows instead of saving the
+                # load_all snapshot over a still-running old worker's writes.
+                state = self._download_store.update(state.task_id, _mark_download_paused)
             if not state.download_id:
+                if held:
+                    continue
                 state.status = "失败"
                 state.error = "文件缺少下载标识，请刷新后重试"
                 self._download_store.save(state)
@@ -627,6 +646,8 @@ class FileBrowserService:
             try:
                 download_info = self._resolve_download_info(state.download_id)
             except FileBrowserError as exc:
+                if held:
+                    continue
                 state.status = "失败"
                 state.error = str(exc)
                 self._download_store.save(state)
@@ -643,6 +664,11 @@ class FileBrowserService:
             )
         self._download_scheduler.recover(tasks)
         return self.download_records()
+
+    def wait_for_download_workers(self, timeout: float) -> tuple[str, ...]:
+        """Request cooperative pause and wait up to ``timeout`` for workers."""
+        self.close_downloads(wait=False)
+        return self._download_scheduler.wait_for_active_tasks(timeout)
 
     def close_downloads(self, *, wait: bool = True) -> None:
         """Close the download scheduler and its worker pool."""

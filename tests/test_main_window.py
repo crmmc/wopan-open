@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import time
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Iterable, Sequence
 from datetime import datetime
 from pathlib import Path
 from types import SimpleNamespace
@@ -1469,7 +1469,7 @@ class QueuedFileBrowser(FakeFileBrowser):
     def set_download_event_callback(self, callback: object) -> None:
         self._download_callback = callback
 
-    def recover_downloads(self) -> tuple[object, ...]:
+    def recover_downloads(self, *, skip_task_ids: Iterable[str] = ()) -> tuple[object, ...]:
         return ()
 
     def submit_download(self, item: WopanItem, local_path: Path) -> str:

@@ -9,7 +9,7 @@ import subprocess
 import sys
 import threading
 import time
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Iterable, Sequence
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -119,6 +119,7 @@ def _sync_worker_tests(request: pytest.FixtureRequest) -> None:
         "test_transfer_purge_runs_off_gui_thread",
         "test_close_window_logs_timeout_and_accepts_close",
         "test_abandoned_thread_leaves_keep_alive_when_finished",
+        "test_relogin_download_recovery_waits_retired_off_gui_thread",
     }
     if request.node.name.split("[", 1)[0] not in real_thread_tests:
         request.getfixturevalue("sync_threads")
@@ -4147,7 +4148,7 @@ def test_download_recovery_reruns_when_relogin_beats_inflight_thread(
     让新调度器认领持久化任务；关闭途中不补跑。"""
 
     class RecoverDownloadsBrowser(WorkerFileBrowser):
-        def recover_downloads(self) -> tuple[object, ...]:
+        def recover_downloads(self, *, skip_task_ids: Iterable[str] = ()) -> tuple[object, ...]:
             return ()
 
     window = MainWindow(RecoverDownloadsBrowser())
@@ -4378,7 +4379,7 @@ def test_download_recovery_runs_once_per_session(qapp: QApplication) -> None:
             super().__init__()
             self.recover_calls = 0
 
-        def recover_downloads(self) -> tuple[object, ...]:
+        def recover_downloads(self, *, skip_task_ids: Iterable[str] = ()) -> tuple[object, ...]:
             self.recover_calls += 1
             return ()
 
@@ -9309,3 +9310,250 @@ def test_detach_file_browser_clears_event_sinks_before_closing_backend(
         time.sleep(0.005)
     assert browser.sinks_at_close == (None, None)
     assert window._file_browser is None
+
+
+def _synthetic_download_record(
+    task_id: str,
+    *,
+    status: str = "已暂停",
+    supports_resume: bool = True,
+) -> SimpleNamespace:
+    return SimpleNamespace(
+        task_id=task_id,
+        name=f"{task_id}.bin",
+        target_path=Path(f"/tmp/{task_id}.bin"),
+        status=status,
+        total_bytes=10,
+        bytes_done=0,
+        active_connections=0,
+        max_connections=1,
+        supports_resume=supports_resume,
+    )
+
+
+class _RetiredWaitBrowser(WorkerFileBrowser):
+    """Old backend whose retired download workers report still-running ids."""
+
+    def __init__(self, events: list[str], skip_ids: tuple[str, ...]) -> None:
+        super().__init__()
+        self.events = events
+        self.skip_ids = skip_ids
+        self.wait_timeouts: list[float] = []
+
+    def wait_for_download_workers(self, timeout: float) -> tuple[str, ...]:
+        self.events.append("wait")
+        self.wait_timeouts.append(timeout)
+        return self.skip_ids
+
+
+class _RecordingRecoveryBrowser(WorkerFileBrowser):
+    def __init__(self, events: list[str], records: tuple[object, ...] = ()) -> None:
+        super().__init__()
+        self.events = events
+        self.records = records
+        self.recover_calls: list[tuple[str, ...]] = []
+
+    def recover_downloads(self, *, skip_task_ids: Iterable[str] = ()) -> tuple[object, ...]:
+        self.events.append("recover")
+        self.recover_calls.append(tuple(skip_task_ids))
+        return self.records
+
+
+class _FailingWaitBrowser(WorkerFileBrowser):
+    def wait_for_download_workers(self, timeout: float) -> tuple[str, ...]:
+        raise RuntimeError("old wait failed")
+
+
+def test_set_file_browser_waits_retired_download_workers_before_recovery(
+    qapp: QApplication, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """CR-06: new backend recovery waits old workers and passes held ids."""
+    monkeypatch.setattr(main_window_module, "DOWNLOAD_BACKEND_WAIT_SECONDS", 0.25)
+    events: list[str] = []
+    old = _RetiredWaitBrowser(events, ("delayed-task",))
+    new = _RecordingRecoveryBrowser(events, (_synthetic_download_record("delayed-task"),))
+    window = MainWindow(old)
+
+    window.set_file_browser(new)
+
+    assert events == ["wait", "recover"]
+    assert old.wait_timeouts and 0 < old.wait_timeouts[0] <= 0.25
+    assert new.recover_calls == [("delayed-task",)]
+    row = window.transfer_interface._find_record("download", "delayed-task")
+    assert row is not None
+    assert row.status == "已暂停"
+    assert row.can_resume is True
+
+
+def test_set_file_browser_retired_worker_exits_within_budget(
+    qapp: QApplication, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """CR-06: old workers exiting inside the budget recover normally."""
+    monkeypatch.setattr(main_window_module, "DOWNLOAD_BACKEND_WAIT_SECONDS", 0.05)
+    events: list[str] = []
+    old = _RetiredWaitBrowser(events, ())
+    new = _RecordingRecoveryBrowser(
+        events,
+        (_synthetic_download_record("resumed-task", status="等待中", supports_resume=False),),
+    )
+    window = MainWindow(old)
+
+    window.set_file_browser(new)
+
+    assert events == ["wait", "recover"]
+    assert new.recover_calls == [()]
+    row = window.transfer_interface._find_record("download", "resumed-task")
+    assert row is not None and row.status == "等待中"
+
+
+def test_backend_wait_missing_method_recovers_without_skips(
+    qapp: QApplication,
+) -> None:
+    """Backends without the optional wait method are treated as idle."""
+    events: list[str] = []
+    old = WorkerFileBrowser()
+    new = _RecordingRecoveryBrowser(
+        events,
+        (_synthetic_download_record("resumed-task", status="等待中", supports_resume=False),),
+    )
+    window = MainWindow(old)
+
+    window.set_file_browser(new)
+
+    assert events == ["recover"]
+    assert new.recover_calls == [()]
+    row = window.transfer_interface._find_record("download", "resumed-task")
+    assert row is not None and row.status == "等待中"
+
+
+def test_detach_then_relogin_waits_retired_download_workers(
+    qapp: QApplication,
+) -> None:
+    """CR-06: logout retires the backend and the next login waits it."""
+    events: list[str] = []
+    old = _RetiredWaitBrowser(events, ("delayed-task",))
+    new = _RecordingRecoveryBrowser(events, (_synthetic_download_record("delayed-task"),))
+    window = MainWindow(old)
+
+    window.detach_file_browser()
+    window.set_file_browser(new)
+
+    assert events == ["wait", "recover"]
+    assert window._retired_download_backends == [old]
+    assert new.recover_calls == [("delayed-task",)]
+    row = window.transfer_interface._find_record("download", "delayed-task")
+    assert row is not None and row.status == "已暂停"
+
+
+def test_retired_download_backends_deduplicate_by_identity(
+    qapp: QApplication,
+) -> None:
+    old = WorkerFileBrowser()
+    new = WorkerFileBrowser()
+    window = MainWindow()
+
+    window._retire_download_backend(old)
+    window._retire_download_backend(old)
+    window._retire_download_backend(new)
+
+    assert window._retired_download_backends == [old, new]
+
+
+def test_relogin_download_recovery_wait_failure_normalizes_paused(
+    qapp: QApplication,
+) -> None:
+    """CR-06: a failing old-backend wait fails the recovery safely."""
+    old = _FailingWaitBrowser()
+    new = _RecordingRecoveryBrowser([], ())
+    window = MainWindow(old)
+    window.transfer_interface.add_download_record(
+        TransferRecord(
+            task_id="dl-1",
+            direction="download",
+            name="x.bin",
+            size=10,
+            target_path=Path("/tmp/x.bin"),
+            status="下载中",
+        )
+    )
+
+    window.set_file_browser(new)
+
+    assert new.recover_calls == []
+    row = window.transfer_interface._find_record("download", "dl-1")
+    assert row is not None
+    assert row.status == "已暂停" and row.can_resume
+    assert "恢复下载任务失败" in row.error
+
+
+def test_retired_download_workers_share_wait_budget(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    times = iter([10.0, 10.02, 10.4])
+    monkeypatch.setattr(main_window_module, "monotonic", lambda: next(times))
+    calls: list[float] = []
+
+    class _Waiter:
+        def __init__(self, ids: tuple[str, ...]) -> None:
+            self.ids = ids
+
+        def wait_for_download_workers(self, timeout: float) -> tuple[str, ...]:
+            calls.append(timeout)
+            return self.ids
+
+    class _NoWait:
+        pass
+
+    skipped = main_window_module._wait_retired_download_workers(
+        (_Waiter(("one",)), _NoWait(), _Waiter(("two",))), 0.5  # type: ignore[arg-type]
+    )
+
+    assert skipped == frozenset({"one", "two"})
+    assert calls == [pytest.approx(0.48), pytest.approx(0.1)]
+
+
+def test_relogin_download_recovery_waits_retired_off_gui_thread(
+    qapp: QApplication, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """CR-06: waiting for old download workers never blocks the GUI thread."""
+    monkeypatch.setattr(main_window_module, "DOWNLOAD_BACKEND_WAIT_SECONDS", 0.2)
+    entered = threading.Event()
+    release = threading.Event()
+    events: list[str] = []
+    gui_thread = threading.get_ident()
+
+    class _BlockingRetiredBrowser(WorkerFileBrowser):
+        def __init__(self) -> None:
+            super().__init__()
+            self.wait_threads: list[int] = []
+
+        def wait_for_download_workers(self, timeout: float) -> tuple[str, ...]:
+            self.wait_threads.append(threading.get_ident())
+            events.append("wait")
+            entered.set()
+            assert release.wait(5.0)
+            return ("delayed-task",)
+
+    old = _BlockingRetiredBrowser()
+    new = _RecordingRecoveryBrowser(events, (_synthetic_download_record("delayed-task"),))
+    window = MainWindow(old)
+    try:
+        began = time.monotonic()
+        window.set_file_browser(new)
+        assert time.monotonic() - began < 1.0
+        assert _wait_until(qapp, entered.is_set)
+        assert old.wait_threads and old.wait_threads[0] != gui_thread
+        assert new.recover_calls == []
+        release.set()
+        assert _wait_until(
+            qapp,
+            lambda: new.recover_calls == [("delayed-task",)]
+            and window.transfer_interface._find_record("download", "delayed-task") is not None,
+        )
+        assert events == ["wait", "recover"]
+        row = window.transfer_interface._find_record("download", "delayed-task")
+        assert row is not None and row.status == "已暂停" and row.can_resume
+    finally:
+        release.set()
+        assert _wait_until(qapp, lambda: not window._tasks.busy("download_recovery"))
+        assert _wait_until(qapp, lambda: not window.directory_busy())
