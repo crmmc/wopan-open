@@ -238,10 +238,12 @@ def test_main_handles_session_marker_and_crash_dialogs(
         web_login_coordinator=object(),
         file_browser_factory=object(),
         transfer_record_store=None,
+        session_socket_registry=None,
     )
     store_path = tmp_path / "local_store.sqlite3"
     events: list[str] = []
     window_kwargs: list[dict[str, object]] = []
+    controller_wait_calls: list[str] = []
 
     def _migrate() -> str:
         events.append("migrate")
@@ -286,11 +288,14 @@ def test_main_handles_session_marker_and_crash_dialogs(
         return SimpleNamespace(show=lambda: None)
 
     monkeypatch.setattr(main_module, "MainWindow", _make_main_window)
-    monkeypatch.setattr(
-        main_module,
-        "ApplicationController",
-        lambda *_args: SimpleNamespace(start=lambda: None),
-    )
+    def _fake_controller(*_args: object) -> SimpleNamespace:
+        def _wait_for_workers(*_args: object, **_kwargs: object) -> bool:
+            controller_wait_calls.append("wait_for_workers")
+            return True
+
+        return SimpleNamespace(start=lambda: None, wait_for_workers=_wait_for_workers)
+
+    monkeypatch.setattr(main_module, "ApplicationController", _fake_controller)
     monkeypatch.setattr(
         main_module.QTimer,
         "singleShot",
@@ -341,4 +346,86 @@ def test_main_handles_session_marker_and_crash_dialogs(
     else:
         assert len(deferred) == 1
         assert notice_paths == []
+    assert not marker_path.exists()
+    assert controller_wait_calls == ["wait_for_workers"]
+
+
+def test_main_wait_for_workers_before_exit_bounded_cleanup(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    log_path = tmp_path / "openwopan.log"
+    marker_path = session_marker_path(log_path)
+    events: list[str] = []
+    marker_exists_during_wait: list[bool] = []
+
+    class _FakeApplication:
+        setHighDpiScaleFactorRoundingPolicy = staticmethod(lambda _policy: None)
+
+        def __init__(self, _args: list[str]) -> None:
+            pass
+
+        def setAttribute(self, *_args: object) -> None:
+            pass
+
+        def installTranslator(self, _translator: object) -> None:
+            pass
+
+        def setFont(self, _font: object) -> None:
+            pass
+
+        def quit(self) -> None:
+            pass
+
+        exec = _static_exec_result(0)
+
+    dependencies = SimpleNamespace(
+        credential_store=object(),
+        web_login_coordinator=object(),
+        file_browser_factory=object(),
+        transfer_record_store=None,
+        session_socket_registry=None,
+    )
+
+    def _wait_for_workers(*_args: object, **_kwargs: object) -> bool:
+        events.append("wait_for_workers")
+        marker_exists_during_wait.append(marker_path.exists())
+        return True
+
+    monkeypatch.setattr(main_module, "migrate_legacy_settings", lambda: "no_legacy_file")
+    monkeypatch.setattr(main_module, "load_app_settings", lambda: AppSettings())
+    monkeypatch.setattr(
+        main_module, "ensure_app_settings", lambda _settings: tmp_path / "local_store.sqlite3"
+    )
+    monkeypatch.setattr(main_module, "configure_logging", lambda _settings: log_path)
+    monkeypatch.setattr(
+        main_module, "install_crash_reporting", lambda _path, on_crash=None: None
+    )
+    monkeypatch.setattr(main_module, "QApplication", _FakeApplication)
+    monkeypatch.setattr(main_module, "FluentTranslator", lambda: object())
+    monkeypatch.setattr(main_module, "setTheme", lambda _theme: None)
+    monkeypatch.setattr(main_module, "install_linux_frameless_workaround", lambda: False)
+    monkeypatch.setattr(main_module, "install_linux_edge_resize_handles", lambda _window: None)
+    monkeypatch.setattr(main_module, "build_dependencies", lambda: dependencies)
+    monkeypatch.setattr(main_module, "AppDependencies", lambda **kwargs: SimpleNamespace(**kwargs))
+    monkeypatch.setattr(
+        main_module,
+        "MainWindow",
+        lambda **_kwargs: SimpleNamespace(show=lambda: None),
+    )
+    monkeypatch.setattr(
+        main_module,
+        "ApplicationController",
+        lambda *_args: SimpleNamespace(start=lambda: None, wait_for_workers=_wait_for_workers),
+    )
+    monkeypatch.setattr(
+        main_module.QTimer,
+        "singleShot",
+        staticmethod(lambda _ms, _callback: None),
+    )
+    monkeypatch.setenv(main_module.SMOKE_TEST_ENV, "1")
+
+    assert main_module.main(["openwopan"]) == 0
+
+    assert events == ["wait_for_workers"]
+    assert marker_exists_during_wait == [True]
     assert not marker_path.exists()

@@ -10,7 +10,7 @@ from typing import Any
 
 import pytest
 from credential_doubles import memory_credential_store
-from PySide6.QtCore import QEvent, QObject
+from PySide6.QtCore import QCoreApplication, QEvent, QObject
 from PySide6.QtCore import QThread as RealQThread
 from PySide6.QtWidgets import QApplication
 
@@ -28,6 +28,7 @@ from openwopan.storage.credentials import CredentialStore
 from openwopan.storage.local_store import LocalStore
 from openwopan.storage.settings import AppSettings
 from openwopan.ui.main_window import MainWindow
+from openwopan.wopan.client import TOKEN_COOKIE_NAME
 from openwopan.wopan.models import (
     WopanCloudUsage,
     WopanItem,
@@ -1031,3 +1032,341 @@ def test_controller_complete_login_updates_main_window_on_gui_thread(
     assert worker_thread_ids[0] != gui_thread_id
     assert persist_thread_ids == [gui_thread_id]
     assert handler_thread_ids == [gui_thread_id]
+
+
+class _BlockingRestoreCoordinator:
+    def __init__(self) -> None:
+        self.entered = threading.Event()
+        self.release = threading.Event()
+
+    def restore_last_session(self) -> RestoredWebLogin | None:
+        self.entered.set()
+        assert self.release.wait(5.0)
+        return None
+
+
+class _BlockingValidateCoordinator:
+    def __init__(self) -> None:
+        self.entered = threading.Event()
+        self.release = threading.Event()
+
+    def validate(self, login_result: Any) -> AuthSession:
+        self.entered.set()
+        assert self.release.wait(5.0)
+        return AuthSession(account_id="user-1", display_name="User One")
+
+    def persist(self, session: AuthSession, login_result: Any) -> None:
+        pass
+
+    def restore_last_session(self) -> RestoredWebLogin | None:
+        return None
+
+
+class _RecordingRegistry:
+    def __init__(self, *, fail: bool = False) -> None:
+        self.fail = fail
+        self.shutdown_calls = 0
+
+    def shutdown_all(self) -> None:
+        self.shutdown_calls += 1
+        if self.fail:
+            raise RuntimeError("socket shutdown failed")
+
+
+def _use_real_controller_threads(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(controller_module, "QThread", RealQThread)
+    monkeypatch.setattr(
+        controller_module.ControllerOperationWorker,
+        "moveToThread",
+        QObject.moveToThread,
+    )
+
+
+def _controller_with_coordinator(
+    coordinator: object,
+    **dependency_kwargs: Any,
+) -> tuple[ApplicationController, MainWindow, FakeLoginWindow]:
+    login_window = FakeLoginWindow()
+    dependencies = AppDependencies(
+        credential_store=memory_credential_store(),
+        web_login_coordinator=coordinator,  # type: ignore[arg-type]
+        file_browser_factory=lambda _cookie, _settings: FakeFileBrowser(),  # type: ignore[arg-type]
+        settings=AppSettings(),
+        **dependency_kwargs,
+    )
+    window = MainWindow()
+    controller = ApplicationController(
+        dependencies,
+        window,
+        lambda: login_window,  # type: ignore[arg-type]
+        lambda: None,
+    )
+    return controller, window, login_window
+
+
+def _thread_running(thread: RealQThread | None) -> bool:
+    if thread is None:
+        return False
+    try:
+        return thread.isRunning()
+    except RuntimeError:
+        return False
+
+
+def _settle_thread(qapp: QApplication, thread: RealQThread | None) -> None:
+    if thread is None:
+        return
+    deadline = time.monotonic() + 2.0
+    while time.monotonic() < deadline and _thread_running(thread):
+        qapp.processEvents()
+        time.sleep(0.005)
+    try:
+        thread.wait(1000)
+    except RuntimeError:
+        pass
+
+
+def test_stop_accepting_detaches_running_restore_thread_and_wait_for_workers_reaps_it(
+    qapp: QApplication, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    coordinator = _BlockingRestoreCoordinator()
+    controller, window, _login = _controller_with_coordinator(coordinator)
+    _use_real_controller_threads(monkeypatch)
+    thread: RealQThread | None = None
+    controller.start()
+    try:
+        assert _wait_until(qapp, coordinator.entered.is_set, 2.0)
+        thread = controller._restore_thread
+        worker = controller._restore_worker
+        assert isinstance(thread, RealQThread)
+        assert thread.isRunning()
+        assert thread.parent() is controller
+
+        controller.stop_accepting()
+
+        assert controller._restore_thread is None
+        assert controller._restore_worker is None
+        assert thread.parent() is None
+        assert [released_thread for released_thread, _ in controller._released_threads] == [
+            thread
+        ]
+        assert any(
+            kept is thread and kept_worker is worker
+            for kept, kept_worker in controller_module._THREAD_KEEP_ALIVE
+        )
+        assert thread.isRunning()
+
+        threading.Timer(0.05, coordinator.release.set).start()
+        started = time.monotonic()
+        assert controller.wait_for_workers(1000) is True
+        assert time.monotonic() - started < 1.0
+        assert controller._released_threads == []
+        assert controller_module._THREAD_KEEP_ALIVE == set()
+        assert not thread.isRunning()
+    finally:
+        coordinator.release.set()
+        _settle_thread(qapp, thread)
+        window.close()
+        _wait_until(qapp, lambda: window._shutdown_complete, 2.0)
+
+
+def test_stop_accepting_does_not_detach_stopped_thread(
+    qapp: object,
+) -> None:
+    controller, _window, _login = _controller_with_coordinator(_BlockingRestoreCoordinator())
+    thread = RealQThread(controller)
+    worker = ControllerOperationWorker(lambda: None)
+    controller._restore_thread = thread
+    controller._restore_worker = worker
+
+    controller.stop_accepting()
+
+    assert controller._restore_thread is thread
+    assert controller._restore_worker is worker
+    assert controller._released_threads == []
+    assert controller_module._THREAD_KEEP_ALIVE == set()
+    assert controller.wait_for_workers(100) is True
+    assert controller._restore_thread is thread
+    controller._restore_thread = None
+    controller._restore_worker = None
+    thread.deleteLater()
+
+
+def test_wait_for_workers_without_threads_stops_accepting(qapp: object) -> None:
+    controller, _window, _login = _controller_with_coordinator(_BlockingRestoreCoordinator())
+
+    assert controller._accepting is True
+    assert controller.wait_for_workers() is True
+    assert controller._accepting is False
+
+
+def test_wait_for_workers_timeout_is_bounded_and_logs(
+    qapp: QApplication,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    caplog.set_level(logging.INFO, logger="openwopan.app.controller")
+    coordinator = _BlockingRestoreCoordinator()
+    controller, window, _login = _controller_with_coordinator(coordinator)
+    _use_real_controller_threads(monkeypatch)
+    thread: RealQThread | None = None
+    controller.start()
+    try:
+        assert _wait_until(qapp, coordinator.entered.is_set, 2.0)
+        thread = controller._restore_thread
+        assert isinstance(thread, RealQThread)
+        controller.stop_accepting()
+
+        started = time.monotonic()
+        assert controller.wait_for_workers(timeout_ms=50) is False
+        assert time.monotonic() - started < 0.5
+        assert "controller.shutdown.worker_timeout" in caplog.text
+        assert [released_thread for released_thread, _ in controller._released_threads] == [
+            thread
+        ]
+        assert any(kept is thread for kept, _worker in controller_module._THREAD_KEEP_ALIVE)
+
+        coordinator.release.set()
+        assert controller.wait_for_workers(1000) is True
+        assert controller._released_threads == []
+        assert controller_module._THREAD_KEEP_ALIVE == set()
+    finally:
+        coordinator.release.set()
+        _settle_thread(qapp, thread)
+        window.close()
+        _wait_until(qapp, lambda: window._shutdown_complete, 2.0)
+
+
+def test_wait_for_workers_discards_released_thread_that_already_stopped(
+    qapp: QApplication, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    coordinator = _BlockingRestoreCoordinator()
+    controller, window, _login = _controller_with_coordinator(coordinator)
+    _use_real_controller_threads(monkeypatch)
+    thread: RealQThread | None = None
+    controller.start()
+    try:
+        assert _wait_until(qapp, coordinator.entered.is_set, 2.0)
+        thread = controller._restore_thread
+        assert isinstance(thread, RealQThread)
+        controller.stop_accepting()
+        coordinator.release.set()
+        assert thread.wait(2000) is True
+        assert [released_thread for released_thread, _ in controller._released_threads] == [
+            thread
+        ]
+        assert any(kept is thread for kept, _worker in controller_module._THREAD_KEEP_ALIVE)
+
+        assert controller.wait_for_workers(1000) is True
+        assert controller._released_threads == []
+        assert controller_module._THREAD_KEEP_ALIVE == set()
+    finally:
+        coordinator.release.set()
+        _settle_thread(qapp, thread)
+        window.close()
+        _wait_until(qapp, lambda: window._shutdown_complete, 2.0)
+
+
+def test_wait_for_workers_discards_released_thread_deleted_after_finish(
+    qapp: QApplication, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    coordinator = _BlockingRestoreCoordinator()
+    controller, window, _login = _controller_with_coordinator(coordinator)
+    _use_real_controller_threads(monkeypatch)
+    thread: RealQThread | None = None
+    controller.start()
+    try:
+        assert _wait_until(qapp, coordinator.entered.is_set, 2.0)
+        thread = controller._restore_thread
+        assert isinstance(thread, RealQThread)
+        controller.stop_accepting()
+        coordinator.release.set()
+        assert _wait_until(qapp, lambda: not _thread_running(thread), 2.0)
+        # The queued ``finished`` cleanup calls ``deleteLater()``; flush it so
+        # the released wrapper points at an already-deleted C++ QThread.
+        QCoreApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete)
+        qapp.processEvents()
+        QCoreApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete)
+        assert controller._thread_is_running(thread) is False
+
+        assert controller.wait_for_workers(1000) is True
+        assert controller._released_threads == []
+        assert controller_module._THREAD_KEEP_ALIVE == set()
+    finally:
+        coordinator.release.set()
+        _settle_thread(qapp, thread)
+        window.close()
+        _wait_until(qapp, lambda: window._shutdown_complete, 2.0)
+
+
+def test_stop_accepting_detaches_running_login_thread(
+    qapp: QApplication, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    coordinator = _BlockingValidateCoordinator()
+    controller, window, login_window = _controller_with_coordinator(coordinator)
+    _use_real_controller_threads(monkeypatch)
+    thread: RealQThread | None = None
+    controller.prompt_login()
+    try:
+        controller.complete_login(f"{TOKEN_COOKIE_NAME}=synthetic-token")
+        assert _wait_until(qapp, coordinator.entered.is_set, 2.0)
+        thread = controller._login_thread
+        worker = controller._login_worker
+        assert isinstance(thread, RealQThread)
+        assert thread.isRunning()
+
+        controller.stop_accepting()
+
+        assert controller._login_thread is None
+        assert controller._login_worker is None
+        assert thread.parent() is None
+        assert [released_thread for released_thread, _ in controller._released_threads] == [
+            thread
+        ]
+        assert any(
+            kept is thread and kept_worker is worker
+            for kept, kept_worker in controller_module._THREAD_KEEP_ALIVE
+        )
+
+        threading.Timer(0.05, coordinator.release.set).start()
+        assert controller.wait_for_workers(1000) is True
+        assert controller._released_threads == []
+        assert controller_module._THREAD_KEEP_ALIVE == set()
+
+        qapp.processEvents()
+        assert window.auth_session() is None
+        assert login_window.closed is False
+    finally:
+        coordinator.release.set()
+        _settle_thread(qapp, thread)
+        window.close()
+        _wait_until(qapp, lambda: window._shutdown_complete, 2.0)
+
+
+def test_stop_accepting_shutdown_network_calls_registry(qapp: object) -> None:
+    registry = _RecordingRegistry()
+    controller, _window, _login = _controller_with_coordinator(
+        _BlockingRestoreCoordinator(), session_socket_registry=registry
+    )
+
+    controller.stop_accepting()
+    controller.stop_accepting()
+
+    assert registry.shutdown_calls == 1
+
+
+def test_stop_accepting_shutdown_network_failure_is_logged_without_secrets(
+    qapp: object, caplog: pytest.LogCaptureFixture
+) -> None:
+    caplog.set_level(logging.DEBUG, logger="openwopan.app.controller")
+    registry = _RecordingRegistry(fail=True)
+    controller, _window, _login = _controller_with_coordinator(
+        _BlockingRestoreCoordinator(), session_socket_registry=registry
+    )
+
+    controller.stop_accepting()
+
+    assert registry.shutdown_calls == 1
+    assert "controller.shutdown.network_close_failed" in caplog.text
+    assert "synthetic" not in caplog.text
+    assert "https://" not in caplog.text

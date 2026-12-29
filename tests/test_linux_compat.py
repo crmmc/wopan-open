@@ -180,6 +180,7 @@ def test_main_installs_linux_workarounds_in_order(
         web_login_coordinator=object(),
         file_browser_factory=object(),
         transfer_record_store=None,
+        session_socket_registry=None,
     )
     monkeypatch.setattr(main_module, "load_app_settings", lambda: AppSettings())
     monkeypatch.setattr(
@@ -218,7 +219,7 @@ def test_main_installs_linux_workarounds_in_order(
     monkeypatch.setattr(
         main_module,
         "ApplicationController",
-        lambda *_args: SimpleNamespace(start=lambda: None),
+        lambda *_args: SimpleNamespace(start=lambda: None, wait_for_workers=lambda: True),
     )
     monkeypatch.setattr(
         main_module.QTimer,

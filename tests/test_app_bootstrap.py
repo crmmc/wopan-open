@@ -1,15 +1,22 @@
 from __future__ import annotations
 
 import logging
+import socket
+import threading
+import time
 from collections.abc import Callable
 from pathlib import Path
 
 import pytest
 
 from openwopan.app import main as main_module
+from openwopan.app.bootstrap import _WopanSessionValidator, build_dependencies
 from openwopan.app.main import _application_args, _build_login_window, main
+from openwopan.app.socket_registry import SocketRegistry
 from openwopan.auth.web_login import WebLoginCoordinator
 from openwopan.storage.settings import AppSettings
+from openwopan.wopan import client as client_module
+from openwopan.wopan.client import ORIGIN, REFERER, TOKEN_COOKIE_NAME
 
 
 def _static_exec_result(result: object) -> Callable[..., object]:
@@ -283,3 +290,137 @@ def test_main_skips_font_setup_on_non_darwin_platform(
     assert exit_code == 0
     assert font_calls == []
     assert len(translator_calls) == 1
+
+
+def test_build_dependencies_wires_session_socket_registry(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from openwopan.app import bootstrap as bootstrap_module
+    from openwopan.auth.web_login import ValidatedLoginUser, WebLoginResult
+
+    captured: list[tuple[str, object]] = []
+
+    class _CapturingValidator:
+        def __init__(self, cookie_header: str, registry: object = None) -> None:
+            captured.append((cookie_header, registry))
+
+        def validate_session(self, token: str) -> ValidatedLoginUser:
+            return ValidatedLoginUser(account_id="user-1")
+
+    monkeypatch.setattr(bootstrap_module, "_WopanSessionValidator", _CapturingValidator)
+    dependencies = build_dependencies()
+    cookie_header = f"{TOKEN_COOKIE_NAME}=synthetic-login-token"
+
+    session = dependencies.web_login_coordinator.validate(
+        WebLoginResult.from_cookie_header(cookie_header)
+    )
+
+    assert isinstance(dependencies.session_socket_registry, SocketRegistry)
+    assert session.account_id == "user-1"
+    assert captured == [(cookie_header, dependencies.session_socket_registry)]
+
+
+def test_wopan_session_validator_registry_client_uses_default_transport_options(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from openwopan.app import bootstrap as bootstrap_module
+
+    captured: dict[str, object] = {}
+    registry = SocketRegistry()
+    client_sentinel = object()
+
+    def _fake_build_client(
+        passed_registry: SocketRegistry,
+        *,
+        headers: dict[str, str] | None = None,
+        follow_redirects: bool = False,
+        timeout: object = None,
+    ) -> object:
+        captured["registry"] = passed_registry
+        captured["headers"] = headers
+        captured["follow_redirects"] = follow_redirects
+        captured["timeout"] = timeout
+        return client_sentinel
+
+    class _ClientStub:
+        def __init__(self, cookie_header: str, http_client: object = None) -> None:
+            captured["cookie_header"] = cookie_header
+            captured["http_client"] = http_client
+
+    monkeypatch.setattr(bootstrap_module, "build_registered_http_client", _fake_build_client)
+    monkeypatch.setattr(bootstrap_module, "WopanClient", _ClientStub)
+    cookie_header = f"{TOKEN_COOKIE_NAME}=synthetic-login-token"
+
+    validator = _WopanSessionValidator(cookie_header, registry)
+
+    assert validator is not None
+    assert captured == {
+        "registry": registry,
+        "headers": {"Origin": ORIGIN, "Referer": REFERER},
+        "follow_redirects": True,
+        "timeout": 30.0,
+        "cookie_header": cookie_header,
+        "http_client": client_sentinel,
+    }
+
+
+def _accepting_socket_server() -> tuple[socket.socket, threading.Thread, list[socket.socket]]:
+    listener = socket.socket()
+    listener.bind(("127.0.0.1", 0))
+    listener.listen(1)
+    accepted: list[socket.socket] = []
+
+    def accept_one() -> None:
+        conn, _addr = listener.accept()
+        accepted.append(conn)
+
+    thread = threading.Thread(target=accept_one, daemon=True)
+    thread.start()
+    return listener, thread, accepted
+
+
+def test_wopan_session_validator_registry_shutdown_wakes_blocked_validation(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    listener, accept_thread, accepted = _accepting_socket_server()
+    registry = SocketRegistry()
+    port = listener.getsockname()[1]
+    monkeypatch.setattr(client_module, "BASE_URL", f"http://127.0.0.1:{port}")
+    cookie_header = f"{TOKEN_COOKIE_NAME}=synthetic-login-token"
+    validator = _WopanSessionValidator(cookie_header, registry)
+    outcomes: list[BaseException] = []
+
+    def _validate() -> None:
+        try:
+            validator.validate_session("synthetic-login-token")
+        except BaseException as exc:  # noqa: BLE001 - recording wakeup result
+            outcomes.append(exc)
+
+    runner = threading.Thread(target=_validate, daemon=True)
+    try:
+        runner.start()
+        accept_thread.join(2)
+        assert _wait_until_event(lambda: registry.active_count() == 1, 5.0)
+        started = time.monotonic()
+        registry.shutdown_all()
+        runner.join(1.0)
+        elapsed = time.monotonic() - started
+        assert not runner.is_alive()
+        assert elapsed < 1.0
+        assert outcomes
+        assert isinstance(outcomes[0], Exception)
+    finally:
+        registry.shutdown_all()
+        runner.join(1.0)
+        for conn in accepted:
+            conn.close()
+        listener.close()
+
+
+def _wait_until_event(predicate: Callable[[], bool], timeout: float) -> bool:
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if predicate():
+            return True
+        time.sleep(0.005)
+    return predicate()
