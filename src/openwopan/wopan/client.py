@@ -6,6 +6,7 @@ import hashlib
 import json
 import logging
 import mimetypes
+import threading
 import time
 from collections import OrderedDict
 from collections.abc import Callable, Iterable, Sequence
@@ -105,6 +106,27 @@ STANDARD_BROWSER_USER_AGENT = (
     "Chrome/114.0.0.0 Safari/537.36 Edg/114.0.1823.37"
 )
 LOGGER = logging.getLogger(__name__)
+
+_UPLOAD_KEY_LOCK = threading.Lock()
+_UPLOAD_KEY_COUNTER = 0
+_UPLOAD_KEY_SEED_13 = randbelow(10**13)
+_UPLOAD_KEY_SEED_14 = randbelow(10**14)
+
+
+def make_upload_session_keys() -> tuple[str, str]:
+    """Return unique numeric upload2C session keys (13/14 digits).
+
+    A process-wide random seed plus a locked monotonic counter keeps
+    ``uniqueId``/``batchNo`` distinct even for same-millisecond concurrent
+    uploads while preserving the server's observed pure-digit format.
+    """
+    global _UPLOAD_KEY_COUNTER
+    with _UPLOAD_KEY_LOCK:
+        _UPLOAD_KEY_COUNTER += 1
+        counter = _UPLOAD_KEY_COUNTER
+    unique_id = f"{(_UPLOAD_KEY_SEED_13 + counter) % 10**13:013d}"
+    batch_no = f"{(_UPLOAD_KEY_SEED_14 + counter) % 10**14:014d}"
+    return unique_id, batch_no
 
 
 @dataclass(frozen=True, slots=True)
@@ -948,8 +970,11 @@ class WopanClient:
                 progress_callback(file_size, file_size)
             return recovered
 
-        unique_id = resume.unique_id if resume is not None else str(int(time.time() * 1000))
-        batch_no = resume.batch_no if resume is not None else time.strftime("%Y%m%d%H%M%S")
+        if resume is not None:
+            unique_id = resume.unique_id
+            batch_no = resume.batch_no
+        else:
+            unique_id, batch_no = make_upload_session_keys()
         if quick_transfer and file_size >= QUICK_TRANSFER_MIN_FILE_SIZE:
             item = self._try_quick_transfer(
                 parent_id=parent_id,

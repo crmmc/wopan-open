@@ -59,6 +59,7 @@ from openwopan.wopan.client import (
     UploadResumeContext,
     WopanClient,
     build_uploaded_file_item,
+    make_upload_session_keys,
     resolve_upload_part_plan,
 )
 from openwopan.wopan.errors import (
@@ -1641,6 +1642,7 @@ def _new_upload_state(
     account_id: str = "",
 ) -> UploadTaskState:
     """Build a fresh session with new server-side aggregation identifiers."""
+    unique_id, batch_no = make_upload_session_keys()
     return UploadTaskState(
         task_id=task_id,
         file_name=upload_name if upload_name is not None else local_path.name,
@@ -1651,8 +1653,8 @@ def _new_upload_state(
         file_mtime=file_mtime,
         part_size=part_size,
         total_parts=total_parts,
-        unique_id=str(int(time.time() * 1000)),
-        batch_no=time.strftime("%Y%m%d%H%M%S"),
+        unique_id=unique_id,
+        batch_no=batch_no,
         account_id=account_id,
     )
 
