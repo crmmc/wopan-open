@@ -54,6 +54,7 @@ from openwopan.tasks.upload import (
     UploadTaskState,
     UploadTaskStore,
     make_upload_task_id,
+    next_available_name,
     scan_folder_tree,
 )
 from openwopan.tasks.upload_types import UploadTaskEvent, UploadTaskSpec
@@ -6387,6 +6388,7 @@ def test_folder_upload_runs_two_phases_and_updates_records(
 
     records = _upload_records(window)
     assert [record.name for record in records] == ["春节.md", "说明.txt"]
+    assert [record.upload_name for record in records] == ["春节.md", "说明.txt"]
     assert [record.status for record in records] == ["已完成", "已完成"]
     assert records[0].target_path == local_root / "2024" / "春节.md"
     # 阶段二逐文件顺序执行，父目录为目标云端目录 ID，名字为去重后的最终名
@@ -6395,6 +6397,134 @@ def test_folder_upload_runs_two_phases_and_updates_records(
         f"cloud-{ROOT_DIRECTORY_ID}-root",
     ]
     assert browser.upload_names == ["春节.md", "说明.txt"]
+
+
+def test_folder_upload_submits_planned_renamed_name(
+    qapp: QApplication,
+    tmp_path: Path,
+) -> None:
+    """CR-08：文件夹子项按规划的 planned.name 提交，不再按本地原名提交。"""
+    local_root = tmp_path / "相册"
+    local_root.mkdir()
+    local_path = local_root / "a.txt"
+    local_path.write_bytes(b"new-content")
+    planned_name = "a (copy).txt"
+    job = FolderUploadJob(
+        root_item_id="cloud-root",
+        root_name=local_root.name,
+        files=(
+            PlannedUploadFile(
+                local_path=local_path,
+                target_dir_id="cloud-1",
+                name=planned_name,
+                size=11,
+            ),
+        ),
+        total_bytes=11,
+    )
+
+    class RenamedFolderBrowser(WorkerFileBrowser):
+        def prepare_folder_upload(
+            self,
+            parent_id: str,
+            root: Path,
+            *,
+            root_name: str | None = None,
+            cancel_requested: Callable[[], bool] | None = None,
+            merge: bool = False,
+        ) -> FolderUploadJob:
+            assert (parent_id, root) == (ROOT_DIRECTORY_ID, local_root)
+            return job
+
+    browser = RenamedFolderBrowser()
+    window = MainWindow(browser)
+    window.refresh_current_directory()
+
+    window.upload_folder_to_current_directory(local_root)
+
+    records = _upload_records(window)
+    assert [record.name for record in records] == [planned_name]
+    assert [record.upload_name for record in records] == [planned_name]
+    assert [record.status for record in records] == ["已完成"]
+    assert browser.upload_names == [planned_name]
+    snapshots = browser.upload_records()
+    assert [snapshot.spec.upload_name for snapshot in snapshots] == [planned_name]
+    assert snapshots[0].spec.upload_task_id == make_upload_task_id(
+        "cloud-1", local_path, planned_name, account_id=browser._upload_account_id
+    )
+
+
+def test_folder_upload_submits_multiple_planned_conflict_names(
+    qapp: QApplication,
+    tmp_path: Path,
+) -> None:
+    """CR-08：同目录多个同名冲突子项按 next_available_name 规划名逐个提交。"""
+    local_root = tmp_path / "相册"
+    (local_root / "sub1").mkdir(parents=True)
+    (local_root / "sub2").mkdir(parents=True)
+    first_path = local_root / "sub1" / "a.txt"
+    second_path = local_root / "sub2" / "a.txt"
+    first_path.write_bytes(b"first")
+    second_path.write_bytes(b"second")
+    used = {"a.txt"}
+    first_name = next_available_name("a.txt", used)
+    used.add(first_name)
+    second_name = next_available_name("a.txt", used)
+    job = FolderUploadJob(
+        root_item_id="cloud-root",
+        root_name=local_root.name,
+        files=(
+            PlannedUploadFile(
+                local_path=first_path,
+                target_dir_id="cloud-1",
+                name=first_name,
+                size=5,
+            ),
+            PlannedUploadFile(
+                local_path=second_path,
+                target_dir_id="cloud-1",
+                name=second_name,
+                size=6,
+            ),
+        ),
+        total_bytes=11,
+    )
+
+    class ConflictFolderBrowser(WorkerFileBrowser):
+        def prepare_folder_upload(
+            self,
+            parent_id: str,
+            root: Path,
+            *,
+            root_name: str | None = None,
+            cancel_requested: Callable[[], bool] | None = None,
+            merge: bool = False,
+        ) -> FolderUploadJob:
+            return job
+
+    browser = ConflictFolderBrowser()
+    window = MainWindow(browser)
+    window.refresh_current_directory()
+
+    window.upload_folder_to_current_directory(local_root)
+
+    expected_names = [first_name, second_name]
+    assert expected_names == ["a (copy).txt", "a (copy) (copy).txt"]
+    records = _upload_records(window)
+    assert [record.name for record in records] == expected_names
+    assert [record.upload_name for record in records] == expected_names
+    assert [record.status for record in records] == ["已完成", "已完成"]
+    assert browser.upload_names == expected_names
+    snapshots = browser.upload_records()
+    assert [snapshot.spec.upload_name for snapshot in snapshots] == expected_names
+    assert [snapshot.spec.upload_task_id for snapshot in snapshots] == [
+        make_upload_task_id(
+            "cloud-1", first_path, first_name, account_id=browser._upload_account_id
+        ),
+        make_upload_task_id(
+            "cloud-1", second_path, second_name, account_id=browser._upload_account_id
+        ),
+    ]
 
 
 def test_folder_upload_shows_summary_and_refreshes_target_directory(
