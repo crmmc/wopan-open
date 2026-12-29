@@ -54,9 +54,10 @@ from openwopan.tasks.upload import (
     UploadTaskState,
     UploadTaskStore,
     make_upload_task_id,
+    next_available_name,
     scan_folder_tree,
 )
-from openwopan.tasks.upload_types import UploadTaskEvent
+from openwopan.tasks.upload_types import UploadTaskEvent, UploadTaskSpec
 from openwopan.ui.main_window import (
     DroppableTableWidget,
     MainWindow,
@@ -67,6 +68,7 @@ from openwopan.ui.main_window import (
     UploadConflictDialog,
     UploadSummaryDialog,
 )
+from openwopan.ui.transfer_records import apply_update
 from openwopan.wopan.client import ROOT_DIRECTORY_ID
 from openwopan.wopan.models import WopanCloudUsage, WopanItem, WopanItemKind, WopanRecycleItem
 
@@ -3652,6 +3654,277 @@ def test_generation_guard_rejects_download_events_after_retry(qapp: QApplication
     assert record.status == "已暂停"
 
 
+class _ResumeAcceptedBrowser(WorkerFileBrowser):
+    """Accepts in-place upload resume without executing the engine body."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.upload_resume_calls: list[str] = []
+
+    def resume_upload(self, task_id: str) -> bool:
+        self.upload_resume_calls.append(task_id)
+        return True
+
+
+def test_upload_retry_terminal_row_accepts_waiting_and_second_failure(
+    qapp: QApplication, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """CR-04: a failed row leaves 失败 on retry and reports the next failure."""
+    calls = _InfoBarSpy()
+    calls.install(monkeypatch)
+    browser = _ResumeAcceptedBrowser()
+    window = MainWindow(browser)
+    local_path = tmp_path / "retry.bin"
+    local_path.write_bytes(b"x")
+    task_id = window._create_upload_record(
+        local_path, parent_id=ROOT_DIRECTORY_ID, retryable=True
+    )
+    record = window.transfer_interface._find_record("upload", task_id)
+    assert record is not None
+    window.transfer_interface.update_record("upload", task_id, status="失败", error="first")
+    assert record.status == "失败"
+
+    window._retry_upload_task(record)
+
+    assert browser.upload_resume_calls == [task_id]
+    assert record.status == "等待中"
+    assert record.generation == 1
+    assert record.error == ""
+    assert record.bytes_done == 0
+
+    window._on_upload_event(
+        UploadTaskEvent(task_id=task_id, status="上传中", bytes_done=512, total_bytes=1024)
+    )
+    assert record.status == "上传中"
+    assert record.bytes_done == 512
+    assert record.total_bytes == 1024
+
+    window._on_upload_failed("second failure", task_id=task_id, generation=1)
+
+    assert record.status == "失败"
+    assert record.error == "second failure"
+    assert record.terminal_generation == 1
+    assert window.status_message() == "上传失败：second failure"
+    assert ("error", "上传失败", "second failure") in calls.calls
+
+    # Same-generation late progress cannot revert the new terminal state.
+    window._on_upload_event(
+        UploadTaskEvent(task_id=task_id, status="上传中", bytes_done=999, total_bytes=1024)
+    )
+    assert record.status == "失败"
+    assert record.bytes_done == 512
+
+
+class _WaitingResumeBrowser(WorkerFileBrowser):
+    """Mirrors the scheduler: resume emits 等待中 before the download restarts."""
+
+    def resume_download(self, task_id: str) -> bool:
+        self.resume_calls.append(task_id)
+        self._emit_download_event(DownloadTaskEvent(task_id=task_id, status="等待中"))
+        return True
+
+
+def test_download_resume_from_failed_row_opens_generation_and_tracks_events(
+    qapp: QApplication,
+) -> None:
+    """CR-04: 继续 on a failed download opens a generation and applies new events."""
+    browser = _WaitingResumeBrowser()
+    window = MainWindow(browser)
+    task_id = window._create_download_record(
+        _file_item(), Path("/tmp/report.txt"), task_id="dl-cr04", status="失败", error="网络错误"
+    )
+    record = window.transfer_interface._find_record("download", task_id)
+    assert record is not None
+    assert record.status == "失败" and record.generation == 0
+
+    window._resume_download_task(task_id)
+
+    assert browser.resume_calls == [task_id]
+    assert record.generation == 1
+    assert record.status == "等待中"
+    assert record.error == ""
+
+    window._on_download_event(
+        DownloadTaskEvent(task_id=task_id, status="下载中", bytes_done=512, total_bytes=1024)
+    )
+    assert record.status == "下载中"
+    assert record.bytes_done == 512
+    assert record.total_bytes == 1024
+
+    window._on_download_event(
+        DownloadTaskEvent(task_id=task_id, status="已完成", bytes_done=1024, total_bytes=1024)
+    )
+    assert record.status == "已完成"
+    assert record.bytes_done == 1024
+    assert record.terminal_generation == 1
+
+    # Same-generation late progress cannot revert the completed row.
+    window._on_download_event(DownloadTaskEvent(task_id=task_id, status="下载中", bytes_done=1))
+    assert record.status == "已完成"
+    assert record.bytes_done == 1024
+
+
+def test_download_resume_from_paused_row_opens_new_generation(qapp: QApplication) -> None:
+    """Resuming a paused row also opens a generation so its events carry it."""
+    browser = WorkerFileBrowser()
+    window = MainWindow(browser)
+    task_id = "dl-paused"
+    record = _register_download_task(window, task_id, status="已暂停")
+    assert record.generation == 0
+
+    window._resume_download_task(task_id)
+
+    assert record.generation == 1
+    assert record.status == "下载中"
+
+    window._on_download_event(DownloadTaskEvent(task_id=task_id, status="已完成", bytes_done=2048))
+    assert record.status == "已完成"
+    assert record.terminal_generation == 1
+
+
+def test_terminal_guard_rejects_late_updates_without_new_generation(
+    qapp: QApplication,
+) -> None:
+    """Un-retried terminal rows keep rejecting late non-terminal or error updates."""
+    window = MainWindow(WorkerFileBrowser())
+    task_id = window._create_download_record(_file_item(), Path("/tmp/report.txt"), task_id="tg")
+    record = window.transfer_interface._find_record("download", task_id)
+    assert record is not None
+    window._on_download_event(DownloadTaskEvent(task_id=task_id, status="已完成", bytes_done=2048))
+    assert record.status == "已完成"
+
+    window._on_download_event(DownloadTaskEvent(task_id=task_id, status="下载中", bytes_done=1))
+    assert record.status == "已完成"
+    assert record.bytes_done == 2048
+
+    applied = window.transfer_interface.update_record(
+        "download", task_id, error="迟到错误", generation=0
+    )
+    assert applied is False
+    assert record.status == "已完成"
+    assert record.error == ""
+
+
+def test_apply_update_terminal_guard_is_generation_aware() -> None:
+    """CR-04: terminal protection applies to the terminal row's own generation."""
+    record = TransferRecord(
+        task_id="apply-1",
+        direction="download",
+        name="report.txt",
+        size=10,
+        status="失败",
+        error="boom",
+    )
+
+    def apply(**changes: object) -> object:
+        values: dict[str, object] = {
+            "status": None,
+            "bytes_done": None,
+            "total_bytes": None,
+            "active_connections": None,
+            "max_connections": None,
+            "can_resume": None,
+            "error": None,
+            "generation": record.generation,
+        }
+        values.update(changes)
+        return apply_update(record, **values)  # type: ignore[arg-type]
+
+    # Same generation: progress, error-only and non-terminal updates are refused.
+    assert apply(bytes_done=5) is None
+    assert apply(error="迟到错误") is None
+    assert apply(status="下载中") is None
+    assert record.status == "失败" and record.error == "boom"
+
+    # An explicit retry opens a new generation and may leave the terminal status.
+    record.start_retry()
+    assert record.generation == 1
+    outcome = apply(status="等待中")
+    assert outcome is not None
+    assert record.status == "等待中"
+
+    # Failing again in the new generation re-arms the guard for that generation.
+    outcome = apply(status="失败", error="second")
+    assert outcome is not None
+    assert record.status == "失败" and record.error == "second"
+    assert record.terminal_generation == 1
+    assert apply(status="下载中") is None
+    assert apply(bytes_done=9) is None
+    assert record.status == "失败" and record.bytes_done == 0
+
+
+def test_download_resume_active_row_is_not_retried(qapp: QApplication) -> None:
+    """Resuming a non-paused/non-failed row leaves its generation alone."""
+    browser = WorkerFileBrowser()
+    window = MainWindow(browser)
+    record = _register_download_task(window, "dl-active", status="下载中")
+
+    window._resume_download_task("dl-active")
+
+    assert browser.resume_calls == ["dl-active"]
+    assert record.generation == 0
+    assert record.status == "下载中"
+
+
+def test_download_event_generation_mismatch_fails_closed(qapp: QApplication) -> None:
+    """A stale registered generation is treated as an untagged event."""
+    window = MainWindow(WorkerFileBrowser())
+    record = _register_download_task(window, "dl-mismatch", status="失败")
+    record.start_retry()
+    window._download_event_generations["dl-mismatch"] = 1
+    record.start_retry()
+
+    window._on_download_event(
+        DownloadTaskEvent(task_id="dl-mismatch", status="下载中", bytes_done=50)
+    )
+
+    assert record.generation == 2
+    assert record.status == "失败"
+    assert record.bytes_done == 0
+
+
+def test_download_generation_registration_cleared_on_reset_and_removal(
+    qapp: QApplication, sync_threads: None
+) -> None:
+    """Resume generation registrations never outlive their row or session."""
+    browser = WorkerFileBrowser()
+    window = MainWindow(browser)
+    window.set_auth_session(AuthSession(account_id="account-a", display_name="A"))
+    task_id = window._create_download_record(
+        _file_item(), Path("/tmp/a.txt"), task_id="dl-reset", status="失败"
+    )
+    window._resume_download_task(task_id)
+    assert window._download_event_generations == {"dl-reset": 1}
+
+    window.set_auth_session(AuthSession(account_id="account-b", display_name="B"))
+    window.set_file_browser(WorkerFileBrowser())
+    assert "dl-reset" not in window._download_event_generations
+
+    removed_id = window._create_download_record(
+        _file_item(), Path("/tmp/b.txt"), task_id="dl-remove", status="失败"
+    )
+    window._resume_download_task(removed_id)
+    assert window._download_event_generations == {"dl-remove": 1}
+    window._on_download_operation_succeeded(("remove", removed_id, None))
+    assert window._download_event_generations == {}
+
+    purged_id = window._create_download_record(
+        _file_item(), Path("/tmp/c.txt"), task_id="dl-purge", status="失败"
+    )
+    window._resume_download_task(purged_id)
+    assert window._download_event_generations == {"dl-purge": 1}
+    window._on_transfer_purge_succeeded((("download", purged_id),))
+    assert window._download_event_generations == {}
+
+    detached_id = window._create_download_record(
+        _file_item(), Path("/tmp/d.txt"), task_id="dl-detach", status="失败"
+    )
+    window._resume_download_task(detached_id)
+    assert window._download_event_generations == {"dl-detach": 1}
+    window.detach_file_browser()
+    assert window._download_event_generations == {}
+
+
 def test_late_untagged_event_after_account_switch_never_touches_the_new_account(
     qapp: QApplication,
 ) -> None:
@@ -4133,7 +4406,8 @@ def test_upload_session_recovery_merges_into_restored_history_row(
     rows = [r for r in window.transfer_interface.upload_records if r.target_path == local_path]
     assert len(rows) == 1
     row = rows[0]
-    assert row.task_id == "upload-1"
+    assert row.task_id == "abc123hash"
+    assert window.transfer_interface._find_record("upload", "upload-1") is None
     assert row.status == "已暂停" and row.can_resume and row.upload_retryable
     assert "3/5" in row.error
     assert browser.uploaded_files == []  # was_active=False：不自动续传
@@ -4332,6 +4606,17 @@ def test_active_upload_session_auto_resumes_after_restart(
             ),
         )
     )
+    browser._upload_engine.recover(
+        [
+            UploadTaskSpec(
+                task_id="abc123hash",
+                parent_id="cloud-1",
+                local_path=local_path,
+                upload_name="ep01.mkv",
+                upload_task_id="abc123hash",
+            )
+        ]
+    )
     session = UploadTaskRecord(
         task_id="abc123hash",
         name="ep01.mkv",
@@ -4349,9 +4634,11 @@ def test_active_upload_session_auto_resumes_after_restart(
 
     window._on_upload_recovery_succeeded((session,))
 
-    record = window.transfer_interface._find_record("upload", "upload-1")
+    record = window.transfer_interface._find_record("upload", "abc123hash")
     assert record is not None and record.status == "已完成"
     assert ("cloud-1", local_path) in browser.uploaded_files
+    assert browser.uploaded_files == [("cloud-1", local_path)]
+    assert window.transfer_interface._find_record("upload", "upload-1") is None
 
 
 def test_resume_folder_summary_row_is_guarded(qapp: QApplication, tmp_path: Path) -> None:
@@ -4411,7 +4698,8 @@ def test_upload_session_recovery_folds_into_failed_history_row(
     rows = [r for r in window.transfer_interface.upload_records if r.target_path == local_path]
     assert len(rows) == 1
     row = rows[0]
-    assert row.task_id == "upload-1"
+    assert row.task_id == "hash1"
+    assert window.transfer_interface._find_record("upload", "upload-1") is None
     assert row.status == "失败" and row.upload_retryable  # 保留失败态与重试按钮
 
 
@@ -4446,6 +4734,296 @@ def test_upload_session_recovery_skips_user_active_row(qapp: QApplication, tmp_p
     assert len(rows) == 1
     assert rows[0].task_id == task_id
     assert rows[0].status == "上传中"  # 活动行未被改写成已暂停
+
+
+def test_merged_recovered_upload_row_manual_resume_runs_engine_task(
+    qapp: QApplication, tmp_path: Path
+) -> None:
+    """合并恢复会话后行绑定引擎哈希 id；手动「继续」驱动同一引擎任务至完成。"""
+    browser = WorkerFileBrowser()
+    window = MainWindow(browser)
+    local_path = tmp_path / "ep01.mkv"
+    local_path.write_bytes(b"x" * 10)
+    window._on_transfer_history_loaded(
+        (
+            TransferRecord(
+                task_id="upload-1",
+                direction="upload",
+                name="ep01.mkv",
+                size=10,
+                target_path=local_path,
+                status="上传中",
+                upload_parent_id="cloud-1",
+                upload_name="ep01.mkv",
+                upload_retryable=True,
+            ),
+        )
+    )
+    browser._upload_engine.recover(
+        [
+            UploadTaskSpec(
+                task_id="abc123hash",
+                parent_id="cloud-1",
+                local_path=local_path,
+                upload_name="ep01.mkv",
+                upload_task_id="abc123hash",
+            )
+        ]
+    )
+    session = UploadTaskRecord(
+        task_id="abc123hash",
+        name="ep01.mkv",
+        local_path=local_path,
+        target_parent_id="cloud-1",
+        status="已暂停",
+        completed_parts=3,
+        total_parts=5,
+        file_size=10,
+        upload_name="ep01.mkv",
+        error="应用中断，已暂停（已完成 3/5 分片）",
+        resumable=True,
+    )
+
+    window._on_upload_recovery_succeeded((session,))
+
+    row = window.transfer_interface._find_record("upload", "abc123hash")
+    assert row is not None and row.status == "已暂停"
+    assert window.transfer_interface._find_record("upload", "upload-1") is None
+    assert browser.uploaded_files == []
+
+    window._resume_upload_task("abc123hash")
+
+    assert browser.uploaded_files == [("cloud-1", local_path)]
+    assert browser.upload_names == ["ep01.mkv"]
+    updated = window.transfer_interface._find_record("upload", "abc123hash")
+    assert updated is not None and updated.status == "已完成"
+    assert window.transfer_interface._find_record("upload", "upload-1") is None
+    assert [record.task_id for record in window.transfer_interface.upload_records] == [
+        "abc123hash"
+    ]
+
+
+def test_resume_fallback_submit_dedupe_rebinds_paused_row(
+    qapp: QApplication, tmp_path: Path
+) -> None:
+    """历史暂停行继续：resume 未命中，回退 submit 被 target 去重到恢复任务 id。"""
+    browser = WorkerFileBrowser()
+    window = MainWindow(browser)
+    local_path = tmp_path / "ep01.mkv"
+    local_path.write_bytes(b"x" * 10)
+    window._on_transfer_history_loaded(
+        (
+            TransferRecord(
+                task_id="upload-1",
+                direction="upload",
+                name="ep01.mkv",
+                size=10,
+                target_path=local_path,
+                status="已暂停",
+                upload_parent_id="cloud-1",
+                upload_name="ep01.mkv",
+                upload_retryable=True,
+            ),
+        )
+    )
+    browser._upload_engine.recover(
+        [
+            UploadTaskSpec(
+                task_id="abc123hash",
+                parent_id="cloud-1",
+                local_path=local_path,
+                upload_name="ep01.mkv",
+                upload_task_id="abc123hash",
+            )
+        ]
+    )
+
+    window._resume_upload_task("upload-1")
+
+    assert browser.uploaded_files == [("cloud-1", local_path)]
+    assert browser.upload_names == ["ep01.mkv"]
+    updated = window.transfer_interface._find_record("upload", "abc123hash")
+    assert updated is not None and updated.status == "已完成"
+    assert window.transfer_interface._find_record("upload", "upload-1") is None
+    assert [record.task_id for record in window.transfer_interface.upload_records] == [
+        "abc123hash"
+    ]
+
+
+def test_duplicate_submit_paused_recovered_target_drives_engine_task(
+    qapp: QApplication, tmp_path: Path
+) -> None:
+    """重复提交命中既有暂停的恢复任务：新行改绑引擎 id、对齐快照并驱动至完成。"""
+    browser = WorkerFileBrowser()
+    window = MainWindow(browser)
+    local_path = tmp_path / "ep01.mkv"
+    local_path.write_bytes(b"x" * 10)
+    browser._upload_engine.recover(
+        [
+            UploadTaskSpec(
+                task_id="abc123hash",
+                parent_id="cloud-1",
+                local_path=local_path,
+                upload_name="ep01.mkv",
+                upload_task_id="abc123hash",
+            )
+        ]
+    )
+    new_row = window._create_upload_record(
+        local_path, parent_id="cloud-1", upload_name="ep01.mkv", retryable=True
+    )
+
+    window._submit_upload_task("cloud-1", local_path, new_row, upload_name="ep01.mkv")
+
+    assert browser.uploaded_files == [("cloud-1", local_path)]
+    assert browser.upload_names == ["ep01.mkv"]
+    updated = window.transfer_interface._find_record("upload", "abc123hash")
+    assert updated is not None and updated.status == "已完成"
+    assert window.transfer_interface._find_record("upload", new_row) is None
+    assert [record.task_id for record in window.transfer_interface.upload_records] == [
+        "abc123hash"
+    ]
+    assert window._upload_task_id == "abc123hash"
+
+
+def test_failed_history_row_fold_binds_engine_id_and_retry_runs(
+    qapp: QApplication, tmp_path: Path
+) -> None:
+    """失败历史行折叠恢复会话后改绑引擎 id；重试经 resume 驱动同一任务至完成。"""
+    browser = WorkerFileBrowser()
+    window = MainWindow(browser)
+    local_path = tmp_path / "ep01.mkv"
+    local_path.write_bytes(b"x" * 10)
+    window._on_transfer_history_loaded(
+        (
+            TransferRecord(
+                task_id="upload-1",
+                direction="upload",
+                name="ep01.mkv",
+                size=10,
+                target_path=local_path,
+                status="失败",
+                error="HTTP 500",
+                upload_parent_id="cloud-1",
+                upload_name="ep01.mkv",
+                upload_retryable=True,
+            ),
+        )
+    )
+    browser._upload_engine.recover(
+        [
+            UploadTaskSpec(
+                task_id="hash1",
+                parent_id="cloud-1",
+                local_path=local_path,
+                upload_name="ep01.mkv",
+                upload_task_id="hash1",
+            )
+        ]
+    )
+    session = UploadTaskRecord(
+        task_id="hash1",
+        name="ep01.mkv",
+        local_path=local_path,
+        target_parent_id="cloud-1",
+        status="失败",
+        completed_parts=3,
+        total_parts=5,
+        file_size=10,
+        upload_name="ep01.mkv",
+        error="HTTP 500",
+        resumable=True,
+    )
+
+    window._on_upload_recovery_succeeded((session,))
+
+    row = window.transfer_interface._find_record("upload", "hash1")
+    assert row is not None and row.status == "失败"
+    assert window.transfer_interface._find_record("upload", "upload-1") is None
+
+    window._retry_upload_task(row)
+
+    assert browser.uploaded_files == [("cloud-1", local_path)]
+    assert browser.upload_names == ["ep01.mkv"]
+    updated = window.transfer_interface._find_record("upload", "hash1")
+    assert updated is not None and updated.status == "已完成"
+    assert window.transfer_interface._find_record("upload", "upload-1") is None
+
+
+@pytest.mark.parametrize(
+    ("upload_error", "expected_status", "expected_error"),
+    [
+        (FileBrowserError("boom2"), "失败", "boom2"),
+        (None, "已完成", ""),
+    ],
+    ids=["fails-again", "succeeds"],
+)
+def test_duplicate_submit_folded_failed_row_updates_same_row(
+    qapp: QApplication,
+    tmp_path: Path,
+    upload_error: Exception | None,
+    expected_status: str,
+    expected_error: str,
+) -> None:
+    """重复提交命中折叠失败行的已暂停引擎任务：开启新代次，结果与错误回写同一行。"""
+    browser = WorkerFileBrowser()
+    browser.upload_errors = [upload_error]
+    window = MainWindow(browser)
+    local_path = tmp_path / "ep01.mkv"
+    local_path.write_bytes(b"x" * 10)
+    window._on_transfer_history_loaded(
+        (
+            TransferRecord(
+                task_id="upload-1",
+                direction="upload",
+                name="ep01.mkv",
+                size=10,
+                target_path=local_path,
+                status="失败",
+                error="HTTP 500",
+                upload_parent_id="cloud-1",
+                upload_name="ep01.mkv",
+                upload_retryable=True,
+            ),
+        )
+    )
+    browser._upload_engine.recover(
+        [
+            UploadTaskSpec(
+                task_id="hash1",
+                parent_id="cloud-1",
+                local_path=local_path,
+                upload_name="ep01.mkv",
+                upload_task_id="hash1",
+            )
+        ]
+    )
+    session = UploadTaskRecord(
+        task_id="hash1",
+        name="ep01.mkv",
+        local_path=local_path,
+        target_parent_id="cloud-1",
+        status="失败",
+        completed_parts=3,
+        total_parts=5,
+        file_size=10,
+        upload_name="ep01.mkv",
+        error="HTTP 500",
+        resumable=True,
+    )
+    window._on_upload_recovery_succeeded((session,))
+    new_row = window._create_upload_record(
+        local_path, parent_id="cloud-1", upload_name="ep01.mkv", retryable=True
+    )
+
+    window._submit_upload_task("cloud-1", local_path, new_row, upload_name="ep01.mkv")
+
+    assert browser.upload_names == ["ep01.mkv"]
+    updated = window.transfer_interface._find_record("upload", "hash1")
+    assert updated is not None
+    assert updated.status == expected_status
+    assert updated.error == expected_error
+    assert window.transfer_interface._find_record("upload", new_row) is None
 
 
 def test_history_normalization_marks_file_rows_resumable_only(
@@ -6226,6 +6804,7 @@ def test_folder_upload_runs_two_phases_and_updates_records(
 
     records = _upload_records(window)
     assert [record.name for record in records] == ["春节.md", "说明.txt"]
+    assert [record.upload_name for record in records] == ["春节.md", "说明.txt"]
     assert [record.status for record in records] == ["已完成", "已完成"]
     assert records[0].target_path == local_root / "2024" / "春节.md"
     # 阶段二逐文件顺序执行，父目录为目标云端目录 ID，名字为去重后的最终名
@@ -6234,6 +6813,134 @@ def test_folder_upload_runs_two_phases_and_updates_records(
         f"cloud-{ROOT_DIRECTORY_ID}-root",
     ]
     assert browser.upload_names == ["春节.md", "说明.txt"]
+
+
+def test_folder_upload_submits_planned_renamed_name(
+    qapp: QApplication,
+    tmp_path: Path,
+) -> None:
+    """CR-08：文件夹子项按规划的 planned.name 提交，不再按本地原名提交。"""
+    local_root = tmp_path / "相册"
+    local_root.mkdir()
+    local_path = local_root / "a.txt"
+    local_path.write_bytes(b"new-content")
+    planned_name = "a (copy).txt"
+    job = FolderUploadJob(
+        root_item_id="cloud-root",
+        root_name=local_root.name,
+        files=(
+            PlannedUploadFile(
+                local_path=local_path,
+                target_dir_id="cloud-1",
+                name=planned_name,
+                size=11,
+            ),
+        ),
+        total_bytes=11,
+    )
+
+    class RenamedFolderBrowser(WorkerFileBrowser):
+        def prepare_folder_upload(
+            self,
+            parent_id: str,
+            root: Path,
+            *,
+            root_name: str | None = None,
+            cancel_requested: Callable[[], bool] | None = None,
+            merge: bool = False,
+        ) -> FolderUploadJob:
+            assert (parent_id, root) == (ROOT_DIRECTORY_ID, local_root)
+            return job
+
+    browser = RenamedFolderBrowser()
+    window = MainWindow(browser)
+    window.refresh_current_directory()
+
+    window.upload_folder_to_current_directory(local_root)
+
+    records = _upload_records(window)
+    assert [record.name for record in records] == [planned_name]
+    assert [record.upload_name for record in records] == [planned_name]
+    assert [record.status for record in records] == ["已完成"]
+    assert browser.upload_names == [planned_name]
+    snapshots = browser.upload_records()
+    assert [snapshot.spec.upload_name for snapshot in snapshots] == [planned_name]
+    assert snapshots[0].spec.upload_task_id == make_upload_task_id(
+        "cloud-1", local_path, planned_name, account_id=browser._upload_account_id
+    )
+
+
+def test_folder_upload_submits_multiple_planned_conflict_names(
+    qapp: QApplication,
+    tmp_path: Path,
+) -> None:
+    """CR-08：同目录多个同名冲突子项按 next_available_name 规划名逐个提交。"""
+    local_root = tmp_path / "相册"
+    (local_root / "sub1").mkdir(parents=True)
+    (local_root / "sub2").mkdir(parents=True)
+    first_path = local_root / "sub1" / "a.txt"
+    second_path = local_root / "sub2" / "a.txt"
+    first_path.write_bytes(b"first")
+    second_path.write_bytes(b"second")
+    used = {"a.txt"}
+    first_name = next_available_name("a.txt", used)
+    used.add(first_name)
+    second_name = next_available_name("a.txt", used)
+    job = FolderUploadJob(
+        root_item_id="cloud-root",
+        root_name=local_root.name,
+        files=(
+            PlannedUploadFile(
+                local_path=first_path,
+                target_dir_id="cloud-1",
+                name=first_name,
+                size=5,
+            ),
+            PlannedUploadFile(
+                local_path=second_path,
+                target_dir_id="cloud-1",
+                name=second_name,
+                size=6,
+            ),
+        ),
+        total_bytes=11,
+    )
+
+    class ConflictFolderBrowser(WorkerFileBrowser):
+        def prepare_folder_upload(
+            self,
+            parent_id: str,
+            root: Path,
+            *,
+            root_name: str | None = None,
+            cancel_requested: Callable[[], bool] | None = None,
+            merge: bool = False,
+        ) -> FolderUploadJob:
+            return job
+
+    browser = ConflictFolderBrowser()
+    window = MainWindow(browser)
+    window.refresh_current_directory()
+
+    window.upload_folder_to_current_directory(local_root)
+
+    expected_names = [first_name, second_name]
+    assert expected_names == ["a (copy).txt", "a (copy) (copy).txt"]
+    records = _upload_records(window)
+    assert [record.name for record in records] == expected_names
+    assert [record.upload_name for record in records] == expected_names
+    assert [record.status for record in records] == ["已完成", "已完成"]
+    assert browser.upload_names == expected_names
+    snapshots = browser.upload_records()
+    assert [snapshot.spec.upload_name for snapshot in snapshots] == expected_names
+    assert [snapshot.spec.upload_task_id for snapshot in snapshots] == [
+        make_upload_task_id(
+            "cloud-1", first_path, first_name, account_id=browser._upload_account_id
+        ),
+        make_upload_task_id(
+            "cloud-1", second_path, second_name, account_id=browser._upload_account_id
+        ),
+    ]
 
 
 def test_folder_upload_shows_summary_and_refreshes_target_directory(
@@ -8014,6 +8721,57 @@ def test_upload_recovery_upserts_restored_row(
     store.close()
 
 
+def test_recovery_merge_rekeys_history_record_in_store(
+    qapp: QApplication,
+    sync_threads: None,
+    tmp_path: Path,
+) -> None:
+    """合并恢复会话改绑行 id：历史库删除旧顺序 id 行并保存新的引擎 id 行。"""
+    store = _opened_store(tmp_path)
+    local_path = tmp_path / "ep01.mkv"
+    local_path.write_bytes(b"x" * 10)
+    seeder = TransferHistoryAdapter(store)
+    seeder.save_record(
+        _history_record(
+            "upload-1",
+            "upload",
+            name="ep01.mkv",
+            size=10,
+            target_path=local_path,
+            status="上传中",
+            upload_parent_id="cloud-1",
+            upload_name="ep01.mkv",
+            upload_retryable=True,
+        )
+    )
+    window = MainWindow(WorkerFileBrowser(), transfer_record_store=store)
+    assert window._transfer_history is not None
+    window._on_transfer_history_loaded(window._transfer_history.load_history())
+    session = UploadTaskRecord(
+        task_id="hashmerge",
+        name="ep01.mkv",
+        local_path=local_path,
+        target_parent_id="cloud-1",
+        status="已暂停",
+        completed_parts=3,
+        total_parts=5,
+        file_size=10,
+        upload_name="ep01.mkv",
+        error="interrupted (3/5 parts)",
+        resumable=True,
+    )
+
+    window._on_upload_recovery_succeeded((session,))
+
+    rows = window.transfer_interface.upload_records
+    assert [row.task_id for row in rows] == ["hashmerge"]
+    assert window._transfer_history.flush()
+    db_rows = {row.task_id: row for row in store.load_all()}
+    assert set(db_rows) == {"hashmerge"}
+    assert db_rows["hashmerge"].status == "已暂停"
+    store.close()
+
+
 def test_transfer_history_delivery_ignores_malformed_and_late_events(
     qapp: QApplication,
     sync_threads: None,
@@ -9055,6 +9813,73 @@ def test_retry_runs_one_new_execution_and_rejects_stale_generation(
     assert updated.status == "已完成"
 
 
+def test_resume_fallback_failing_submit_runs_one_execution(
+    qapp: QApplication, tmp_path: Path
+) -> None:
+    """恢复暂停行经 submit 回退：新注册任务立即失败时不得再被 resume 重排。"""
+    browser = WorkerFileBrowser()
+    browser.upload_errors = [FileBrowserError("boom"), None]
+    window = MainWindow(browser)
+    local_path = tmp_path / "retry.bin"
+    local_path.write_bytes(b"x")
+    window._on_transfer_history_loaded(
+        (
+            TransferRecord(
+                task_id="upload-1",
+                direction="upload",
+                name="retry.bin",
+                size=1,
+                target_path=local_path,
+                status="已暂停",
+                upload_parent_id="0",
+                upload_name="retry.bin",
+                upload_retryable=True,
+            ),
+        )
+    )
+
+    window._resume_upload_task("upload-1")
+
+    assert browser.upload_names == ["retry.bin"]
+    record = window.transfer_interface._find_record("upload", "upload-1")
+    assert record is not None and record.status == "失败"
+    assert record.error == "boom"
+
+
+def test_retry_fallback_failing_submit_runs_one_execution(
+    qapp: QApplication, tmp_path: Path
+) -> None:
+    """重试失败行经 submit 注册新任务并立即失败：只执行一次，不回退到 resume 重排。"""
+    browser = WorkerFileBrowser()
+    browser.upload_errors = [FileBrowserError("boom"), None]
+    window = MainWindow(browser)
+    local_path = tmp_path / "retry.bin"
+    local_path.write_bytes(b"x")
+    window._on_transfer_history_loaded(
+        (
+            TransferRecord(
+                task_id="upload-1",
+                direction="upload",
+                name="retry.bin",
+                size=1,
+                target_path=local_path,
+                status="失败",
+                error="old",
+                upload_parent_id="0",
+                upload_name="retry.bin",
+                upload_retryable=True,
+            ),
+        )
+    )
+    record = window.transfer_interface._find_record("upload", "upload-1")
+
+    window._retry_upload_task(record)
+
+    assert browser.upload_names == ["retry.bin"]
+    assert record.status == "失败"
+    assert record.error == "boom"
+
+
 # ---------------------------------------------------------------------------
 # Audit regressions: target dedupe, paused deletion, session cleanup, close,
 # snapshot-based batch accounting
@@ -9079,11 +9904,42 @@ def test_same_target_with_distinct_explicit_ids_transfers_once(
     window._submit_upload_task("0", local_path, second_row, upload_name="same.bin")
 
     assert [record.task_id for record in browser.upload_records()] == [first_row]
+    # The duplicate submission is dropped; the surviving row is bound to the
+    # engine task and receives its completion.
+    assert window.transfer_interface._find_record("upload", second_row) is None
+    assert [record.task_id for record in window.transfer_interface.upload_records] == [first_row]
+    assert second_row not in window._unsettled_upload_ids
+    assert first_row in window._unsettled_upload_ids
     assert executor.pending_count() == 1
     executor.release_all()
     assert browser.upload_names == ["same.bin"]
     assert window.transfer_interface._find_record("upload", first_row).status == "已完成"
-    assert window.transfer_interface._find_record("upload", second_row).status == "等待中"
+
+
+def test_same_target_folder_child_id_rebinds_to_existing_engine_row(
+    qapp: QApplication, tmp_path: Path
+) -> None:
+    """重复目标第二行属于文件夹子项集合：合并后集合改绑到既有引擎行 id。"""
+    browser = WorkerFileBrowser()
+    executor = DeferredExecutor()
+    browser._init_uploads(executor=executor)
+    window = MainWindow(browser)
+    local_path = tmp_path / "same.bin"
+    local_path.write_bytes(b"x" * 1024)
+    first_row = window._create_upload_record(local_path, parent_id="0", retryable=True)
+    second_row = window._create_upload_record(local_path, parent_id="0", retryable=True)
+    window._folder_upload_child_ids.add(second_row)
+    window._upload_removal_requested.add(second_row)
+
+    window._submit_upload_task("0", local_path, first_row, upload_name="same.bin")
+    window._submit_upload_task("0", local_path, second_row, upload_name="same.bin")
+
+    assert [record.task_id for record in window.transfer_interface.upload_records] == [first_row]
+    assert second_row not in window._folder_upload_child_ids
+    assert first_row in window._folder_upload_child_ids
+    assert second_row not in window._upload_removal_requested
+    executor.release_all()
+    assert browser.uploaded_files == [("0", local_path)]
 
 
 def test_removing_paused_slot_holding_upload_cancels_and_waits(

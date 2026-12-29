@@ -1582,6 +1582,10 @@ class MainWindow(_MainWindowBase):
         # account, so this map pins each task to the row it was created under.
         self._download_task_accounts: dict[str, str] = {}
         self._pending_download_events: dict[str, DownloadTaskEvent] = {}
+        # task id -> generation opened by a window-initiated download resume;
+        # scheduler events carry no generation, so only registered resume
+        # generations may update that task's row.
+        self._download_event_generations: dict[str, int] = {}
         self._removed_download_task_ids: set[str] = set()
         self._download_target_pending: list[tuple[list[tuple[WopanItem, Path]], bool]] = []
         self._download_reserved_targets: set[Path] = set()
@@ -1826,6 +1830,7 @@ class MainWindow(_MainWindowBase):
         for task_id in removed["download"]:
             self._download_task_accounts.pop(task_id, None)
             self._pending_download_events.pop(task_id, None)
+            self._download_event_generations.pop(task_id, None)
             self._removed_download_task_ids.discard(task_id)
         for task_id in removed["upload"]:
             self._upload_task_accounts.pop(task_id, None)
@@ -1834,11 +1839,13 @@ class MainWindow(_MainWindowBase):
         if keep_account_id is None:
             self._download_task_accounts.clear()
             self._pending_download_events.clear()
+            self._download_event_generations.clear()
             self._removed_download_task_ids.clear()
             self._upload_task_accounts.clear()
             self._upload_removal_requested.clear()
             self._unsettled_upload_ids.clear()
         self._pending_download_events.clear()
+        self._download_event_generations.clear()
         self._upload_task_id = None
         self._folder_prepare_pending.clear()
         self._upload_conflict_pending.clear()
@@ -2227,6 +2234,8 @@ class MainWindow(_MainWindowBase):
             self.transfer_interface.remove_records("upload", uploads)
         if downloads:
             self.transfer_interface.remove_records("download", downloads)
+            for task_id in downloads:
+                self._download_event_generations.pop(task_id, None)
 
     def _on_transfer_purge_failed(self, message: str) -> None:
         LOGGER.warning("main_window.transfer_purge.failed error=%s", message)
@@ -3471,7 +3480,11 @@ class MainWindow(_MainWindowBase):
         if terminal:
             # 终态后再无状态转换可补：丢弃同任务的滞留事件，防泄漏。
             self._pending_download_events.pop(event.task_id, None)
-        if record.is_terminal and not terminal:
+        if (
+            record.is_terminal
+            and not terminal
+            and record.terminal_generation == record.generation
+        ):
             return
         status = event.status if terminal or event.status != record.status else None
         total_bytes = (
@@ -3485,6 +3498,10 @@ class MainWindow(_MainWindowBase):
         can_resume = event.status in {"已暂停", "失败"}
         can_resume_value = can_resume if can_resume != record.can_resume else None
         error = event.error if event.error != record.error else None
+        registered_generation = self._download_event_generations.get(event.task_id)
+        generation = (
+            registered_generation if registered_generation == record.generation else None
+        )
         applied = self.transfer_interface.update_record(
             "download",
             event.task_id,
@@ -3495,6 +3512,7 @@ class MainWindow(_MainWindowBase):
             max_connections=max_connections,
             can_resume=can_resume_value,
             error=error,
+            generation=generation,
             account_id=account_id,
         )
         if not applied:
@@ -4029,7 +4047,7 @@ class MainWindow(_MainWindowBase):
             len(job.files),
         )
         child_ids: set[str] = set()
-        pending_submissions: list[tuple[str, Path, str]] = []
+        pending_submissions: list[tuple[str, Path, str, str]] = []
         # 登记与提交同处一个批次：引擎在 submit() 内同步发布「等待中/
         # 上传中」，N 个子任务的逐条状态事件必须合并成一次渲染。
         with self.transfer_interface.batch_updates():
@@ -4043,7 +4061,9 @@ class MainWindow(_MainWindowBase):
                     retryable=True,
                 )
                 child_ids.add(task_id)
-                pending_submissions.append((planned.target_dir_id, planned.local_path, task_id))
+                pending_submissions.append(
+                    (planned.target_dir_id, planned.local_path, task_id, planned.name)
+                )
             self._folder_upload_child_ids = child_ids
             self._folder_children_registered = True
             # 引擎事件可能在提交调用内就送达（内联执行/极快上传）：登记期间
@@ -4051,7 +4071,7 @@ class MainWindow(_MainWindowBase):
             self._folder_batch_registering = True
             self._folder_login_stopped = False
             try:
-                for target_dir_id, local_path, task_id in pending_submissions:
+                for target_dir_id, local_path, task_id, upload_name in pending_submissions:
                     if self._folder_login_stopped:
                         self._mark_transfer_failed(
                             "upload", task_id, "登录已过期，请重新登录"
@@ -4063,7 +4083,7 @@ class MainWindow(_MainWindowBase):
                         target_dir_id,
                         local_path,
                         task_id,
-                        upload_name=local_path.name,
+                        upload_name=upload_name,
                     )
             finally:
                 self._folder_batch_registering = False
@@ -4708,7 +4728,7 @@ class MainWindow(_MainWindowBase):
             return
         self._track_enqueued_upload(task_id)
         try:
-            submit(parent_id, local_path, upload_name, task_id=task_id)
+            submitted_id = submit(parent_id, local_path, upload_name, task_id=task_id)
         except FileBrowserLoginRequiredError as exc:
             self._on_upload_login_required(str(exc), task_id)
             return
@@ -4722,7 +4742,13 @@ class MainWindow(_MainWindowBase):
             )
             self._on_upload_failed(message, task_id)
             return
-        self._upload_task_id = task_id
+        bound_id = self._bind_upload_row(task_id, submitted_id)
+        if submitted_id != task_id:
+            # Target dedupe returned an already-registered task: align the row
+            # with its snapshot and drive a paused task so it cannot stay 等待中.
+            self._sync_upload_row_from_engine(bound_id)
+            self._drive_deduped_upload_task(bound_id)
+        self._upload_task_id = bound_id
         self.update_operation_controls()
 
     def _receive_upload_event(self, event: UploadTaskEvent) -> None:
@@ -5375,12 +5401,88 @@ class MainWindow(_MainWindowBase):
             record.target_path,
             upload_name=record.upload_name,
         ):
-            self._touch_record("upload", task_id, status="等待中", can_resume=False)
+            self._touch_record("upload", record.task_id, status="等待中", can_resume=False)
             return
-        self._touch_record("upload", task_id, status="已暂停", can_resume=True)
+        self._touch_record("upload", record.task_id, status="已暂停", can_resume=True)
         message = "缺少上传任务信息，请重新选择文件上传"
         self._set_status(f"继续上传失败：{message}")
         InfoBar.warning(title="继续上传", content=message, parent=self)
+
+    def _resume_upload_task_engine(self, task_id: str) -> bool:
+        """Ask the engine to resume one task; False when unknown or unsupported."""
+        resume_upload = getattr(self._file_browser, "resume_upload", None)
+        if not callable(resume_upload):
+            return False
+        try:
+            return bool(resume_upload(task_id))
+        except KeyError:
+            return False
+
+    def _drive_deduped_upload_task(self, task_id: str) -> bool:
+        """Resume a target-deduped task only while the engine reports it paused.
+
+        ``resume`` also requeues a ``失败`` task as an explicit retry, so a
+        task that started, finished or failed since the dedupe lookup must not
+        be driven again. A row whose terminal state belongs to the current
+        generation (for example a folded failed row) opens a new generation so
+        the resumed execution's events are accepted. Backends that expose no
+        snapshots keep the plain resume attempt.
+        """
+        status = self._upload_engine_status(task_id)
+        if status is not None and status != "已暂停":
+            return False
+        record = self.transfer_interface._find_record("upload", task_id)
+        if (
+            record is not None
+            and record.is_terminal
+            and record.terminal_generation == record.generation
+        ):
+            record.start_retry()
+        return self._resume_upload_task_engine(task_id)
+
+    def _bind_upload_row(self, task_id: str, engine_task_id: str) -> str:
+        """Bind one UI upload row to the engine task id that actually owns it.
+
+        Dedupe by target can answer with another task's id; the row is then
+        rekeyed to that id, or dropped when that id already has a row.
+        """
+        if task_id == engine_task_id:
+            return task_id
+        existing = self.transfer_interface._find_record("upload", engine_task_id)
+        if existing is not None:
+            self.transfer_interface.remove_records(
+                "upload", {task_id}, account_id=self._task_account("upload", task_id)
+            )
+        else:
+            self.transfer_interface.rekey_upload_record(task_id, engine_task_id)
+        account_id = self._upload_task_accounts.pop(task_id, self._current_account_id())
+        self._upload_task_accounts[engine_task_id] = account_id
+        if task_id in self._unsettled_upload_ids:
+            self._unsettled_upload_ids.discard(task_id)
+            self._unsettled_upload_ids.add(engine_task_id)
+        self._upload_removal_requested.discard(task_id)
+        if task_id in self._folder_upload_child_ids:
+            self._folder_upload_child_ids.discard(task_id)
+            self._folder_upload_child_ids.add(engine_task_id)
+        return engine_task_id
+
+    def _sync_upload_row_from_engine(self, task_id: str) -> None:
+        """Align one row with the engine snapshot (submit dedupe emits no event)."""
+        snapshot = next(
+            (record for record in self._upload_engine_records() if record.task_id == task_id),
+            None,
+        )
+        if snapshot is None:
+            return
+        self._touch_record(
+            "upload",
+            task_id,
+            status=snapshot.status,
+            bytes_done=snapshot.bytes_done,
+            total_bytes=snapshot.total_bytes or None,
+            can_resume=snapshot.status == "已暂停",
+            error=snapshot.error,
+        )
 
     def _resume_engine_task(
         self,
@@ -5391,21 +5493,24 @@ class MainWindow(_MainWindowBase):
         upload_name: str | None,
     ) -> bool:
         """Resume a registered engine task or re-submit a recovered session id."""
-        resume_upload = getattr(self._file_browser, "resume_upload", None)
-        try:
-            if callable(resume_upload) and resume_upload(task_id):
-                return True
-        except KeyError:
-            pass
+        if self._resume_upload_task_engine(task_id):
+            return True
         submit = getattr(self._file_browser, "submit_upload", None)
         if not callable(submit):
             return False
         try:
-            submit(parent_id, local_path, upload_name, task_id=task_id)
+            submitted_id = submit(parent_id, local_path, upload_name, task_id=task_id)
         except (KeyError, FileBrowserError, ValueError):
             # The engine retired this id (e.g. a cancelled cleanup); it cannot
             # be re-registered, so the retry reports failure to the caller.
             return False
+        bound_id = self._bind_upload_row(task_id, submitted_id)
+        if submitted_id != task_id:
+            # A target-deduped submit only returns the existing task id; it
+            # does not enqueue a paused task, so drive that id explicitly.
+            # A fresh registration is already queued by the engine, and must
+            # not be resumed again if it failed before this line runs.
+            self._drive_deduped_upload_task(bound_id)
         return True
 
     def _retry_selected_uploads(self, task_ids: object) -> None:
@@ -5484,6 +5589,7 @@ class MainWindow(_MainWindowBase):
             self.transfer_interface.remove_records(
                 direction, {task_id}, account_id=removal_account
             )
+            self._download_event_generations.pop(task_id, None)
 
     def _discard_upload_sessions_for_record(self, record: _TransferRecord) -> None:
         """删除上传行时丢弃其持久化会话，避免下次重启复活已删除的任务。
@@ -5649,6 +5755,7 @@ class MainWindow(_MainWindowBase):
             self._removed_download_task_ids.add(task_id)
             self.transfer_interface.remove_records("download", {task_id})
             self._pending_download_events.pop(task_id, None)
+            self._download_event_generations.pop(task_id, None)
         elif action == "upload-remove":
             self._upload_removal_requested.discard(task_id)
             if outcome == "remove_upload_failed":
@@ -5694,6 +5801,11 @@ class MainWindow(_MainWindowBase):
         file_browser = self._file_browser
         if file_browser is None:
             return
+        record = self.transfer_interface._find_record("download", task_id)
+        if record is not None and record.status in {"已暂停", "失败"}:
+            # 显式恢复开启新代次；登记后调度器事件才识别本次恢复。
+            record.start_retry()
+            self._download_event_generations[task_id] = record.generation
         self._queue_download_operation(
             "resume", task_id, partial(file_browser.resume_download, task_id)
         )
@@ -5853,8 +5965,8 @@ class MainWindow(_MainWindowBase):
             )
             return None
         if existing is not None:
-            # 会话行与已归一化的历史行指向同一文件：合并进现有行，保留其
-            # 序列 task_id，避免同一文件出现两行。
+            # 会话行与已归一化的历史行指向同一文件：合并进现有行并改绑到
+            # 引擎会话 id，避免同一文件出现两行且后续继续/重试找不到引擎任务。
             self._touch_record(
                 "upload",
                 existing.task_id,
@@ -5863,7 +5975,7 @@ class MainWindow(_MainWindowBase):
                 can_resume=True,
                 error=session_error,
             )
-            return existing.task_id
+            return self._bind_upload_row(existing.task_id, persisted_record.task_id)
         failed_row = self._find_failed_upload_row_by_target(
             persisted_record.local_path,
             persisted_record.target_parent_id,
@@ -5871,12 +5983,13 @@ class MainWindow(_MainWindowBase):
         )
         if failed_row is not None:
             # 失败历史行 + 残留会话（失败时会话保留）：折叠断点信息、保留
-            # 失败状态与重试按钮，不新增第二行。
+            # 失败状态与重试按钮，不新增第二行；行 id 统一改绑为引擎会话 id。
             self._touch_record(
                 "upload",
                 failed_row.task_id,
                 error=_join_distinct_errors(failed_row.error, session_error),
             )
+            self._bind_upload_row(failed_row.task_id, persisted_record.task_id)
             return None
         record = _TransferRecord(
             task_id=persisted_record.task_id,
