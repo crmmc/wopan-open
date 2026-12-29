@@ -506,6 +506,7 @@ class ApplicationController(QObject):
                 action()
             except Exception:
                 # Fixed fields only: store error text may carry cookie contents.
+                # nosemgrep: python-logger-credential-disclosure
                 LOGGER.warning(
                     "controller.logout.credential_cleanup_failed item=%s attempt=%s",
                     label,
