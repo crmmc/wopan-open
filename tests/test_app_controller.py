@@ -9,8 +9,8 @@ from pathlib import Path
 from typing import Any
 
 import pytest
-from credential_doubles import memory_credential_store
-from PySide6.QtCore import QEvent, QObject
+from credential_doubles import InMemoryCredentialBackend, memory_credential_store
+from PySide6.QtCore import QCoreApplication, QEvent, QObject
 from PySide6.QtCore import QThread as RealQThread
 from PySide6.QtWidgets import QApplication
 
@@ -23,11 +23,13 @@ from openwopan.auth.web_login import (
     ValidatedLoginUser,
     WebLoginCoordinator,
     WebLoginResult,
+    WebLoginTokenError,
 )
 from openwopan.storage.credentials import CredentialStore
 from openwopan.storage.local_store import LocalStore
 from openwopan.storage.settings import AppSettings
 from openwopan.ui.main_window import MainWindow
+from openwopan.wopan.client import TOKEN_COOKIE_NAME
 from openwopan.wopan.models import (
     WopanCloudUsage,
     WopanItem,
@@ -180,7 +182,7 @@ def _build_harness(
     dependencies = AppDependencies(
         credential_store=store,
         web_login_coordinator=coordinator,  # type: ignore[arg-type]
-        file_browser_factory=lambda _cookie, _settings: FakeFileBrowser(),  # type: ignore[arg-type]
+        file_browser_factory=lambda _cookie, _settings, _account_id: FakeFileBrowser(),  # type: ignore[arg-type]
         settings=app_settings,
     )
     main_window = MainWindow()
@@ -272,6 +274,74 @@ def test_controller_restores_persisted_session_and_shows_main_window(qapp: objec
     assert harness.main_window.isVisible() is True
     assert harness.main_window.displayed_items()[0].name == "Folder"
     assert harness.main_window.auth_session() == restored_login.session
+
+
+class _RecordingFactory:
+    """File browser factory recording the authenticated account it receives."""
+
+    def __init__(self) -> None:
+        self.calls: list[tuple[str, object, str]] = []
+
+    def __call__(self, cookie_header: str, settings: object, account_id: str) -> FakeFileBrowser:
+        self.calls.append((cookie_header, settings, account_id))
+        return FakeFileBrowser()
+
+
+def test_controller_passes_session_account_to_file_browser_factory_on_restore(
+    qapp: object,
+) -> None:
+    cookie_header = "WoCloud-Web-Token=%22token-value%22"
+    restored_login = RestoredWebLogin(
+        session=AuthSession(account_id="user-1", display_name="User One"),
+        cookie_header=cookie_header,
+    )
+    factory = _RecordingFactory()
+    coordinator = FakeLoginCoordinator(restored_login=restored_login)
+    dependencies = AppDependencies(
+        credential_store=memory_credential_store(),
+        web_login_coordinator=coordinator,  # type: ignore[arg-type]
+        file_browser_factory=factory,  # type: ignore[arg-type]
+        settings=AppSettings(),
+    )
+    main_window = MainWindow()
+    controller = ApplicationController(
+        dependencies,
+        main_window,
+        lambda: FakeLoginWindow(),  # type: ignore[arg-type]
+        lambda: None,
+    )
+
+    controller.start()
+
+    assert factory.calls == [(cookie_header, dependencies.settings, "user-1")]
+    assert main_window.isVisible() is True
+
+
+def test_controller_passes_validated_account_to_file_browser_factory_on_login(
+    qapp: object,
+) -> None:
+    factory = _RecordingFactory()
+    coordinator = FakeLoginCoordinator()
+    dependencies = AppDependencies(
+        credential_store=memory_credential_store(),
+        web_login_coordinator=coordinator,  # type: ignore[arg-type]
+        file_browser_factory=factory,  # type: ignore[arg-type]
+        settings=AppSettings(),
+    )
+    main_window = MainWindow()
+    controller = ApplicationController(
+        dependencies,
+        main_window,
+        lambda: FakeLoginWindow(),  # type: ignore[arg-type]
+        lambda: None,
+    )
+    token = "12345678-1234-1234-1234-123456789abc"
+    cookie_header = f"WoCloud-Web-Token=%22{token}%22"
+
+    controller.complete_login(cookie_header)
+
+    assert factory.calls == [(cookie_header, dependencies.settings, "user-1")]
+    assert main_window.displayed_items()[0].name == "Folder"
 
 
 def test_controller_skips_restore_when_stay_logged_in_disabled(qapp: object) -> None:
@@ -372,7 +442,7 @@ def test_controller_prompts_login_when_file_browser_factory_fails(qapp: object) 
 
 
 class _FailingFactory:
-    def __call__(self, cookie_header: str, settings: object) -> object:
+    def __call__(self, cookie_header: str, settings: object, account_id: str) -> object:
         raise RuntimeError("invalid cookie")
 
 
@@ -398,7 +468,7 @@ def test_controller_logout_survives_credential_cleanup_failure(qapp: object) -> 
     dependencies = AppDependencies(
         credential_store=_FailingCredentialStore(),
         web_login_coordinator=coordinator,  # type: ignore[arg-type]
-        file_browser_factory=lambda _cookie, _settings: FakeFileBrowser(),  # type: ignore[arg-type]
+        file_browser_factory=lambda _cookie, _settings, _account_id: FakeFileBrowser(),  # type: ignore[arg-type]
         settings=AppSettings(),
     )
     from openwopan.ui.main_window import MainWindow as _Window
@@ -477,7 +547,7 @@ def test_controller_logout_discards_browser_login_window(qapp: object) -> None:
     dependencies = AppDependencies(
         credential_store=memory_credential_store(),
         web_login_coordinator=coordinator,  # type: ignore[arg-type]
-        file_browser_factory=lambda _cookie, _settings: FakeFileBrowser(),  # type: ignore[arg-type]
+        file_browser_factory=lambda _cookie, _settings, _account_id: FakeFileBrowser(),  # type: ignore[arg-type]
         settings=AppSettings(),
     )
 
@@ -537,7 +607,7 @@ def test_controller_login_failure_from_discarded_window_is_ignored(
     dependencies = AppDependencies(
         credential_store=memory_credential_store(),
         web_login_coordinator=FakeLoginCoordinator(),  # type: ignore[arg-type]
-        file_browser_factory=lambda _cookie, _settings: FakeFileBrowser(),  # type: ignore[arg-type]
+        file_browser_factory=lambda _cookie, _settings, _account_id: FakeFileBrowser(),  # type: ignore[arg-type]
         settings=AppSettings(),
     )
     main_window = MainWindow()
@@ -570,7 +640,7 @@ def test_controller_logout_discards_stale_login_result(
     dependencies = AppDependencies(
         credential_store=memory_credential_store(),
         web_login_coordinator=coordinator,  # type: ignore[arg-type]
-        file_browser_factory=lambda _cookie, _settings: FakeFileBrowser(),  # type: ignore[arg-type]
+        file_browser_factory=lambda _cookie, _settings, _account_id: FakeFileBrowser(),  # type: ignore[arg-type]
         settings=AppSettings(),
     )
 
@@ -723,6 +793,283 @@ def test_controller_logout_deletes_credentials_on_success(
     assert harness.login_window.shown is True
 
 
+class _ScriptedCredentialStore(CredentialStore):
+    """Credential store double recording calls with per-method failure schedules."""
+
+    def __init__(self) -> None:
+        super().__init__(store=InMemoryCredentialBackend())
+        self.calls: list[str] = []
+        # [True] fails every attempt; [True, False] fails once then succeeds.
+        self.failures: dict[str, list[bool]] = {}
+
+    def _record(self, name: str) -> None:
+        self.calls.append(name)
+        schedule = self.failures.get(name)
+        if not schedule:
+            return
+        should_fail = schedule.pop(0) if len(schedule) > 1 else schedule[0]
+        if should_fail:
+            raise RuntimeError(f"credential store locked: {name}")
+
+    def save_session_cookie(self, account_id: str, cookie_header: str) -> None:
+        self._record("save_session_cookie")
+        super().save_session_cookie(account_id, cookie_header)
+
+    def delete_session_cookie(self, account_id: str) -> None:
+        self._record("delete_session_cookie")
+        super().delete_session_cookie(account_id)
+
+    def save_last_account_id(self, account_id: str) -> None:
+        self._record("save_last_account_id")
+        super().save_last_account_id(account_id)
+
+    def delete_last_account_id(self) -> None:
+        self._record("delete_last_account_id")
+        super().delete_last_account_id()
+
+
+class _UnexpectedValidator:
+    def validate_session(self, token: str) -> ValidatedLoginUser:
+        raise AssertionError("restore must not validate a logged-out session")
+
+
+def _restore_last_session(store: CredentialStore) -> RestoredWebLogin | None:
+    coordinator = WebLoginCoordinator(store, lambda _cookie: _UnexpectedValidator())
+    return coordinator.restore_last_session()
+
+
+@dataclass(frozen=True)
+class _LogoutCleanupCase:
+    case_id: str
+    failures: dict[str, list[bool]]
+    expected_calls: tuple[str, ...]
+    cookie_deleted: bool
+    last_account_deleted: bool
+
+
+_LOGOUT_CLEANUP_CASES = [
+    _LogoutCleanupCase(
+        case_id="both_succeed",
+        failures={},
+        expected_calls=("delete_session_cookie", "delete_last_account_id"),
+        cookie_deleted=True,
+        last_account_deleted=True,
+    ),
+    _LogoutCleanupCase(
+        case_id="cookie_delete_fails",
+        failures={"delete_session_cookie": [True]},
+        expected_calls=(
+            "delete_session_cookie",
+            "delete_session_cookie",
+            "delete_last_account_id",
+        ),
+        cookie_deleted=False,
+        last_account_deleted=True,
+    ),
+    _LogoutCleanupCase(
+        case_id="last_account_delete_fails",
+        failures={"delete_last_account_id": [True]},
+        expected_calls=(
+            "delete_session_cookie",
+            "delete_last_account_id",
+            "delete_last_account_id",
+        ),
+        cookie_deleted=True,
+        last_account_deleted=False,
+    ),
+    _LogoutCleanupCase(
+        case_id="both_fail_once_then_retry_succeeds",
+        failures={
+            "delete_session_cookie": [True, False],
+            "delete_last_account_id": [True, False],
+        },
+        expected_calls=(
+            "delete_session_cookie",
+            "delete_session_cookie",
+            "delete_last_account_id",
+            "delete_last_account_id",
+        ),
+        cookie_deleted=True,
+        last_account_deleted=True,
+    ),
+]
+
+
+@pytest.mark.parametrize(
+    "case",
+    _LOGOUT_CLEANUP_CASES,
+    ids=[case.case_id for case in _LOGOUT_CLEANUP_CASES],
+)
+def test_logout_cleanup_deletes_credentials_independently(
+    qapp: object, case: _LogoutCleanupCase
+) -> None:
+    cookie_header = "WoCloud-Web-Token=%22token-value%22"
+    store = _ScriptedCredentialStore()
+    store.save_session_cookie("user-1", cookie_header)
+    store.save_last_account_id("user-1")
+    store.calls.clear()
+    store.failures.update(case.failures)
+    harness = _build_harness(
+        restored_login=RestoredWebLogin(
+            session=AuthSession(account_id="user-1"),
+            cookie_header=cookie_header,
+        ),
+        credential_store=store,
+    )
+    harness.controller.start()
+
+    harness.controller.logout()
+
+    assert store.calls == list(case.expected_calls)
+    expected_cookie = None if case.cookie_deleted else cookie_header
+    assert store.get_session_cookie("user-1") == expected_cookie
+    expected_last_account = None if case.last_account_deleted else "user-1"
+    assert store.get_last_account_id() == expected_last_account
+    assert _restore_last_session(store) is None
+    assert harness.main_window.auth_session() is None
+    assert harness.login_window.shown is True
+
+
+def test_logout_cleanup_auto_restore_uses_sentinel_when_both_deletes_fail(
+    qapp: object, caplog: pytest.LogCaptureFixture
+) -> None:
+    caplog.set_level(logging.WARNING, logger="openwopan.app.controller")
+    cookie_header = "WoCloud-Web-Token=%22token-value%22"
+    store = _ScriptedCredentialStore()
+    store.save_session_cookie("user-1", cookie_header)
+    store.save_last_account_id("user-1")
+    store.calls.clear()
+    store.failures.update(
+        {"delete_session_cookie": [True], "delete_last_account_id": [True]}
+    )
+    harness = _build_harness(
+        restored_login=RestoredWebLogin(
+            session=AuthSession(account_id="user-1"),
+            cookie_header=cookie_header,
+        ),
+        credential_store=store,
+    )
+    harness.controller.start()
+
+    harness.controller.logout()
+
+    assert store.calls == [
+        "delete_session_cookie",
+        "delete_session_cookie",
+        "delete_last_account_id",
+        "delete_last_account_id",
+        "save_last_account_id",
+    ]
+    assert store.get_last_account_id() == "__logged_out__"
+    assert _restore_last_session(store) is None
+    assert harness.main_window.auth_session() is None
+    assert harness.login_window.shown is True
+    assert "controller.logout.credential_cleanup_failed item=cookie attempt=1" in caplog.text
+    assert "controller.logout.credential_cleanup_failed item=cookie attempt=2" in caplog.text
+    assert (
+        "controller.logout.credential_cleanup_failed item=last_account attempt=1"
+        in caplog.text
+    )
+    assert (
+        "controller.logout.credential_cleanup_failed item=last_account attempt=2"
+        in caplog.text
+    )
+    assert cookie_header not in caplog.text
+
+
+def test_logout_cleanup_auto_restore_neutralizes_cookie_when_sentinel_fails(
+    qapp: object, caplog: pytest.LogCaptureFixture
+) -> None:
+    caplog.set_level(logging.WARNING, logger="openwopan.app.controller")
+    cookie_header = "WoCloud-Web-Token=%22token-value%22"
+    store = _ScriptedCredentialStore()
+    store.save_session_cookie("user-1", cookie_header)
+    store.save_last_account_id("user-1")
+    store.calls.clear()
+    store.failures.update(
+        {
+            "delete_session_cookie": [True],
+            "delete_last_account_id": [True],
+            "save_last_account_id": [True],
+        }
+    )
+    harness = _build_harness(
+        restored_login=RestoredWebLogin(
+            session=AuthSession(account_id="user-1"),
+            cookie_header=cookie_header,
+        ),
+        credential_store=store,
+    )
+    harness.controller.start()
+
+    harness.controller.logout()
+
+    assert store.calls == [
+        "delete_session_cookie",
+        "delete_session_cookie",
+        "delete_last_account_id",
+        "delete_last_account_id",
+        "save_last_account_id",
+        "save_last_account_id",
+        "save_session_cookie",
+    ]
+    assert store.get_session_cookie("user-1") == ""
+    assert store.get_last_account_id() == "user-1"
+    with pytest.raises(WebLoginTokenError):
+        _restore_last_session(store)
+    assert "controller.logout.credential_cleanup_unresolved" not in caplog.text
+    assert harness.main_window.auth_session() is None
+    assert harness.login_window.shown is True
+
+
+def test_logout_cleanup_logs_unresolved_when_every_fallback_fails(
+    qapp: object, caplog: pytest.LogCaptureFixture
+) -> None:
+    caplog.set_level(logging.WARNING, logger="openwopan.app.controller")
+    cookie_header = "WoCloud-Web-Token=%22token-value%22"
+    store = _ScriptedCredentialStore()
+    store.save_session_cookie("user-1", cookie_header)
+    store.save_last_account_id("user-1")
+    store.calls.clear()
+    store.failures.update(
+        {
+            "delete_session_cookie": [True],
+            "delete_last_account_id": [True],
+            "save_last_account_id": [True],
+            "save_session_cookie": [True],
+        }
+    )
+    harness = _build_harness(
+        restored_login=RestoredWebLogin(
+            session=AuthSession(account_id="user-1"),
+            cookie_header=cookie_header,
+        ),
+        credential_store=store,
+    )
+    harness.controller.start()
+
+    harness.controller.logout()
+
+    assert store.calls == [
+        "delete_session_cookie",
+        "delete_session_cookie",
+        "delete_last_account_id",
+        "delete_last_account_id",
+        "save_last_account_id",
+        "save_last_account_id",
+        "save_session_cookie",
+        "save_session_cookie",
+    ]
+    assert "controller.logout.credential_cleanup_unresolved" in caplog.text
+    assert (
+        "controller.logout.credential_cleanup_failed item=cookie_neutralize attempt=2"
+        in caplog.text
+    )
+    assert harness.main_window.auth_session() is None
+    assert harness.login_window.shown is True
+    assert cookie_header not in caplog.text
+
+
 def test_controller_complete_login_ignores_duplicate_in_flight(qapp: object) -> None:
     harness = _build_harness()
     harness.controller._login_thread = RealQThread()
@@ -749,7 +1096,7 @@ def test_controller_logout_pending_worker_does_not_block_new_login(
     dependencies = AppDependencies(
         credential_store=memory_credential_store(),
         web_login_coordinator=coordinator,  # type: ignore[arg-type]
-        file_browser_factory=lambda _cookie, _settings: FakeFileBrowser(),  # type: ignore[arg-type]
+        file_browser_factory=lambda _cookie, _settings, _account_id: FakeFileBrowser(),  # type: ignore[arg-type]
         settings=AppSettings(),
     )
     main_window = MainWindow()
@@ -858,7 +1205,7 @@ def test_controller_restore_updates_main_window_on_gui_thread(
     dependencies = AppDependencies(
         credential_store=memory_credential_store(),
         web_login_coordinator=coordinator,  # type: ignore[arg-type]
-        file_browser_factory=lambda _cookie, _settings: FakeFileBrowser(),  # type: ignore[arg-type]
+        file_browser_factory=lambda _cookie, _settings, _account_id: FakeFileBrowser(),  # type: ignore[arg-type]
         settings=AppSettings(),
     )
     window = _ThreadCapturingWindow()
@@ -927,7 +1274,7 @@ def test_controller_stale_login_result_does_not_persist_credentials(
     dependencies = AppDependencies(
         credential_store=store,
         web_login_coordinator=WebLoginCoordinator(store, lambda _cookie: _BlockingValidator()),
-        file_browser_factory=lambda _cookie, _settings: FakeFileBrowser(),  # type: ignore[arg-type]
+        file_browser_factory=lambda _cookie, _settings, _account_id: FakeFileBrowser(),  # type: ignore[arg-type]
         settings=AppSettings(),
     )
     main_window = MainWindow()
@@ -1002,7 +1349,7 @@ def test_controller_complete_login_updates_main_window_on_gui_thread(
     dependencies = AppDependencies(
         credential_store=memory_credential_store(),
         web_login_coordinator=coordinator,  # type: ignore[arg-type]
-        file_browser_factory=lambda _cookie, _settings: FakeFileBrowser(),  # type: ignore[arg-type]
+        file_browser_factory=lambda _cookie, _settings, _account_id: FakeFileBrowser(),  # type: ignore[arg-type]
         settings=AppSettings(),
     )
     window = _ThreadCapturingWindow()
@@ -1031,3 +1378,341 @@ def test_controller_complete_login_updates_main_window_on_gui_thread(
     assert worker_thread_ids[0] != gui_thread_id
     assert persist_thread_ids == [gui_thread_id]
     assert handler_thread_ids == [gui_thread_id]
+
+
+class _BlockingRestoreCoordinator:
+    def __init__(self) -> None:
+        self.entered = threading.Event()
+        self.release = threading.Event()
+
+    def restore_last_session(self) -> RestoredWebLogin | None:
+        self.entered.set()
+        assert self.release.wait(5.0)
+        return None
+
+
+class _BlockingValidateCoordinator:
+    def __init__(self) -> None:
+        self.entered = threading.Event()
+        self.release = threading.Event()
+
+    def validate(self, login_result: Any) -> AuthSession:
+        self.entered.set()
+        assert self.release.wait(5.0)
+        return AuthSession(account_id="user-1", display_name="User One")
+
+    def persist(self, session: AuthSession, login_result: Any) -> None:
+        pass
+
+    def restore_last_session(self) -> RestoredWebLogin | None:
+        return None
+
+
+class _RecordingRegistry:
+    def __init__(self, *, fail: bool = False) -> None:
+        self.fail = fail
+        self.shutdown_calls = 0
+
+    def shutdown_all(self) -> None:
+        self.shutdown_calls += 1
+        if self.fail:
+            raise RuntimeError("socket shutdown failed")
+
+
+def _use_real_controller_threads(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(controller_module, "QThread", RealQThread)
+    monkeypatch.setattr(
+        controller_module.ControllerOperationWorker,
+        "moveToThread",
+        QObject.moveToThread,
+    )
+
+
+def _controller_with_coordinator(
+    coordinator: object,
+    **dependency_kwargs: Any,
+) -> tuple[ApplicationController, MainWindow, FakeLoginWindow]:
+    login_window = FakeLoginWindow()
+    dependencies = AppDependencies(
+        credential_store=memory_credential_store(),
+        web_login_coordinator=coordinator,  # type: ignore[arg-type]
+        file_browser_factory=lambda _cookie, _settings: FakeFileBrowser(),  # type: ignore[arg-type]
+        settings=AppSettings(),
+        **dependency_kwargs,
+    )
+    window = MainWindow()
+    controller = ApplicationController(
+        dependencies,
+        window,
+        lambda: login_window,  # type: ignore[arg-type]
+        lambda: None,
+    )
+    return controller, window, login_window
+
+
+def _thread_running(thread: RealQThread | None) -> bool:
+    if thread is None:
+        return False
+    try:
+        return thread.isRunning()
+    except RuntimeError:
+        return False
+
+
+def _settle_thread(qapp: QApplication, thread: RealQThread | None) -> None:
+    if thread is None:
+        return
+    deadline = time.monotonic() + 2.0
+    while time.monotonic() < deadline and _thread_running(thread):
+        qapp.processEvents()
+        time.sleep(0.005)
+    try:
+        thread.wait(1000)
+    except RuntimeError:
+        pass
+
+
+def test_stop_accepting_detaches_running_restore_thread_and_wait_for_workers_reaps_it(
+    qapp: QApplication, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    coordinator = _BlockingRestoreCoordinator()
+    controller, window, _login = _controller_with_coordinator(coordinator)
+    _use_real_controller_threads(monkeypatch)
+    thread: RealQThread | None = None
+    controller.start()
+    try:
+        assert _wait_until(qapp, coordinator.entered.is_set, 2.0)
+        thread = controller._restore_thread
+        worker = controller._restore_worker
+        assert isinstance(thread, RealQThread)
+        assert thread.isRunning()
+        assert thread.parent() is controller
+
+        controller.stop_accepting()
+
+        assert controller._restore_thread is None
+        assert controller._restore_worker is None
+        assert thread.parent() is None
+        assert [released_thread for released_thread, _ in controller._released_threads] == [
+            thread
+        ]
+        assert any(
+            kept is thread and kept_worker is worker
+            for kept, kept_worker in controller_module._THREAD_KEEP_ALIVE
+        )
+        assert thread.isRunning()
+
+        threading.Timer(0.05, coordinator.release.set).start()
+        started = time.monotonic()
+        assert controller.wait_for_workers(1000) is True
+        assert time.monotonic() - started < 1.0
+        assert controller._released_threads == []
+        assert controller_module._THREAD_KEEP_ALIVE == set()
+        assert not thread.isRunning()
+    finally:
+        coordinator.release.set()
+        _settle_thread(qapp, thread)
+        window.close()
+        _wait_until(qapp, lambda: window._shutdown_complete, 2.0)
+
+
+def test_stop_accepting_does_not_detach_stopped_thread(
+    qapp: object,
+) -> None:
+    controller, _window, _login = _controller_with_coordinator(_BlockingRestoreCoordinator())
+    thread = RealQThread(controller)
+    worker = ControllerOperationWorker(lambda: None)
+    controller._restore_thread = thread
+    controller._restore_worker = worker
+
+    controller.stop_accepting()
+
+    assert controller._restore_thread is thread
+    assert controller._restore_worker is worker
+    assert controller._released_threads == []
+    assert controller_module._THREAD_KEEP_ALIVE == set()
+    assert controller.wait_for_workers(100) is True
+    assert controller._restore_thread is thread
+    controller._restore_thread = None
+    controller._restore_worker = None
+    thread.deleteLater()
+
+
+def test_wait_for_workers_without_threads_stops_accepting(qapp: object) -> None:
+    controller, _window, _login = _controller_with_coordinator(_BlockingRestoreCoordinator())
+
+    assert controller._accepting is True
+    assert controller.wait_for_workers() is True
+    assert controller._accepting is False
+
+
+def test_wait_for_workers_timeout_is_bounded_and_logs(
+    qapp: QApplication,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    caplog.set_level(logging.INFO, logger="openwopan.app.controller")
+    coordinator = _BlockingRestoreCoordinator()
+    controller, window, _login = _controller_with_coordinator(coordinator)
+    _use_real_controller_threads(monkeypatch)
+    thread: RealQThread | None = None
+    controller.start()
+    try:
+        assert _wait_until(qapp, coordinator.entered.is_set, 2.0)
+        thread = controller._restore_thread
+        assert isinstance(thread, RealQThread)
+        controller.stop_accepting()
+
+        started = time.monotonic()
+        assert controller.wait_for_workers(timeout_ms=50) is False
+        assert time.monotonic() - started < 0.5
+        assert "controller.shutdown.worker_timeout" in caplog.text
+        assert [released_thread for released_thread, _ in controller._released_threads] == [
+            thread
+        ]
+        assert any(kept is thread for kept, _worker in controller_module._THREAD_KEEP_ALIVE)
+
+        coordinator.release.set()
+        assert controller.wait_for_workers(1000) is True
+        assert controller._released_threads == []
+        assert controller_module._THREAD_KEEP_ALIVE == set()
+    finally:
+        coordinator.release.set()
+        _settle_thread(qapp, thread)
+        window.close()
+        _wait_until(qapp, lambda: window._shutdown_complete, 2.0)
+
+
+def test_wait_for_workers_discards_released_thread_that_already_stopped(
+    qapp: QApplication, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    coordinator = _BlockingRestoreCoordinator()
+    controller, window, _login = _controller_with_coordinator(coordinator)
+    _use_real_controller_threads(monkeypatch)
+    thread: RealQThread | None = None
+    controller.start()
+    try:
+        assert _wait_until(qapp, coordinator.entered.is_set, 2.0)
+        thread = controller._restore_thread
+        assert isinstance(thread, RealQThread)
+        controller.stop_accepting()
+        coordinator.release.set()
+        assert thread.wait(2000) is True
+        assert [released_thread for released_thread, _ in controller._released_threads] == [
+            thread
+        ]
+        assert any(kept is thread for kept, _worker in controller_module._THREAD_KEEP_ALIVE)
+
+        assert controller.wait_for_workers(1000) is True
+        assert controller._released_threads == []
+        assert controller_module._THREAD_KEEP_ALIVE == set()
+    finally:
+        coordinator.release.set()
+        _settle_thread(qapp, thread)
+        window.close()
+        _wait_until(qapp, lambda: window._shutdown_complete, 2.0)
+
+
+def test_wait_for_workers_discards_released_thread_deleted_after_finish(
+    qapp: QApplication, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    coordinator = _BlockingRestoreCoordinator()
+    controller, window, _login = _controller_with_coordinator(coordinator)
+    _use_real_controller_threads(monkeypatch)
+    thread: RealQThread | None = None
+    controller.start()
+    try:
+        assert _wait_until(qapp, coordinator.entered.is_set, 2.0)
+        thread = controller._restore_thread
+        assert isinstance(thread, RealQThread)
+        controller.stop_accepting()
+        coordinator.release.set()
+        assert _wait_until(qapp, lambda: not _thread_running(thread), 2.0)
+        # The queued ``finished`` cleanup calls ``deleteLater()``; flush it so
+        # the released wrapper points at an already-deleted C++ QThread.
+        QCoreApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete)
+        qapp.processEvents()
+        QCoreApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete)
+        assert controller._thread_is_running(thread) is False
+
+        assert controller.wait_for_workers(1000) is True
+        assert controller._released_threads == []
+        assert controller_module._THREAD_KEEP_ALIVE == set()
+    finally:
+        coordinator.release.set()
+        _settle_thread(qapp, thread)
+        window.close()
+        _wait_until(qapp, lambda: window._shutdown_complete, 2.0)
+
+
+def test_stop_accepting_detaches_running_login_thread(
+    qapp: QApplication, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    coordinator = _BlockingValidateCoordinator()
+    controller, window, login_window = _controller_with_coordinator(coordinator)
+    _use_real_controller_threads(monkeypatch)
+    thread: RealQThread | None = None
+    controller.prompt_login()
+    try:
+        controller.complete_login(f"{TOKEN_COOKIE_NAME}=synthetic-token")
+        assert _wait_until(qapp, coordinator.entered.is_set, 2.0)
+        thread = controller._login_thread
+        worker = controller._login_worker
+        assert isinstance(thread, RealQThread)
+        assert thread.isRunning()
+
+        controller.stop_accepting()
+
+        assert controller._login_thread is None
+        assert controller._login_worker is None
+        assert thread.parent() is None
+        assert [released_thread for released_thread, _ in controller._released_threads] == [
+            thread
+        ]
+        assert any(
+            kept is thread and kept_worker is worker
+            for kept, kept_worker in controller_module._THREAD_KEEP_ALIVE
+        )
+
+        threading.Timer(0.05, coordinator.release.set).start()
+        assert controller.wait_for_workers(1000) is True
+        assert controller._released_threads == []
+        assert controller_module._THREAD_KEEP_ALIVE == set()
+
+        qapp.processEvents()
+        assert window.auth_session() is None
+        assert login_window.closed is False
+    finally:
+        coordinator.release.set()
+        _settle_thread(qapp, thread)
+        window.close()
+        _wait_until(qapp, lambda: window._shutdown_complete, 2.0)
+
+
+def test_stop_accepting_shutdown_network_calls_registry(qapp: object) -> None:
+    registry = _RecordingRegistry()
+    controller, _window, _login = _controller_with_coordinator(
+        _BlockingRestoreCoordinator(), session_socket_registry=registry
+    )
+
+    controller.stop_accepting()
+    controller.stop_accepting()
+
+    assert registry.shutdown_calls == 1
+
+
+def test_stop_accepting_shutdown_network_failure_is_logged_without_secrets(
+    qapp: object, caplog: pytest.LogCaptureFixture
+) -> None:
+    caplog.set_level(logging.DEBUG, logger="openwopan.app.controller")
+    registry = _RecordingRegistry(fail=True)
+    controller, _window, _login = _controller_with_coordinator(
+        _BlockingRestoreCoordinator(), session_socket_registry=registry
+    )
+
+    controller.stop_accepting()
+
+    assert registry.shutdown_calls == 1
+    assert "controller.shutdown.network_close_failed" in caplog.text
+    assert "synthetic" not in caplog.text
+    assert "https://" not in caplog.text
