@@ -582,6 +582,7 @@ class FileBrowserService:
             local_path=local_path,
             download_id=download_id,
             url=download_info.url,
+            expected_sha256=item.sha256,
         )
         try:
             return self._download_scheduler.submit(task)
@@ -593,6 +594,7 @@ class FileBrowserService:
                 local_path=local_path,
                 download_id=download_id,
                 url=download_info.url,
+                expected_sha256=item.sha256,
             )
             try:
                 return self._download_scheduler.submit(task)
@@ -636,6 +638,7 @@ class FileBrowserService:
                     local_path=state.save_path,
                     download_id=state.download_id,
                     url=download_info.url,
+                    expected_sha256=state.expected_sha256,
                 )
             )
         self._download_scheduler.recover(tasks)
@@ -676,6 +679,7 @@ class FileBrowserService:
         local_path: Path,
         download_id: str,
         url: str,
+        expected_sha256: str | None = None,
     ) -> DownloadTaskInput:
         def refresh_download_url() -> str:
             return self._call(lambda: self._client.get_download_info(download_id)).url
@@ -690,6 +694,7 @@ class FileBrowserService:
             store=self._download_store,
             http_client=self._http_client,
             refresh_url=refresh_download_url,
+            expected_sha256=expected_sha256,
         )
 
     @staticmethod

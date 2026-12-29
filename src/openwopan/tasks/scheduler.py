@@ -47,6 +47,7 @@ class DownloadTaskInput:
     store: DownloadTaskStore
     http_client: httpx.Client
     refresh_url: RefreshUrlCallback | None = None
+    expected_sha256: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -104,6 +105,7 @@ def _execute_download(
         task_id=task.task_id,
         file_name=task.file_name,
         download_id=task.download_id,
+        expected_sha256=task.expected_sha256,
         refresh_url=task.refresh_url,
         callbacks=callbacks,
         control=control,
