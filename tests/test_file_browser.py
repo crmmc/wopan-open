@@ -1807,6 +1807,87 @@ def test_file_browser_service_recovers_tasks_by_persisted_download_id(tmp_path: 
         service.close_downloads()
 
 
+@pytest.mark.parametrize(("item_sha256",), [("ab" * 32,), (None,)])
+def test_submit_download_forwards_item_sha256_as_expected_sha256(
+    tmp_path: Path, item_sha256: str | None
+) -> None:
+    """CR-09: the server-advertised whole-file hash rides into the task input."""
+    captured: list[DownloadTaskInput] = []
+    started = threading.Event()
+
+    def capture(
+        task: DownloadTaskInput,
+        _control: DownloadTaskControl,
+        _callbacks: DownloadCallbacks,
+    ) -> DownloadResult:
+        captured.append(task)
+        started.set()
+        return DownloadResult("已完成", task.task_id, task.local_path)
+
+    service = FileBrowserService(
+        FakeClient(),  # type: ignore[arg-type]
+        settings=AppSettings(enable_quick_transfer=False),
+        download_store=DownloadTaskStore(tmp_path / "store"),
+        download_scheduler=DownloadScheduler(max_concurrent_downloads=1, executor=capture),
+    )
+    item = WopanItem(
+        item_id="file-1",
+        name="report.txt",
+        kind=WopanItemKind.FILE,
+        download_id="fid-1",
+        sha256=item_sha256,
+    )
+    try:
+        service.submit_download(item, tmp_path / "report.txt")
+        assert started.wait(5)
+        assert captured[0].expected_sha256 == item_sha256
+    finally:
+        service.close_downloads()
+
+
+@pytest.mark.parametrize(("persisted_sha256",), [("cd" * 32,), (None,)])
+def test_recover_downloads_forwards_persisted_expected_sha256(
+    tmp_path: Path, persisted_sha256: str | None
+) -> None:
+    """CR-09: recovery reuses the persisted hash; legacy rows without it stay None."""
+    captured: list[DownloadTaskInput] = []
+    started = threading.Event()
+
+    def capture(
+        task: DownloadTaskInput,
+        _control: DownloadTaskControl,
+        _callbacks: DownloadCallbacks,
+    ) -> DownloadResult:
+        captured.append(task)
+        started.set()
+        return DownloadResult("已完成", task.task_id, task.local_path)
+
+    store = DownloadTaskStore(tmp_path / "store")
+    store.save(
+        DownloadTaskState(
+            task_id="persisted-task",
+            file_name="report.txt",
+            save_path=tmp_path / "report.txt",
+            status="下载中",
+            download_id="fid-persisted",
+            expected_sha256=persisted_sha256,
+        )
+    )
+    service = FileBrowserService(
+        FakeClient(),  # type: ignore[arg-type]
+        settings=AppSettings(enable_quick_transfer=False),
+        download_store=store,
+        download_scheduler=DownloadScheduler(max_concurrent_downloads=1, executor=capture),
+    )
+    try:
+        service.recover_downloads()
+        assert started.wait(5)
+        assert captured[0].task_id == "persisted-task"
+        assert captured[0].expected_sha256 == persisted_sha256
+    finally:
+        service.close_downloads()
+
+
 # ---------------------------------------------------------------------------
 # Upload resume: persisted sessions, terminal-state semantics, recovery
 # ---------------------------------------------------------------------------

@@ -3,6 +3,7 @@ from __future__ import annotations
 import threading
 import time
 from collections.abc import Callable
+from dataclasses import replace
 from pathlib import Path
 
 import httpx
@@ -47,7 +48,8 @@ def _wait_for(condition: Callable[[], bool], timeout: float = 2.0) -> None:
 def test_execute_download_forwards_task_inputs(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    task = _task(tmp_path, "forward")
+    expected_sha256 = "ab" * 32
+    task = replace(_task(tmp_path, "forward"), expected_sha256=expected_sha256)
     control = DownloadTaskControl()
     callbacks = DownloadCallbacks()
     result = DownloadResult("已完成", task.task_id, task.local_path)
@@ -63,6 +65,9 @@ def test_execute_download_forwards_task_inputs(
     assert calls and calls[0][0][:3] == (task.http_client, task.url, task.local_path)
     assert calls[0][1]["control"] is control
     assert calls[0][1]["callbacks"] is callbacks
+    # CR-09: the upstream whole-file hash must reach download_url so the
+    # merged output is verified instead of silently published.
+    assert calls[0][1]["expected_sha256"] == expected_sha256
 
 
 def test_scheduler_is_fifo_and_refills_slots(tmp_path: Path) -> None:

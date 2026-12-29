@@ -2515,6 +2515,76 @@ def test_download_url_persists_expected_sha256_from_caller(tmp_path: Path) -> No
     assert failed.expected_sha256 == "0" * 64
 
 
+def _tampered_range_handler(content: bytes):
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.method == "HEAD":
+            return httpx.Response(200, headers={"Content-Length": str(len(CONTENT))})
+        start, end = _parse_range(request.headers.get("Range", ""))
+        return httpx.Response(
+            206,
+            headers={"Content-Range": f"bytes {start}-{end}/{len(CONTENT)}"},
+            content=content[start : end + 1],
+        )
+
+    return handler
+
+
+@pytest.mark.parametrize(("with_expected",), [(True,), (False,)])
+def test_download_url_expected_sha256_argument_guards_tampered_parts(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    with_expected: bool,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """CR-09: part MD5 cannot see swapped bytes; only the whole-file hash can."""
+    monkeypatch.setattr(download, "BYTES_PER_MB", 4)
+    tampered = b"XXXXXXXXXXXXXXXXq"  # same size as CONTENT, different bytes
+    store = DownloadTaskStore(tmp_path / "store")
+    local_path = tmp_path / "out.bin"
+    expected_sha256 = _sha256_hex(CONTENT) if with_expected else None
+
+    if with_expected:
+        with pytest.raises(DownloadError) as excinfo:
+            download_url(
+                httpx.Client(transport=httpx.MockTransport(_tampered_range_handler(tampered))),
+                "https://download.example.test/file",
+                local_path,
+                settings=_range_settings(),
+                store=store,
+                task_id="t1",
+                file_name="out.bin",
+                download_id="fid-1",
+                expected_sha256=expected_sha256,
+            )
+
+        assert str(excinfo.value) == download.DOWNLOAD_SHA256_FAILURE_MESSAGE
+        assert not local_path.exists()
+        assert not store.task_temp_dir("t1").exists()
+        failed = store.load("t1")
+        assert failed is not None
+        assert failed.status == "失败"
+        assert failed.error == "文件校验失败，临时数据已清理，请重新下载"
+        assert failed.supports_resume is False
+        return
+
+    with caplog.at_level(logging.DEBUG, logger="openwopan.tasks.download"):
+        result = download_url(
+            httpx.Client(transport=httpx.MockTransport(_tampered_range_handler(tampered))),
+            "https://download.example.test/file",
+            local_path,
+            settings=_range_settings(),
+            store=store,
+            task_id="t1",
+            file_name="out.bin",
+            download_id="fid-1",
+            expected_sha256=expected_sha256,
+        )
+
+    assert result.status == "已完成"
+    assert local_path.read_bytes() == tampered
+    assert any("download.merge_sha256_skipped" in message for message in caplog.messages)
+
+
 def test_part_retry_rewinds_total_while_another_part_resumes(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
