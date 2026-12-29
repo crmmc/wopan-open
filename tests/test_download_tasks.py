@@ -7,6 +7,7 @@ import os
 import socket
 import threading
 import time
+from collections.abc import Callable
 from pathlib import Path
 from typing import BinaryIO
 
@@ -1906,12 +1907,16 @@ def test_replace_output_file_copies_across_devices(
 ) -> None:
     source = tmp_path / "src"
     source.write_bytes(b"cross-device")
+    if os.name != "nt":
+        source.chmod(0o640)
     target = tmp_path / "dst"
     _patch_replace_exdev(monkeypatch)
 
     _replace_output_file(source, target)
 
     assert target.read_bytes() == b"cross-device"
+    if os.name != "nt":
+        assert target.stat().st_mode & 0o777 == 0o640
     assert not source.exists()
     assert not list(tmp_path.glob(".dst.*"))
 
@@ -1920,18 +1925,16 @@ def test_replace_output_file_fails_on_copy_size_mismatch(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    import shutil as shutil_module
-
     source = tmp_path / "src"
     source.write_bytes(b"12345678")
     target = tmp_path / "dst"
     _patch_replace_exdev(monkeypatch)
 
-    def short_copy(_src, dst, **_kwargs):
-        Path(dst).write_bytes(b"short")
-        return str(dst)
+    def short_copy(_input: BinaryIO, output: BinaryIO, _control: object) -> bool:
+        output.write(b"short")
+        return True
 
-    monkeypatch.setattr(shutil_module, "copy2", short_copy)
+    monkeypatch.setattr(download, "_copy_chunks", short_copy)
 
     with pytest.raises(OSError, match="跨盘拷贝大小不匹配"):
         _replace_output_file(source, target)
@@ -1944,17 +1947,15 @@ def test_replace_output_file_cleans_up_when_copy_fails(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    import shutil as shutil_module
-
     source = tmp_path / "src"
     source.write_bytes(b"data")
     target = tmp_path / "dst"
     _patch_replace_exdev(monkeypatch)
 
-    def failing_copy(_src, _dst, **_kwargs):
+    def failing_copy(_input: BinaryIO, _output: BinaryIO, _control: object) -> bool:
         raise OSError("disk full")
 
-    monkeypatch.setattr(shutil_module, "copy2", failing_copy)
+    monkeypatch.setattr(download, "_copy_chunks", failing_copy)
 
     with pytest.raises(OSError, match="disk full"):
         _replace_output_file(source, target)
@@ -2069,12 +2070,12 @@ def test_replace_output_file_without_hardlink_cleans_failed_copy(
     def unsupported_link(_src: Path, _dst: Path) -> None:
         raise OSError(errno.EOPNOTSUPP, "hardlinks unsupported")
 
-    def broken_copy(_input: BinaryIO, output: BinaryIO, _size: int) -> None:
+    def broken_copy(_input: BinaryIO, output: BinaryIO, _control: object) -> bool:
         output.write(b"partial")
         raise OSError("disk full")
 
     monkeypatch.setattr(download.os, "link", unsupported_link)
-    monkeypatch.setattr(download.shutil, "copyfileobj", broken_copy)
+    monkeypatch.setattr(download, "_copy_chunks", broken_copy)
     with pytest.raises(OSError, match="disk full"):
         _replace_output_file(source, target)
     assert source.read_bytes() == b"download"
@@ -2182,7 +2183,7 @@ def test_validate_existing_parts_reuses_part_on_mtime_match_without_hash(
     )
     store.save(state)
 
-    def fail(_path: Path) -> str:
+    def fail(_path: Path, _stop_check: Callable[[], bool] | None = None) -> str:
         raise AssertionError("healthy part must be reused without hashing")
 
     monkeypatch.setattr(download, "_compute_md5", fail)
@@ -2271,9 +2272,9 @@ def test_resume_with_healthy_parts_hashes_nothing(
     digest_calls: list[Path] = []
     real_md5 = download._compute_md5
 
-    def counting_md5(path: Path) -> str:
+    def counting_md5(path: Path, stop_check: Callable[[], bool] | None = None) -> str:
         digest_calls.append(path)
-        return real_md5(path)
+        return real_md5(path, stop_check)  # type: ignore[return-value]
 
     monkeypatch.setattr(download, "_compute_md5", counting_md5)
 
@@ -2312,9 +2313,9 @@ def test_resume_rehashes_part_after_mtime_tamper(
     digest_calls: list[Path] = []
     real_md5 = download._compute_md5
 
-    def counting_md5(path: Path) -> str:
+    def counting_md5(path: Path, stop_check: Callable[[], bool] | None = None) -> str:
         digest_calls.append(path)
-        return real_md5(path)
+        return real_md5(path, stop_check)  # type: ignore[return-value]
 
     monkeypatch.setattr(download, "_compute_md5", counting_md5)
 
@@ -2611,3 +2612,478 @@ def test_part_retry_rewinds_total_while_another_part_resumes(
     ]
     assert drops == [(16, 8)]
     assert sorted(values[3:]) == values[3:]
+
+
+# -- CR-03: cooperative stop in merge / MD5 / copy loops -----------------------
+
+
+def _content_range_handler(content: bytes):
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.method == "HEAD":
+            return httpx.Response(200, headers={"Content-Length": str(len(content))})
+        start, end = _parse_range(request.headers.get("Range"))
+        return httpx.Response(
+            206,
+            headers={"Content-Range": f"bytes {start}-{end}/{len(content)}"},
+            content=content[start : end + 1],
+        )
+
+    return handler
+
+
+class _PauseOnNthMergePoll(DownloadTaskControl):
+    """Request pause on a chosen stop_result poll once merging starts."""
+
+    def __init__(self, pause_poll: int) -> None:
+        super().__init__()
+        self.merge_armed = False
+        self.merge_polls = 0
+        self.pause_at: float | None = None
+        self._pause_poll = pause_poll
+
+    def stop_result(self) -> download.PartResult | None:
+        if self.merge_armed:
+            self.merge_polls += 1
+            if self.merge_polls >= self._pause_poll and self.pause_at is None:
+                self.pause_at = time.monotonic()
+                self.request_pause()
+        return super().stop_result()
+
+
+def test_stop_merge_inner_copy_pauses_without_publishing_and_keeps_parts(
+    tmp_path: Path,
+) -> None:
+    content = b"m" * (3 * download.DOWNLOAD_CHUNK_SIZE)
+    target = tmp_path / "out.bin"
+    store = DownloadTaskStore(tmp_path / "store")
+    control = _PauseOnNthMergePoll(pause_poll=3)
+
+    def status(value: download.DownloadStatus) -> None:
+        if value == "合并中":
+            control.merge_armed = True
+
+    settings = AppSettings(
+        max_download_threads=1,
+        download_part_mode="fixed",
+        download_part_size_mb=4,
+        retry_max_attempts=0,
+    )
+    result = download_url(
+        httpx.Client(transport=httpx.MockTransport(_content_range_handler(content))),
+        "https://download.example.test/file",
+        target,
+        settings=settings,
+        store=store,
+        task_id="t1",
+        file_name="out.bin",
+        callbacks=DownloadCallbacks(status=status),
+        control=control,
+    )
+
+    assert result.status == "已暂停"
+    assert control.pause_at is not None
+    assert time.monotonic() - control.pause_at < 1.0
+    assert not target.exists()
+    assert not store.merged_path("t1").exists()
+    state = store.load("t1")
+    assert state is not None and state.status == "已暂停"
+    assert len(state.parts) == 1 and state.parts[0].actual_size == len(content)
+
+    resumed = download_url(
+        httpx.Client(transport=httpx.MockTransport(_content_range_handler(content))),
+        "https://download.example.test/file",
+        target,
+        settings=settings,
+        store=store,
+        task_id="t1",
+        file_name="out.bin",
+    )
+    assert resumed.status == "已完成"
+    assert target.read_bytes() == content
+
+
+def test_compute_md5_stop_check_returns_none_within_budget(tmp_path: Path) -> None:
+    path = tmp_path / "hash-source.bin"
+    data = b"q" * 200_000
+    path.write_bytes(data)
+    expected = hashlib.md5(data).hexdigest()
+
+    assert _compute_md5(path) == expected
+    assert _compute_md5(path, lambda: False) == expected
+
+    calls = 0
+    stopped_at: list[float] = []
+
+    def stop_on_second_chunk() -> bool:
+        nonlocal calls
+        calls += 1
+        if calls >= 2:
+            if not stopped_at:
+                stopped_at.append(time.monotonic())
+            return True
+        return False
+
+    digest = _compute_md5(path, stop_on_second_chunk)
+
+    assert digest is None
+    assert stopped_at and time.monotonic() - stopped_at[0] < 1.0
+    assert calls == 2
+
+
+@pytest.mark.parametrize("stop_mode", ["before_record", "during_hash"])
+def test_compute_md5_stop_during_validation_keeps_unverified_parts(
+    tmp_path: Path, stop_mode: str
+) -> None:
+    store = DownloadTaskStore(tmp_path / "store")
+    part_size = 200_000
+    parts = _build_parts(part_size * 2, part_size)
+    records: list[DownloadPartRecord] = []
+    for part in parts:
+        path = store.part_path("t1", part.index)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        payload = bytes([ord("a") + part.index]) * part_size
+        path.write_bytes(payload)
+        records.append(
+            DownloadPartRecord(
+                index=part.index,
+                start=part.start,
+                end=part.end,
+                expected_size=part.expected_size,
+                actual_size=part.expected_size,
+                md5=hashlib.md5(payload).hexdigest(),
+            )
+        )
+    state = _state(
+        task_id="t1",
+        save_path=tmp_path / "out.bin",
+        parts=records,
+    )
+    store.save(state)
+
+    temp_dir = store.task_temp_dir("t1")
+    (temp_dir / "merged").write_bytes(b"stale-merged")
+    (temp_dir / "part9.downloading").write_bytes(b"stale-partial")
+
+    calls = 0
+
+    def stop_check() -> bool:
+        nonlocal calls
+        calls += 1
+        if stop_mode == "before_record":
+            return True
+        # 6 polls validate part 0 (pre-check + 4 md5 chunks + next pre-check);
+        # the 7th poll lands inside part 1's re-hash.
+        return calls >= 7
+
+    downloaded, reusable = _validate_existing_parts(store, state, parts, stop_check)
+
+    if stop_mode == "before_record":
+        assert (downloaded, reusable) == (0, set())
+    else:
+        assert (downloaded, reusable) == (part_size, {0})
+    assert (temp_dir / "merged").exists()
+    assert (temp_dir / "part9.downloading").exists()
+    persisted = store.load("t1")
+    assert persisted is not None
+    assert {record.index for record in persisted.parts} == {0, 1}
+    assert store.part_path("t1", 1).exists()
+
+
+def test_copy_stop_cross_device_chunk_copy_returns_false_and_cleans_temp(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(download, "DOWNLOAD_CHUNK_SIZE", 8)
+    source = tmp_path / "src.bin"
+    source.write_bytes(b"0123456789abcdef")
+    target = tmp_path / "dst.bin"
+
+    def link(_src: Path, _dst: Path) -> None:
+        raise OSError(errno.EXDEV, "cross-device")
+
+    monkeypatch.setattr(download.os, "link", link)
+    control = _StopAfterChunks("paused", 3)
+
+    start = time.monotonic()
+    published = _replace_output_file(source, target, control)
+    elapsed = time.monotonic() - start
+
+    assert published is False
+    assert elapsed < 1.0
+    assert not target.exists()
+    assert source.read_bytes() == b"0123456789abcdef"
+    assert not list(tmp_path.glob(".dst.bin.*"))
+
+
+def test_copy_stop_exclusive_chunk_copy_removes_partial_target(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(download, "DOWNLOAD_CHUNK_SIZE", 8)
+    source = tmp_path / "src.bin"
+    source.write_bytes(b"0123456789abcdef")
+    target = tmp_path / "dst.bin"
+
+    def link(_src: Path, _dst: Path) -> None:
+        raise OSError(errno.EOPNOTSUPP, "hardlinks unsupported")
+
+    monkeypatch.setattr(download.os, "link", link)
+    control = _StopAfterChunks("paused", 3)
+
+    start = time.monotonic()
+    published = _replace_output_file(source, target, control)
+    elapsed = time.monotonic() - start
+
+    assert published is False
+    assert elapsed < 1.0
+    assert not target.exists()
+    assert source.read_bytes() == b"0123456789abcdef"
+
+
+def test_copy_stop_before_publish_returns_false_without_link(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    source = tmp_path / "src.bin"
+    source.write_bytes(b"done")
+    target = tmp_path / "dst.bin"
+    calls: list[tuple[Path, Path]] = []
+
+    def link(src: Path, dst: Path) -> None:
+        calls.append((src, dst))
+
+    monkeypatch.setattr(download.os, "link", link)
+    control = DownloadTaskControl()
+    control.request_pause()
+
+    assert _replace_output_file(source, target, control) is False
+    assert calls == []
+    assert not target.exists()
+    assert source.read_bytes() == b"done"
+
+
+def test_copy_stop_cross_device_link_fallback_copy_pauses(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    source = tmp_path / "src.bin"
+    source.write_bytes(b"cross-device")
+    target = tmp_path / "dst.bin"
+    control = DownloadTaskControl()
+    attempts = 0
+
+    def link(src: Path, dst: Path) -> None:
+        nonlocal attempts
+        attempts += 1
+        if attempts == 1:
+            raise OSError(errno.EXDEV, "cross-device")
+        control.request_pause()
+        raise OSError(errno.EOPNOTSUPP, "hardlinks unsupported")
+
+    monkeypatch.setattr(download.os, "link", link)
+
+    assert _replace_output_file(source, target, control) is False
+    assert not target.exists()
+    assert source.read_bytes() == b"cross-device"
+    assert not list(tmp_path.glob(".dst.bin.*"))
+
+
+def test_copy_stop_zero_byte_publish_pauses_without_output(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    target = tmp_path / "empty.bin"
+    store = DownloadTaskStore(tmp_path / "store")
+    control = _StopAfterChunks("paused", 3)
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        assert request.method == "HEAD"
+        return httpx.Response(200, headers={"Content-Length": "0"})
+
+    result = download_url(
+        httpx.Client(transport=httpx.MockTransport(handler)),
+        "https://download.example.test/empty",
+        target,
+        settings=AppSettings(),
+        store=store,
+        task_id="empty-copy-stop",
+        file_name="empty.bin",
+        control=control,
+    )
+
+    assert result.status == "已暂停"
+    assert not target.exists()
+    assert not store.merged_path("empty-copy-stop").exists()
+    state = store.load("empty-copy-stop")
+    assert state is not None and state.status == "已暂停"
+
+
+def test_copy_stop_range_publish_does_not_publish_incomplete_output(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    content = b"range-publish-data"
+    target = tmp_path / "out.bin"
+    store = DownloadTaskStore(tmp_path / "store")
+    control = DownloadTaskControl()
+    link_calls = 0
+
+    def link(_src: Path, _dst: Path) -> None:
+        nonlocal link_calls
+        link_calls += 1
+        if link_calls == 1:
+            raise OSError(errno.EXDEV, "cross-device")
+        control.request_pause()
+        raise OSError(errno.EOPNOTSUPP, "hardlinks unsupported")
+
+    monkeypatch.setattr(download.os, "link", link)
+
+    result = download_url(
+        httpx.Client(transport=httpx.MockTransport(_content_range_handler(content))),
+        "https://download.example.test/file",
+        target,
+        settings=_range_settings(),
+        store=store,
+        task_id="t1",
+        file_name="out.bin",
+        download_id="fid-1",
+        control=control,
+    )
+
+    assert result.status == "已暂停"
+    assert not target.exists()
+    assert not store.merged_path("t1").exists()
+    assert not list(tmp_path.glob(".out.bin.*"))
+    state = store.load("t1")
+    assert state is not None and state.status == "已暂停"
+
+
+def test_stop_range_part_fallback_digest_obeys_stop_check(tmp_path: Path) -> None:
+    store = DownloadTaskStore(tmp_path / "store")
+    part = _build_parts(16, 8)[0]
+
+    def record_progress(progress: list[tuple[int, int]]) -> Callable[[int, int], None]:
+        def callback(index: int, done: int) -> None:
+            progress.append((index, done))
+
+        return callback
+
+    for task_id, stop_now in (("hash-ok", False), ("hash-stopped", True)):
+        temp_path = store.part_downloading_path(task_id, 0)
+        temp_path.parent.mkdir(parents=True, exist_ok=True)
+        temp_path.write_bytes(b"abcd")
+        store.save(_state(task_id=task_id, save_path=tmp_path / f"{task_id}.bin"))
+        progress: list[tuple[int, int]] = []
+
+        result = download._stop_range_part(
+            "paused",
+            store,
+            task_id,
+            part,
+            temp_path,
+            record_progress(progress),
+            digest=None,
+            stop_check=lambda stop_now=stop_now: stop_now,
+        )
+
+        assert result == "paused"
+        loaded = store.load(task_id)
+        assert loaded is not None
+        if stop_now:
+            assert loaded.parts == []
+            assert progress == []
+        else:
+            assert len(loaded.parts) == 1
+            assert loaded.parts[0].actual_size == 4
+            assert loaded.parts[0].md5 == _compute_md5(temp_path)
+            assert progress == [(0, 4)]
+
+
+def test_download_range_part_stops_at_attempt_start(tmp_path: Path) -> None:
+    store = DownloadTaskStore(tmp_path / "store")
+    state = _state(task_id="t1", save_path=tmp_path / "out.bin")
+    state.total_bytes = 16
+    store.save(state)
+    part = _build_parts(16, 16)[0]
+    control = DownloadTaskControl()
+    control.request_pause()
+
+    result = download._download_range_part(
+        httpx.Client(),
+        "https://download.example.test/file",
+        store,
+        "t1",
+        part,
+        0,
+        DownloadCallbacks(),
+        control,
+        lambda _index, _done: None,
+    )
+
+    assert result == "paused"
+
+
+@pytest.mark.parametrize(
+    ("stop_poll", "expected_progress"),
+    [(2, []), (4, [(0, 8)])],
+    ids=["during-prefix-hash", "after-prefix-hash"],
+)
+def test_download_range_part_stops_during_partial_prefix_rehash(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    stop_poll: int,
+    expected_progress: list[tuple[int, int]],
+) -> None:
+    monkeypatch.setattr(download, "DOWNLOAD_CHUNK_SIZE", 4)
+    store = DownloadTaskStore(tmp_path / "store")
+    prefix = b"abcdefgh"
+    temp_path = store.part_downloading_path("t1", 0)
+    temp_path.parent.mkdir(parents=True, exist_ok=True)
+    temp_path.write_bytes(prefix)
+    state = _state(
+        task_id="t1",
+        save_path=tmp_path / "out.bin",
+        parts=[
+            DownloadPartRecord(
+                index=0,
+                start=0,
+                end=15,
+                expected_size=16,
+                actual_size=len(prefix),
+                md5=hashlib.md5(prefix).hexdigest(),
+                mtime_ns=temp_path.stat().st_mtime_ns,
+            )
+        ],
+    )
+    state.total_bytes = 16
+    state.part_size = 16
+    store.save(state)
+    part = _build_parts(16, 16)[0]
+    # Polls: attempt start (1), first prefix chunk (2), second prefix chunk (3),
+    # post-prefix check (4).
+    control = _StopAfterChunks("paused", stop_poll)
+    requests: list[httpx.Request] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        requests.append(request)
+        raise AssertionError("resume request must not start after a stop")
+
+    progress: list[tuple[int, int]] = []
+    started = time.monotonic()
+    result = download._download_range_part(
+        httpx.Client(transport=httpx.MockTransport(handler)),
+        "https://download.example.test/file",
+        store,
+        "t1",
+        part,
+        0,
+        DownloadCallbacks(),
+        control,
+        lambda index, done: progress.append((index, done)),
+    )
+    elapsed = time.monotonic() - started
+
+    assert result == "paused"
+    assert elapsed < 1.0
+    assert requests == []
+    assert temp_path.read_bytes() == prefix
+    assert progress == expected_progress
+    loaded = store.load("t1")
+    assert loaded is not None
+    assert len(loaded.parts) == 1
+    assert loaded.parts[0].actual_size == len(prefix)
+    assert loaded.parts[0].md5 == hashlib.md5(prefix).hexdigest()
