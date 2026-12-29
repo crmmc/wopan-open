@@ -1030,6 +1030,7 @@ def test_file_browser_service_refreshes_expired_download_url(
             time.sleep(0.01)
     finally:
         service.close_downloads()
+        service.close_uploads()
 
     assert any(getattr(event, "status", "") == "已完成" for event in events)
     assert info_calls == ["fid-1", "fid-1"]
@@ -3520,3 +3521,205 @@ def test_restart_rejected_session_swallows_failure_after_concurrent_delete(
             progress_callback=None,
             cancel_requested=None,
         )
+
+
+def test_recover_downloads_skip_task_ids_keeps_held_task_paused(tmp_path: Path) -> None:
+    """CR-06: held tasks stay paused and unqueued; other tasks recover normally."""
+    store = DownloadTaskStore(tmp_path / "downloads")
+    store.save(
+        DownloadTaskState(
+            task_id="held-task",
+            file_name="held.bin",
+            save_path=tmp_path / "held.bin",
+            status="下载中",
+            download_id="fid-held",
+            supports_resume=True,
+        )
+    )
+    store.save(
+        DownloadTaskState(
+            task_id="safe-task",
+            file_name="safe.bin",
+            save_path=tmp_path / "safe.bin",
+            status="下载中",
+            download_id="fid-safe",
+            supports_resume=True,
+        )
+    )
+    captured: list[str] = []
+    started = threading.Event()
+
+    def execute(
+        task: DownloadTaskInput,
+        _control: DownloadTaskControl,
+        _callbacks: DownloadCallbacks,
+    ) -> DownloadResult:
+        captured.append(task.task_id)
+        if task.task_id == "safe-task":
+            started.set()
+        return DownloadResult("已完成", task.task_id, task.local_path)
+
+    scheduler = DownloadScheduler(max_concurrent_downloads=1, executor=execute)
+    service = FileBrowserService(
+        FakeClient(),  # type: ignore[arg-type]
+        settings=AppSettings(enable_quick_transfer=False),
+        download_store=store,
+        download_scheduler=scheduler,
+    )
+    try:
+        records = service.recover_downloads(skip_task_ids={"held-task"})
+        by_id = {record.task_id: record for record in records}
+        assert by_id["held-task"].status == "已暂停"
+        assert by_id["held-task"].supports_resume is True
+        persisted = store.load("held-task")
+        assert persisted is not None
+        assert persisted.status == "已暂停"
+        assert persisted.error == ""
+        assert scheduler.state("held-task").status == "已暂停"
+        assert started.wait(5.0)
+        assert captured == ["safe-task"]
+    finally:
+        service.close_downloads()
+
+
+@pytest.mark.parametrize("held_status", ["已暂停", "失败"])
+def test_recover_downloads_skip_task_ids_keeps_settled_status(
+    tmp_path: Path, held_status: str
+) -> None:
+    """A held task already paused/failed is registered untouched, never queued."""
+    store = DownloadTaskStore(tmp_path / "downloads")
+    store.save(
+        DownloadTaskState(
+            task_id="held-task",
+            file_name="held.bin",
+            save_path=tmp_path / "held.bin",
+            status=held_status,  # type: ignore[arg-type]
+            download_id="fid-held",
+            supports_resume=True,
+            error="保留错误",
+        )
+    )
+    called: list[str] = []
+
+    def execute(
+        task: DownloadTaskInput,
+        _control: DownloadTaskControl,
+        _callbacks: DownloadCallbacks,
+    ) -> DownloadResult:
+        called.append(task.task_id)
+        return DownloadResult("已完成", task.task_id, task.local_path)
+
+    scheduler = DownloadScheduler(max_concurrent_downloads=1, executor=execute)
+    service = FileBrowserService(
+        FakeClient(),  # type: ignore[arg-type]
+        settings=AppSettings(enable_quick_transfer=False),
+        download_store=store,
+        download_scheduler=scheduler,
+    )
+    try:
+        records = service.recover_downloads(skip_task_ids={"held-task"})
+        persisted = store.load("held-task")
+        assert persisted is not None
+        assert persisted.status == held_status
+        assert persisted.error == "保留错误"
+        assert scheduler.state("held-task").status == held_status
+        assert scheduler.active_task_ids() == ()
+        assert {record.task_id: record.status for record in records}["held-task"] == held_status
+        assert called == []
+    finally:
+        service.close_downloads()
+
+
+@pytest.mark.parametrize("download_id", [None, "missing-fid"])
+def test_recover_downloads_skip_task_ids_leaves_unresolved_task_paused(
+    tmp_path: Path, download_id: str | None
+) -> None:
+    """URL resolution failure for a held task keeps it paused, not failed."""
+    store = DownloadTaskStore(tmp_path / "downloads")
+    store.save(
+        DownloadTaskState(
+            task_id="held-task",
+            file_name="held.bin",
+            save_path=tmp_path / "held.bin",
+            status="下载中",
+            download_id=download_id,
+            supports_resume=True,
+            error="stale",
+        )
+    )
+
+    class _LookupFails(FakeClient):
+        def get_download_info(self, item_id: str) -> DownloadInfo:
+            if item_id == "missing-fid":
+                raise WopanBusinessError("9999", "gone")
+            return super().get_download_info(item_id)
+
+    called: list[str] = []
+
+    def execute(
+        task: DownloadTaskInput,
+        _control: DownloadTaskControl,
+        _callbacks: DownloadCallbacks,
+    ) -> DownloadResult:
+        called.append(task.task_id)
+        return DownloadResult("已完成", task.task_id, task.local_path)
+
+    scheduler = DownloadScheduler(max_concurrent_downloads=1, executor=execute)
+    service = FileBrowserService(
+        _LookupFails(),  # type: ignore[arg-type]
+        settings=AppSettings(enable_quick_transfer=False),
+        download_store=store,
+        download_scheduler=scheduler,
+    )
+    try:
+        records = service.recover_downloads(skip_task_ids={"held-task"})
+        persisted = store.load("held-task")
+        assert persisted is not None
+        assert persisted.status == "已暂停"
+        assert persisted.error == ""
+        assert {record.task_id: record.status for record in records}["held-task"] == "已暂停"
+        with pytest.raises(KeyError):
+            scheduler.state("held-task")
+        assert called == []
+    finally:
+        service.close_downloads()
+
+
+def test_wait_for_download_workers_returns_inflight_ids_bounded(tmp_path: Path) -> None:
+    """CR-06: close requests pause, bounded wait returns held ids, then empties."""
+    started = threading.Event()
+    release = threading.Event()
+
+    def execute(
+        task: DownloadTaskInput,
+        _control: DownloadTaskControl,
+        _callbacks: DownloadCallbacks,
+    ) -> DownloadResult:
+        started.set()
+        assert release.wait(5)
+        return DownloadResult("已完成", task.task_id, task.local_path)
+
+    scheduler = DownloadScheduler(max_concurrent_downloads=1, executor=execute)
+    service = FileBrowserService(
+        FakeClient(),  # type: ignore[arg-type]
+        settings=AppSettings(enable_quick_transfer=False),
+        download_store=DownloadTaskStore(tmp_path / "store"),
+        download_scheduler=scheduler,
+    )
+    item = WopanItem(
+        item_id="file-1",
+        name="report.bin",
+        kind=WopanItemKind.FILE,
+        download_id="fid-1",
+    )
+    try:
+        task_id = service.submit_download(item, tmp_path / "report.bin")
+        assert started.wait(5.0)
+        began = time.monotonic()
+        assert service.wait_for_download_workers(0.05) == (task_id,)
+        assert time.monotonic() - began < 1.0
+        release.set()
+        assert service.wait_for_download_workers(1.0) == ()
+    finally:
+        release.set()
+        service.close_downloads()
