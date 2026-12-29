@@ -34,6 +34,8 @@ from openwopan.tasks.upload import (
     make_upload_task_id,
     server_file_name,
 )
+from openwopan.tasks.upload_control import UploadControl
+from openwopan.tasks.upload_types import UploadTaskSpec
 from openwopan.wopan.client import ROOT_DIRECTORY_ID, UploadResumeContext, WopanClient
 from openwopan.wopan.errors import (
     WopanAuthenticationError,
@@ -1030,6 +1032,7 @@ def test_file_browser_service_refreshes_expired_download_url(
             time.sleep(0.01)
     finally:
         service.close_downloads()
+        service.close_uploads()
 
     assert any(getattr(event, "status", "") == "已完成" for event in events)
     assert info_calls == ["fid-1", "fid-1"]
@@ -3439,3 +3442,444 @@ def test_restart_rejected_session_swallows_failure_after_concurrent_delete(
             progress_callback=None,
             cancel_requested=None,
         )
+
+
+# ---------------------------------------------------------------------------
+# CR-11: upload sessions are scoped by authenticated account
+# ---------------------------------------------------------------------------
+
+
+def _account_resume_service(
+    tmp_path: Path,
+    account_id: str,
+    *,
+    client: FakeClient | None = None,
+    store: UploadTaskStore | None = None,
+) -> tuple[FileBrowserService, FakeClient, UploadTaskStore]:
+    resolved_client = client or ResumeAwareUploadClient()
+    resolved_store = store or UploadTaskStore(tmp_path / "uploads")
+    service = FileBrowserService(
+        resolved_client,  # type: ignore[arg-type]
+        settings=AppSettings(upload_part_size_mb=5),
+        upload_store=resolved_store,
+        account_id=account_id,
+    )
+    return service, resolved_client, resolved_store
+
+
+def _account_state(
+    task_id: str,
+    local_path: Path,
+    account_id: str,
+    *,
+    fid: str = "",
+    completed_indexes: list[int] | None = None,
+    status: str = "失败",
+) -> UploadTaskState:
+    exists = local_path.exists()
+    return UploadTaskState(
+        task_id=task_id,
+        file_name=local_path.name,
+        local_path=local_path,
+        parent_id="folder-1",
+        upload_name=None,
+        file_size=local_path.stat().st_size if exists else 0,
+        file_mtime=local_path.stat().st_mtime if exists else 1.0,
+        part_size=5,
+        total_parts=3,
+        unique_id=f"unique-{account_id}",
+        batch_no=f"batch-{account_id}",
+        fid=fid,
+        completed_indexes=list(completed_indexes or []),
+        status=status,  # type: ignore[arg-type]
+        account_id=account_id,
+    )
+
+
+def test_upload_account_does_not_reuse_other_accounts_session(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr("openwopan.wopan.client.BYTES_PER_MB", 1)
+    store = UploadTaskStore(tmp_path / "uploads")
+    local_path = _three_part_file(tmp_path)
+    task_a = make_upload_task_id("folder-1", local_path, None, account_id="account-a")
+    store.save(
+        _account_state(
+            task_a,
+            local_path,
+            "account-a",
+            fid="fid-a",
+            completed_indexes=[1, 2],
+        )
+    )
+
+    service_b, client_b, _ = _account_resume_service(tmp_path, "account-b", store=store)
+    service_b.upload_file("folder-1", local_path)
+
+    task_b = make_upload_task_id("folder-1", local_path, None, account_id="account-b")
+    assert task_b != task_a
+    resume_b = client_b.upload_kwargs[0]["resume"]
+    assert isinstance(resume_b, UploadResumeContext)
+    assert resume_b.completed_indexes == frozenset()
+    assert resume_b.known_fid == ""
+    assert resume_b.unique_id != "unique-account-a"
+    assert resume_b.batch_no != "batch-account-a"
+    assert store.load(task_a) is not None
+
+
+def test_upload_account_ignores_other_accounts_completed_fid(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr("openwopan.wopan.client.BYTES_PER_MB", 1)
+    store = UploadTaskStore(tmp_path / "uploads")
+    local_path = _three_part_file(tmp_path)
+    task_a = make_upload_task_id("folder-1", local_path, None, account_id="account-a")
+    store.save(
+        _account_state(
+            task_a,
+            local_path,
+            "account-a",
+            fid="fid-a",
+            completed_indexes=[1, 2, 3],
+            status="已暂停",
+        )
+    )
+
+    service_b, client_b, _ = _account_resume_service(tmp_path, "account-b", store=store)
+    item = service_b.upload_file("folder-1", local_path)
+
+    assert item.item_id == "uploaded-file"
+    assert client_b.uploaded_files == [("folder-1", local_path)]
+    resume_b = client_b.upload_kwargs[0]["resume"]
+    assert isinstance(resume_b, UploadResumeContext)
+    assert resume_b.completed_indexes == frozenset()
+    assert resume_b.known_fid == ""
+    assert store.load(task_a) is not None
+
+
+def test_upload_account_rejects_mismatched_state_at_same_key(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr("openwopan.wopan.client.BYTES_PER_MB", 1)
+    store = UploadTaskStore(tmp_path / "uploads")
+    local_path = _three_part_file(tmp_path)
+    task_b = make_upload_task_id("folder-1", local_path, None, account_id="account-b")
+    store.save(
+        _account_state(
+            task_b,
+            local_path,
+            "account-a",
+            fid="fid-a",
+            completed_indexes=[1, 2, 3],
+            status="已暂停",
+        )
+    )
+
+    service_b, client_b, _ = _account_resume_service(tmp_path, "account-b", store=store)
+    item = service_b.upload_file("folder-1", local_path)
+
+    assert item.item_id == "uploaded-file"
+    assert client_b.uploaded_files == [("folder-1", local_path)]
+    resume_b = client_b.upload_kwargs[0]["resume"]
+    assert isinstance(resume_b, UploadResumeContext)
+    assert resume_b.completed_indexes == frozenset()
+    assert resume_b.known_fid == ""
+    assert store.load(task_b) is None
+
+
+def test_recover_uploads_account_filters_and_preserves_other_accounts(
+    tmp_path: Path,
+) -> None:
+    store = UploadTaskStore(tmp_path / "uploads")
+    local_a = tmp_path / "a.bin"
+    local_a.write_bytes(b"data")
+    local_b = tmp_path / "b.bin"
+    local_b.write_bytes(b"data")
+    missing_a_path = tmp_path / "missing-a.bin"
+    task_a = make_upload_task_id("folder-1", local_a, None, account_id="account-a")
+    task_b = make_upload_task_id("folder-1", local_b, None, account_id="account-b")
+    missing_a = make_upload_task_id("folder-1", missing_a_path, None, account_id="account-a")
+    for task_id, local_path, account_id, status in (
+        (task_a, local_a, "account-a", "进行中"),
+        (task_b, local_b, "account-b", "已暂停"),
+        (missing_a, missing_a_path, "account-a", "已暂停"),
+    ):
+        state = _account_state(task_id, local_path, account_id, status=status)
+        state.file_size = 4
+        state.part_size = 5 * 1024 * 1024
+        state.total_parts = 1
+        state.completed_indexes = [1]
+        store.save(state)
+
+    service_b, _client_b, _ = _account_resume_service(tmp_path, "account-b", store=store)
+    try:
+        records_b = service_b.recover_uploads()
+        assert [record.task_id for record in records_b] == [task_b]
+        snapshots_b = service_b.upload_records()
+        assert [(snapshot.task_id, snapshot.spec.account_id) for snapshot in snapshots_b] == [
+            (task_b, "account-b")
+        ]
+        state_a = store.load(task_a)
+        assert state_a is not None
+        assert state_a.status == "进行中"
+        assert store.load(missing_a) is not None
+    finally:
+        service_b.close_downloads()
+        service_b.close_uploads()
+
+    service_a, _client_a, _ = _account_resume_service(tmp_path, "account-a", store=store)
+    try:
+        records_a = service_a.recover_uploads()
+        assert [record.task_id for record in records_a] == [task_a]
+        snapshots_a = service_a.upload_records()
+        assert [(snapshot.task_id, snapshot.spec.account_id) for snapshot in snapshots_a] == [
+            (task_a, "account-a")
+        ]
+        state_a = store.load(task_a)
+        assert state_a is not None
+        assert state_a.status == "已暂停"
+        assert store.load(missing_a) is None
+    finally:
+        service_a.close_downloads()
+        service_a.close_uploads()
+
+
+def test_account_same_account_upload_and_recovery_reuse_session(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr("openwopan.wopan.client.BYTES_PER_MB", 1)
+    store = UploadTaskStore(tmp_path / "uploads")
+    local_path = _three_part_file(tmp_path)
+    service_a, client_a, _ = _account_resume_service(tmp_path, "account-a", store=store)
+    client_a.part_results = [(1, "fid-1"), (2, "fid-2")]
+    client_a.upload_failure = WopanBusinessError("9999", "busy")
+    with pytest.raises(FileBrowserError):
+        service_a.upload_file("folder-1", local_path)
+    first_resume = client_a.upload_kwargs[0]["resume"]
+    assert isinstance(first_resume, UploadResumeContext)
+    task_id = make_upload_task_id("folder-1", local_path, None, account_id="account-a")
+
+    restarted, client_restarted, _ = _account_resume_service(tmp_path, "account-a", store=store)
+    try:
+        records = restarted.recover_uploads()
+        assert [record.task_id for record in records] == [task_id]
+        snapshots = restarted.upload_records()
+        assert [(snapshot.task_id, snapshot.spec.account_id) for snapshot in snapshots] == [
+            (task_id, "account-a")
+        ]
+        item = restarted.upload_file("folder-1", local_path)
+    finally:
+        restarted.close_downloads()
+        restarted.close_uploads()
+
+    assert item.item_id == "uploaded-file"
+    resumed = client_restarted.upload_kwargs[0]["resume"]
+    assert isinstance(resumed, UploadResumeContext)
+    assert resumed.completed_indexes == frozenset({1, 2})
+    assert resumed.known_fid == "fid-1"
+    assert resumed.unique_id == first_resume.unique_id
+    assert resumed.batch_no == first_resume.batch_no
+    assert store.load(task_id) is None
+
+
+def test_legacy_session_without_account_id_is_not_recovered_or_reused(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr("openwopan.wopan.client.BYTES_PER_MB", 1)
+    store = UploadTaskStore(tmp_path / "uploads")
+    local_path = _three_part_file(tmp_path)
+    task_id = make_upload_task_id("folder-1", local_path, None)
+    store.save(
+        _account_state(
+            task_id,
+            local_path,
+            "",
+            fid="fid-legacy",
+            completed_indexes=[1, 2, 3],
+            status="已暂停",
+        )
+    )
+    path = store.task_path(task_id)
+    raw = json.loads(path.read_text(encoding="utf-8"))
+    raw.pop("account_id", None)
+    path.write_text(json.dumps(raw), encoding="utf-8")
+
+    service, client, _ = _resume_service(tmp_path, store=store)
+    assert service.recover_uploads() == ()
+
+    item = service.upload_file("folder-1", local_path)
+
+    assert item.item_id == "uploaded-file"
+    assert client.uploaded_files == [("folder-1", local_path)]
+    resume = client.upload_kwargs[0]["resume"]
+    assert isinstance(resume, UploadResumeContext)
+    assert resume.completed_indexes == frozenset()
+    assert resume.known_fid == ""
+
+
+def test_legacy_session_without_account_id_is_ignored_by_new_account(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr("openwopan.wopan.client.BYTES_PER_MB", 1)
+    store = UploadTaskStore(tmp_path / "uploads")
+    local_path = _three_part_file(tmp_path)
+    task_b = make_upload_task_id("folder-1", local_path, None, account_id="account-b")
+    store.save(
+        _account_state(
+            task_b,
+            local_path,
+            "account-b",
+            fid="fid-legacy",
+            completed_indexes=[1, 2, 3],
+            status="已暂停",
+        )
+    )
+    path = store.task_path(task_b)
+    raw = json.loads(path.read_text(encoding="utf-8"))
+    raw.pop("account_id", None)
+    path.write_text(json.dumps(raw), encoding="utf-8")
+
+    service_b, client_b, _ = _account_resume_service(tmp_path, "account-b", store=store)
+    assert service_b.recover_uploads() == ()
+
+    item = service_b.upload_file("folder-1", local_path)
+
+    assert item.item_id == "uploaded-file"
+    assert client_b.uploaded_files == [("folder-1", local_path)]
+    resume_b = client_b.upload_kwargs[0]["resume"]
+    assert isinstance(resume_b, UploadResumeContext)
+    assert resume_b.completed_indexes == frozenset()
+    assert resume_b.known_fid == ""
+
+
+def test_submit_upload_records_service_account_in_spec(tmp_path: Path) -> None:
+    store = UploadTaskStore(tmp_path / "uploads")
+    client = FakeClient()
+    service = FileBrowserService(
+        client,  # type: ignore[arg-type]
+        settings=AppSettings(enable_quick_transfer=False),
+        download_scheduler=DownloadScheduler(max_concurrent_downloads=1),
+        upload_store=store,
+        account_id="account-a",
+    )
+    local_path = tmp_path / "file.bin"
+    local_path.write_bytes(b"data")
+    try:
+        task_id = service.submit_upload("0", local_path, "file.bin")
+        deadline = time.monotonic() + 5
+        while time.monotonic() < deadline:
+            if any(record.status == "已完成" for record in service.upload_records()):
+                break
+            time.sleep(0.005)
+        assert task_id == make_upload_task_id(
+            "0", local_path, "file.bin", account_id="account-a"
+        )
+        snapshot = service.upload_records()[0]
+        assert snapshot.spec.account_id == "account-a"
+        assert snapshot.spec.upload_task_id == task_id
+        assert snapshot.spec.target[0] == "account-a"
+    finally:
+        service.close_downloads()
+        service.close_uploads()
+
+
+def test_execute_upload_uses_spec_account_id_for_session(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr("openwopan.wopan.client.BYTES_PER_MB", 1)
+    store = UploadTaskStore(tmp_path / "uploads")
+    client = ResumeAwareUploadClient()
+    client.part_results = [(1, "fid-1")]
+    client.upload_failure = WopanBusinessError("9999", "busy")
+    service = FileBrowserService(
+        client,  # type: ignore[arg-type]
+        settings=AppSettings(upload_part_size_mb=5),
+        upload_store=store,
+    )
+    local_path = _three_part_file(tmp_path)
+    spec = UploadTaskSpec(
+        task_id="row-1",
+        parent_id="folder-1",
+        local_path=local_path,
+        upload_name=None,
+        account_id="account-a",
+        upload_task_id="",
+    )
+
+    with pytest.raises(FileBrowserError):
+        service._execute_upload(  # type: ignore[attr-defined]
+            spec, UploadControl(), lambda _done, _total: None
+        )
+
+    key_a = make_upload_task_id("folder-1", local_path, None, account_id="account-a")
+    state = store.load(key_a)
+    assert state is not None
+    assert state.account_id == "account-a"
+    assert state.completed_indexes == [1]
+    assert store.load(make_upload_task_id("folder-1", local_path, None)) is None
+
+
+def test_remove_upload_task_discards_account_scoped_session(tmp_path: Path) -> None:
+    from openwopan.tasks.upload_engine import UploadEngine
+
+    store = UploadTaskStore(tmp_path / "uploads")
+    service = FileBrowserService(
+        FakeClient(),  # type: ignore[arg-type]
+        settings=AppSettings(enable_quick_transfer=False),
+        download_scheduler=DownloadScheduler(max_concurrent_downloads=1),
+        upload_store=store,
+        upload_engine=UploadEngine(
+            execute=lambda spec, control, progress: WopanItem(
+                item_id="x", name="idle.bin", kind=WopanItemKind.FILE
+            ),
+            max_concurrent_uploads=1,
+        ),
+        account_id="account-a",
+    )
+    local_path = tmp_path / "idle.bin"
+    local_path.write_bytes(b"x")
+    derived = make_upload_task_id("0", local_path, "idle.bin", account_id="account-a")
+    store.save(
+        UploadTaskState(
+            task_id=derived,
+            file_name="idle.bin",
+            local_path=local_path,
+            parent_id="0",
+            upload_name="idle.bin",
+            file_size=1,
+            file_mtime=local_path.stat().st_mtime,
+            part_size=5 * 1024 * 1024,
+            total_parts=1,
+            unique_id="u1",
+            batch_no="b1",
+            status="已暂停",
+            account_id="account-a",
+        )
+    )
+    try:
+        service.submit_upload("0", local_path, "idle.bin", task_id="row-1")
+        deadline = time.monotonic() + 5
+        while time.monotonic() < deadline:
+            if any(record.status == "已完成" for record in service.upload_records()):
+                break
+            time.sleep(0.005)
+        snapshot = service.upload_records()[0]
+        assert snapshot.spec.account_id == "account-a"
+        assert snapshot.spec.upload_task_id == derived
+        assert service.remove_upload_task("row-1") is True
+        assert store.load(derived) is None
+    finally:
+        service.close_downloads()
+        service.close_uploads()
+
+
+def test_build_file_browser_service_binds_account_id() -> None:
+    from openwopan.app.file_browser import build_file_browser_service
+    from openwopan.wopan.client import TOKEN_COOKIE_NAME
+
+    service = build_file_browser_service(
+        f"{TOKEN_COOKIE_NAME}=token-value", settings=AppSettings(), account_id="account-a"
+    )
+
+    assert isinstance(service, FileBrowserService)
+    assert service._account_id == "account-a"  # type: ignore[attr-defined]

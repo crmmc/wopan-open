@@ -182,7 +182,7 @@ def _build_harness(
     dependencies = AppDependencies(
         credential_store=store,
         web_login_coordinator=coordinator,  # type: ignore[arg-type]
-        file_browser_factory=lambda _cookie, _settings: FakeFileBrowser(),  # type: ignore[arg-type]
+        file_browser_factory=lambda _cookie, _settings, _account_id: FakeFileBrowser(),  # type: ignore[arg-type]
         settings=app_settings,
     )
     main_window = MainWindow()
@@ -274,6 +274,74 @@ def test_controller_restores_persisted_session_and_shows_main_window(qapp: objec
     assert harness.main_window.isVisible() is True
     assert harness.main_window.displayed_items()[0].name == "Folder"
     assert harness.main_window.auth_session() == restored_login.session
+
+
+class _RecordingFactory:
+    """File browser factory recording the authenticated account it receives."""
+
+    def __init__(self) -> None:
+        self.calls: list[tuple[str, object, str]] = []
+
+    def __call__(self, cookie_header: str, settings: object, account_id: str) -> FakeFileBrowser:
+        self.calls.append((cookie_header, settings, account_id))
+        return FakeFileBrowser()
+
+
+def test_controller_passes_session_account_to_file_browser_factory_on_restore(
+    qapp: object,
+) -> None:
+    cookie_header = "WoCloud-Web-Token=%22token-value%22"
+    restored_login = RestoredWebLogin(
+        session=AuthSession(account_id="user-1", display_name="User One"),
+        cookie_header=cookie_header,
+    )
+    factory = _RecordingFactory()
+    coordinator = FakeLoginCoordinator(restored_login=restored_login)
+    dependencies = AppDependencies(
+        credential_store=memory_credential_store(),
+        web_login_coordinator=coordinator,  # type: ignore[arg-type]
+        file_browser_factory=factory,  # type: ignore[arg-type]
+        settings=AppSettings(),
+    )
+    main_window = MainWindow()
+    controller = ApplicationController(
+        dependencies,
+        main_window,
+        lambda: FakeLoginWindow(),  # type: ignore[arg-type]
+        lambda: None,
+    )
+
+    controller.start()
+
+    assert factory.calls == [(cookie_header, dependencies.settings, "user-1")]
+    assert main_window.isVisible() is True
+
+
+def test_controller_passes_validated_account_to_file_browser_factory_on_login(
+    qapp: object,
+) -> None:
+    factory = _RecordingFactory()
+    coordinator = FakeLoginCoordinator()
+    dependencies = AppDependencies(
+        credential_store=memory_credential_store(),
+        web_login_coordinator=coordinator,  # type: ignore[arg-type]
+        file_browser_factory=factory,  # type: ignore[arg-type]
+        settings=AppSettings(),
+    )
+    main_window = MainWindow()
+    controller = ApplicationController(
+        dependencies,
+        main_window,
+        lambda: FakeLoginWindow(),  # type: ignore[arg-type]
+        lambda: None,
+    )
+    token = "12345678-1234-1234-1234-123456789abc"
+    cookie_header = f"WoCloud-Web-Token=%22{token}%22"
+
+    controller.complete_login(cookie_header)
+
+    assert factory.calls == [(cookie_header, dependencies.settings, "user-1")]
+    assert main_window.displayed_items()[0].name == "Folder"
 
 
 def test_controller_skips_restore_when_stay_logged_in_disabled(qapp: object) -> None:
@@ -374,7 +442,7 @@ def test_controller_prompts_login_when_file_browser_factory_fails(qapp: object) 
 
 
 class _FailingFactory:
-    def __call__(self, cookie_header: str, settings: object) -> object:
+    def __call__(self, cookie_header: str, settings: object, account_id: str) -> object:
         raise RuntimeError("invalid cookie")
 
 
@@ -400,7 +468,7 @@ def test_controller_logout_survives_credential_cleanup_failure(qapp: object) -> 
     dependencies = AppDependencies(
         credential_store=_FailingCredentialStore(),
         web_login_coordinator=coordinator,  # type: ignore[arg-type]
-        file_browser_factory=lambda _cookie, _settings: FakeFileBrowser(),  # type: ignore[arg-type]
+        file_browser_factory=lambda _cookie, _settings, _account_id: FakeFileBrowser(),  # type: ignore[arg-type]
         settings=AppSettings(),
     )
     from openwopan.ui.main_window import MainWindow as _Window
@@ -479,7 +547,7 @@ def test_controller_logout_discards_browser_login_window(qapp: object) -> None:
     dependencies = AppDependencies(
         credential_store=memory_credential_store(),
         web_login_coordinator=coordinator,  # type: ignore[arg-type]
-        file_browser_factory=lambda _cookie, _settings: FakeFileBrowser(),  # type: ignore[arg-type]
+        file_browser_factory=lambda _cookie, _settings, _account_id: FakeFileBrowser(),  # type: ignore[arg-type]
         settings=AppSettings(),
     )
 
@@ -539,7 +607,7 @@ def test_controller_login_failure_from_discarded_window_is_ignored(
     dependencies = AppDependencies(
         credential_store=memory_credential_store(),
         web_login_coordinator=FakeLoginCoordinator(),  # type: ignore[arg-type]
-        file_browser_factory=lambda _cookie, _settings: FakeFileBrowser(),  # type: ignore[arg-type]
+        file_browser_factory=lambda _cookie, _settings, _account_id: FakeFileBrowser(),  # type: ignore[arg-type]
         settings=AppSettings(),
     )
     main_window = MainWindow()
@@ -572,7 +640,7 @@ def test_controller_logout_discards_stale_login_result(
     dependencies = AppDependencies(
         credential_store=memory_credential_store(),
         web_login_coordinator=coordinator,  # type: ignore[arg-type]
-        file_browser_factory=lambda _cookie, _settings: FakeFileBrowser(),  # type: ignore[arg-type]
+        file_browser_factory=lambda _cookie, _settings, _account_id: FakeFileBrowser(),  # type: ignore[arg-type]
         settings=AppSettings(),
     )
 
@@ -1028,7 +1096,7 @@ def test_controller_logout_pending_worker_does_not_block_new_login(
     dependencies = AppDependencies(
         credential_store=memory_credential_store(),
         web_login_coordinator=coordinator,  # type: ignore[arg-type]
-        file_browser_factory=lambda _cookie, _settings: FakeFileBrowser(),  # type: ignore[arg-type]
+        file_browser_factory=lambda _cookie, _settings, _account_id: FakeFileBrowser(),  # type: ignore[arg-type]
         settings=AppSettings(),
     )
     main_window = MainWindow()
@@ -1137,7 +1205,7 @@ def test_controller_restore_updates_main_window_on_gui_thread(
     dependencies = AppDependencies(
         credential_store=memory_credential_store(),
         web_login_coordinator=coordinator,  # type: ignore[arg-type]
-        file_browser_factory=lambda _cookie, _settings: FakeFileBrowser(),  # type: ignore[arg-type]
+        file_browser_factory=lambda _cookie, _settings, _account_id: FakeFileBrowser(),  # type: ignore[arg-type]
         settings=AppSettings(),
     )
     window = _ThreadCapturingWindow()
@@ -1206,7 +1274,7 @@ def test_controller_stale_login_result_does_not_persist_credentials(
     dependencies = AppDependencies(
         credential_store=store,
         web_login_coordinator=WebLoginCoordinator(store, lambda _cookie: _BlockingValidator()),
-        file_browser_factory=lambda _cookie, _settings: FakeFileBrowser(),  # type: ignore[arg-type]
+        file_browser_factory=lambda _cookie, _settings, _account_id: FakeFileBrowser(),  # type: ignore[arg-type]
         settings=AppSettings(),
     )
     main_window = MainWindow()
@@ -1281,7 +1349,7 @@ def test_controller_complete_login_updates_main_window_on_gui_thread(
     dependencies = AppDependencies(
         credential_store=memory_credential_store(),
         web_login_coordinator=coordinator,  # type: ignore[arg-type]
-        file_browser_factory=lambda _cookie, _settings: FakeFileBrowser(),  # type: ignore[arg-type]
+        file_browser_factory=lambda _cookie, _settings, _account_id: FakeFileBrowser(),  # type: ignore[arg-type]
         settings=AppSettings(),
     )
     window = _ThreadCapturingWindow()

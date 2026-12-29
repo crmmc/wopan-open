@@ -258,8 +258,10 @@ class FileBrowserService:
         upload_store: UploadTaskStore | None = None,
         upload_event_callback: Callable[[UploadTaskEvent], None] | None = None,
         upload_engine: UploadEngine | None = None,
+        account_id: str = "",
     ) -> None:
         self._client = client
+        self._account_id = account_id
         self._settings = settings or AppSettings()
         self._download_store = download_store or DownloadTaskStore()
         # Progress/status events are coalesced before they reach the GUI:
@@ -454,12 +456,15 @@ class FileBrowserService:
             raise FileBrowserError("只能上传文件")
         if upload_name is not None and not upload_name:
             raise FileBrowserError("上传文件名称不能为空")
-        session_id = make_upload_task_id(parent_id, local_path, upload_name)
+        session_id = make_upload_task_id(
+            parent_id, local_path, upload_name, account_id=self._account_id
+        )
         spec = UploadTaskSpec(
             task_id=task_id or session_id,
             parent_id=parent_id,
             local_path=local_path,
             upload_name=upload_name,
+            account_id=self._account_id,
             upload_task_id=session_id,
         )
         return self._upload_engine.submit(spec)
@@ -516,6 +521,7 @@ class FileBrowserService:
                         record_snapshot.spec.parent_id,
                         record_snapshot.spec.local_path,
                         record_snapshot.spec.upload_name,
+                        account_id=record_snapshot.spec.account_id,
                     )
                 )
             for candidate in candidates:
@@ -822,8 +828,10 @@ class FileBrowserService:
         upload_name: str | None = None,
         progress_callback: UploadProgressCallback | None = None,
         cancel_requested: Callable[[], bool] | None = None,
+        account_id: str | None = None,
     ) -> WopanItem:
         """Upload one local file to a directory, resuming a persisted session."""
+        effective_account_id = self._account_id if account_id is None else account_id
         if not parent_id:
             raise FileBrowserError("目标文件夹不能为空")
         if not local_path.exists():
@@ -860,7 +868,9 @@ class FileBrowserService:
             part_size, total_parts = resolve_upload_part_plan(
                 stat_result.st_size, self._settings.upload_part_size_mb
             )
-            upload_task_id = make_upload_task_id(parent_id, local_path, upload_name)
+            upload_task_id = make_upload_task_id(
+                parent_id, local_path, upload_name, account_id=effective_account_id
+            )
             state = self._prepare_upload_state(
                 store,
                 task_id=upload_task_id,
@@ -871,6 +881,7 @@ class FileBrowserService:
                 file_mtime=stat_result.st_mtime,
                 part_size=part_size,
                 total_parts=total_parts,
+                account_id=effective_account_id,
             )
             completed = frozenset(state.completed_indexes)
             resume = UploadResumeContext(
@@ -935,6 +946,7 @@ class FileBrowserService:
                     upload_name=upload_name,
                     progress_callback=progress_callback,
                     cancel_requested=cancel_requested,
+                    account_id=effective_account_id,
                 )
                 return item
             if store is not None:
@@ -1016,11 +1028,13 @@ class FileBrowserService:
         file_mtime: float,
         part_size: int,
         total_parts: int,
+        account_id: str = "",
     ) -> UploadTaskState:
         """Reuse a persisted upload session or start a fresh one."""
         state = store.load(task_id)
         if state is not None and _upload_state_reusable(
             state,
+            account_id=account_id,
             parent_id=parent_id,
             file_size=file_size,
             file_mtime=file_mtime,
@@ -1039,6 +1053,7 @@ class FileBrowserService:
             file_mtime=file_mtime,
             part_size=part_size,
             total_parts=total_parts,
+            account_id=account_id,
         )
         store.save(fresh)
         return fresh
@@ -1084,6 +1099,7 @@ class FileBrowserService:
         upload_name: str | None,
         progress_callback: UploadProgressCallback | None,
         cancel_requested: Callable[[], bool] | None,
+        account_id: str = "",
     ) -> WopanItem:
         """Discard a server-rejected session and re-upload the file once."""
         LOGGER.warning(
@@ -1114,6 +1130,7 @@ class FileBrowserService:
             file_mtime=stat_result.st_mtime,
             part_size=part_size,
             total_parts=total_parts,
+            account_id=account_id,
         )
         store.save(fresh)
         resume = UploadResumeContext(
@@ -1190,6 +1207,7 @@ class FileBrowserService:
                 upload_name=spec.upload_name,
                 progress_callback=progress_callback,
                 cancel_requested=control.cancel_hook,
+                account_id=spec.account_id,
             )
         except FileBrowserLoginRequiredError as exc:
             raise UploadLoginRequiredError(str(exc)) from exc
@@ -1201,6 +1219,10 @@ class FileBrowserService:
             return ()
         records: list[UploadTaskRecord] = []
         for state in store.load_all():
+            if state.account_id != self._account_id:
+                # Another account's session stays on disk untouched; it is
+                # recovered only when that account signs in again.
+                continue
             if state.status == "已完成" or not state.local_path.exists():
                 store.delete(state.task_id)
                 continue
@@ -1227,6 +1249,7 @@ class FileBrowserService:
                 parent_id=record.target_parent_id,
                 local_path=record.local_path,
                 upload_name=record.upload_name,
+                account_id=self._account_id,
                 upload_task_id=record.task_id,
             )
             for record in records
@@ -1551,8 +1574,9 @@ class FileBrowserService:
 def build_file_browser_service(
     cookie_header: str,
     settings: AppSettings | None = None,
+    account_id: str = "",
 ) -> FileBrowserService:
-    """Build a file browser service for a validated Cookie header."""
+    """Build a file browser service for a validated Cookie header and account."""
     registry = SocketRegistry()
     protocol_client = build_registered_http_client(
         registry,
@@ -1571,12 +1595,14 @@ def build_file_browser_service(
         http_client=transfer_client,
         settings=settings,
         upload_store=UploadTaskStore(),
+        account_id=account_id,
     )
 
 
 def _upload_state_reusable(
     state: UploadTaskState,
     *,
+    account_id: str,
     parent_id: str,
     file_size: int,
     file_mtime: float,
@@ -1585,7 +1611,8 @@ def _upload_state_reusable(
 ) -> bool:
     """Return True when a persisted upload session still matches this upload."""
     return (
-        state.status != "已完成"
+        state.account_id == account_id
+        and state.status != "已完成"
         and state.parent_id == parent_id
         and state.file_size == file_size
         and state.file_mtime == file_mtime
@@ -1611,6 +1638,7 @@ def _new_upload_state(
     file_mtime: float,
     part_size: int,
     total_parts: int,
+    account_id: str = "",
 ) -> UploadTaskState:
     """Build a fresh session with new server-side aggregation identifiers."""
     return UploadTaskState(
@@ -1625,6 +1653,7 @@ def _new_upload_state(
         total_parts=total_parts,
         unique_id=str(int(time.time() * 1000)),
         batch_no=time.strftime("%Y%m%d%H%M%S"),
+        account_id=account_id,
     )
 
 
