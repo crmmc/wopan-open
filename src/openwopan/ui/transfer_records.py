@@ -156,15 +156,17 @@ def apply_update(
     """Apply one ordered display update to ``record``; None means stale.
 
     Generation binds one worker callback to the execution that launched it;
-    an unidentifiable callback on a retried row fails closed. Terminal rows
-    accept only a different terminal status.
+    an unidentifiable callback on a retried row fails closed. A terminal row
+    accepts only a different terminal status while that terminal status belongs
+    to the current generation; a new generation opened by ``start_retry`` may
+    leave the terminal status.
     """
     if generation is not None:
         if generation != record.generation:
             return None
     elif record.generation > 0:
         return None
-    if record.is_terminal:
+    if record.is_terminal and record.terminal_generation == record.generation:
         if status is None or status == record.status:
             return None
         if status not in TERMINAL_TRANSFER_STATUSES:
@@ -189,7 +191,7 @@ def apply_update(
     if error is not None:
         record.error = error
     # Accept exactly the next version: a repeated event is a no-op upstream.
-    record.apply_update(generation=record.generation, version=record.version + 1)
+    record.apply_update(generation=record.generation, version=record.version + 1, status=status)
     terminal = record.status in TERMINAL_TRANSFER_STATUSES
     return UpdateOutcome(
         record=record,

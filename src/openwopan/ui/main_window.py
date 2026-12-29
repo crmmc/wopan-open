@@ -1579,6 +1579,10 @@ class MainWindow(_MainWindowBase):
         # account, so this map pins each task to the row it was created under.
         self._download_task_accounts: dict[str, str] = {}
         self._pending_download_events: dict[str, DownloadTaskEvent] = {}
+        # task id -> generation opened by a window-initiated download resume;
+        # scheduler events carry no generation, so only registered resume
+        # generations may update that task's row.
+        self._download_event_generations: dict[str, int] = {}
         self._removed_download_task_ids: set[str] = set()
         self._download_target_pending: list[tuple[list[tuple[WopanItem, Path]], bool]] = []
         self._download_reserved_targets: set[Path] = set()
@@ -1823,6 +1827,7 @@ class MainWindow(_MainWindowBase):
         for task_id in removed["download"]:
             self._download_task_accounts.pop(task_id, None)
             self._pending_download_events.pop(task_id, None)
+            self._download_event_generations.pop(task_id, None)
             self._removed_download_task_ids.discard(task_id)
         for task_id in removed["upload"]:
             self._upload_task_accounts.pop(task_id, None)
@@ -1831,11 +1836,13 @@ class MainWindow(_MainWindowBase):
         if keep_account_id is None:
             self._download_task_accounts.clear()
             self._pending_download_events.clear()
+            self._download_event_generations.clear()
             self._removed_download_task_ids.clear()
             self._upload_task_accounts.clear()
             self._upload_removal_requested.clear()
             self._unsettled_upload_ids.clear()
         self._pending_download_events.clear()
+        self._download_event_generations.clear()
         self._upload_task_id = None
         self._folder_prepare_pending.clear()
         self._upload_conflict_pending.clear()
@@ -2224,6 +2231,8 @@ class MainWindow(_MainWindowBase):
             self.transfer_interface.remove_records("upload", uploads)
         if downloads:
             self.transfer_interface.remove_records("download", downloads)
+            for task_id in downloads:
+                self._download_event_generations.pop(task_id, None)
 
     def _on_transfer_purge_failed(self, message: str) -> None:
         LOGGER.warning("main_window.transfer_purge.failed error=%s", message)
@@ -3468,7 +3477,11 @@ class MainWindow(_MainWindowBase):
         if terminal:
             # 终态后再无状态转换可补：丢弃同任务的滞留事件，防泄漏。
             self._pending_download_events.pop(event.task_id, None)
-        if record.is_terminal and not terminal:
+        if (
+            record.is_terminal
+            and not terminal
+            and record.terminal_generation == record.generation
+        ):
             return
         status = event.status if terminal or event.status != record.status else None
         total_bytes = (
@@ -3482,6 +3495,10 @@ class MainWindow(_MainWindowBase):
         can_resume = event.status in {"已暂停", "失败"}
         can_resume_value = can_resume if can_resume != record.can_resume else None
         error = event.error if event.error != record.error else None
+        registered_generation = self._download_event_generations.get(event.task_id)
+        generation = (
+            registered_generation if registered_generation == record.generation else None
+        )
         applied = self.transfer_interface.update_record(
             "download",
             event.task_id,
@@ -3492,6 +3509,7 @@ class MainWindow(_MainWindowBase):
             max_connections=max_connections,
             can_resume=can_resume_value,
             error=error,
+            generation=generation,
             account_id=account_id,
         )
         if not applied:
@@ -5438,6 +5456,7 @@ class MainWindow(_MainWindowBase):
             self.transfer_interface.remove_records(
                 direction, {task_id}, account_id=removal_account
             )
+            self._download_event_generations.pop(task_id, None)
 
     def _discard_upload_sessions_for_record(self, record: _TransferRecord) -> None:
         """删除上传行时丢弃其持久化会话，避免下次重启复活已删除的任务。
@@ -5598,6 +5617,7 @@ class MainWindow(_MainWindowBase):
             self._removed_download_task_ids.add(task_id)
             self.transfer_interface.remove_records("download", {task_id})
             self._pending_download_events.pop(task_id, None)
+            self._download_event_generations.pop(task_id, None)
         elif action == "upload-remove":
             self._upload_removal_requested.discard(task_id)
             if outcome == "remove_upload_failed":
@@ -5643,6 +5663,11 @@ class MainWindow(_MainWindowBase):
         file_browser = self._file_browser
         if file_browser is None:
             return
+        record = self.transfer_interface._find_record("download", task_id)
+        if record is not None and record.status in {"已暂停", "失败"}:
+            # 显式恢复开启新代次；登记后调度器事件才识别本次恢复。
+            record.start_retry()
+            self._download_event_generations[task_id] = record.generation
         self._queue_download_operation(
             "resume", task_id, partial(file_browser.resume_download, task_id)
         )
