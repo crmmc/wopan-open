@@ -1574,6 +1574,9 @@ class MainWindow(_MainWindowBase):
         # 回收站发生过影响云盘内容的操作后置位；切回文件页时消费一次完整刷新
         self._recycle_dirty = False
         self._target_dialog: TargetFolderDialog | None = None
+        self._target_load_sequence = 0
+        self._target_load_request: tuple[int, TargetFolderDialog] | None = None
+        self._target_load_pending: tuple[int, TargetFolderDialog, str] | None = None
         self._transfer_pending: tuple[tuple[WopanItem, ...], str, TransferMode] | None = None
         # task id -> owning account. Events and worker callbacks carry no
         # account, so this map pins each task to the row it was created under.
@@ -4304,6 +4307,9 @@ class MainWindow(_MainWindowBase):
             excluded_ids=selected_ids,
             parent=self,
         )
+        pending = self._target_load_pending
+        if pending is not None and pending[1] is not dialog:
+            self._target_load_pending = None
         dialog.directory_requested.connect(self._on_target_directory_requested)
         dialog.create_folder_requested.connect(self._on_target_create_folder_requested)
         self._target_dialog = dialog
@@ -4312,30 +4318,69 @@ class MainWindow(_MainWindowBase):
         target = dialog.current_target() if accepted else None
         dialog.deleteLater()
         self._target_dialog = None
+        pending = self._target_load_pending
+        if pending is not None and pending[1] is dialog:
+            self._target_load_pending = None
         if target is None:
             return
         self._check_transfer_conflicts(tuple(items), target.item_id, mode)
 
     def _on_target_directory_requested(self, parent_id: str) -> None:
         """Fetch one directory level for the open target dialog."""
-        if self._target_dialog is None or self._tasks.busy("target_load"):
+        dialog = self._target_dialog
+        file_browser = self._file_browser
+        if dialog is None or file_browser is None:
             LOGGER.debug("main_window.target_load.skipped")
             return
-        file_browser = self._file_browser
-        if file_browser is None:
+        self._target_load_sequence += 1
+        request_id = self._target_load_sequence
+        if self._tasks.busy("target_load"):
+            self._target_load_pending = (request_id, dialog, parent_id)
             return
+        self._start_target_load(request_id, dialog, parent_id, file_browser)
+
+    def _start_target_load(
+        self,
+        request_id: int,
+        dialog: TargetFolderDialog,
+        parent_id: str,
+        file_browser: FileBrowserBackend,
+    ) -> None:
+        self._target_load_request = (request_id, dialog)
         self._tasks.run(
             "target_load",
             lambda: file_browser.list_directory(parent_id),
             on_succeeded=self._on_target_directory_loaded,
             on_failed=self._on_target_directory_load_failed,
             on_login_required=self._on_target_directory_load_login_required,
+            on_cleanup=self._clear_target_load,
         )
 
-    def _on_target_directory_loaded(self, result: object) -> None:
+    def _active_target_load_dialog(self) -> TargetFolderDialog | None:
         if self._closing:
+            return None
+        request = self._target_load_request
+        if request is None:
+            return None
+        _request_id, dialog = request
+        if dialog is not self._target_dialog:
+            return None
+        return dialog
+
+    def _clear_target_load(self) -> None:
+        self._target_load_request = None
+        pending = self._target_load_pending
+        if pending is None:
             return
-        dialog = self._target_dialog
+        self._target_load_pending = None
+        request_id, dialog, parent_id = pending
+        file_browser = self._file_browser
+        if self._closing or dialog is not self._target_dialog or file_browser is None:
+            return
+        self._start_target_load(request_id, dialog, parent_id, file_browser)
+
+    def _on_target_directory_loaded(self, result: object) -> None:
+        dialog = self._active_target_load_dialog()
         if dialog is None or not isinstance(result, list):
             return
         entries = [
@@ -4346,14 +4391,15 @@ class MainWindow(_MainWindowBase):
         dialog.show_entries(entries)
 
     def _on_target_directory_load_failed(self, message: str) -> None:
-        if self._closing:
-            return
-        if self._target_dialog is not None:
-            self._target_dialog.show_load_error(message)
+        dialog = self._active_target_load_dialog()
+        if dialog is not None:
+            dialog.show_load_error(message)
 
     def _on_target_directory_load_login_required(self, message: str) -> None:
-        if self._target_dialog is not None:
-            self._target_dialog.reject()
+        dialog = self._active_target_load_dialog()
+        if dialog is None:
+            return
+        dialog.reject()
         self._show_login_required_error(message)
 
     def _on_target_create_folder_requested(self, parent_id: str, name: str) -> None:
