@@ -3911,3 +3911,209 @@ def test_build_file_browser_service_binds_account_id() -> None:
 
     assert isinstance(service, FileBrowserService)
     assert service._account_id == "account-a"  # type: ignore[attr-defined]
+
+
+# ---------------------------------------------------------------------------
+# CR-07: completed resume short-circuit precedes cloud-name precheck
+# ---------------------------------------------------------------------------
+
+
+def _complete_resume_state(
+    local_path: Path,
+    *,
+    upload_name: str,
+    fid: str,
+    completed_indexes: list[int],
+) -> UploadTaskState:
+    return UploadTaskState(
+        task_id=make_upload_task_id("folder-1", local_path, upload_name),
+        file_name=upload_name,
+        local_path=local_path,
+        parent_id="folder-1",
+        upload_name=upload_name,
+        file_size=local_path.stat().st_size,
+        file_mtime=local_path.stat().st_mtime,
+        part_size=5,
+        total_parts=3,
+        unique_id="1690000000000",
+        batch_no="20260101010101",
+        fid=fid,
+        completed_indexes=list(completed_indexes),
+    )
+
+
+def test_upload_file_resume_complete_with_fid_skips_name_precheck(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """全部分片完成且已持久化 fid：云端已有同名文件仍直接续传完成。"""
+    monkeypatch.setattr("openwopan.wopan.client.BYTES_PER_MB", 1)
+    client = FakeClient()
+    client.listings["folder-1"] = [
+        WopanItem(
+            item_id="cloud-existing",
+            name="report.txt",
+            kind=WopanItemKind.FILE,
+            parent_id="folder-1",
+            size=15,
+            download_id="fid-cloud",
+        )
+    ]
+    store = UploadTaskStore(tmp_path / "uploads")
+    service = FileBrowserService(
+        client,  # type: ignore[arg-type]
+        settings=AppSettings(upload_part_size_mb=5),
+        upload_store=store,
+    )
+    local_path = tmp_path / "report.txt"
+    local_path.write_bytes(b"012345678901234")
+    state = _complete_resume_state(
+        local_path,
+        upload_name="report.txt",
+        fid="fid-full",
+        completed_indexes=[1, 2, 3],
+    )
+    store.save(state)
+
+    with caplog.at_level("INFO", logger="openwopan.app.file_browser"):
+        item = service.upload_file("folder-1", local_path, upload_name="report.txt")
+
+    assert item.item_id == "fid-full"
+    assert item.name == "report.txt"
+    assert item.file_type == "4"
+    assert client.uploaded_files == []
+    assert client.requested_parent_ids == []
+    assert store.load(state.task_id) is None
+    assert "file_browser.upload_file.resume_complete" in caplog.text
+
+
+def test_upload_file_completed_without_fid_recover_listing_bypasses_name_precheck(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """全部分片完成但无 fid：走客户端列表恢复，不被云端同名预检拦截。"""
+    from test_wopan_client_helpers import _RESUME_LISTING, _recovery_handler, _upload_client
+
+    monkeypatch.setattr("openwopan.wopan.client.BYTES_PER_MB", 1)
+    handler, requests = _recovery_handler(_RESUME_LISTING)
+    client = _upload_client(handler)
+    store = UploadTaskStore(tmp_path / "uploads")
+    service = FileBrowserService(
+        client,
+        settings=AppSettings(upload_part_size_mb=5, enable_quick_transfer=False),
+        upload_store=store,
+    )
+    local_path = tmp_path / "report.bin"
+    local_path.write_bytes(b"012345678901234")
+    state = _complete_resume_state(
+        local_path,
+        upload_name="report.bin",
+        fid="",
+        completed_indexes=[1, 2, 3],
+    )
+    store.save(state)
+
+    item = service.upload_file("folder-1", local_path, upload_name="report.bin")
+
+    assert requests == ["dispatcher:QueryAllFiles"]
+    assert item.item_id == "fid-recovered"
+    assert item.download_id == "fid-recovered"
+    assert item.name == "report.bin"
+    assert item.size == 15
+    assert store.load(state.task_id) is None
+
+
+def test_upload_file_name_precheck_rejects_new_upload_conflict_without_session(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """新上传同名冲突仍被拒绝，且预检失败不创建持久化会话。"""
+    monkeypatch.setattr("openwopan.wopan.client.BYTES_PER_MB", 1)
+    client = FakeClient()
+    client.listings["folder-1"] = [
+        WopanItem(
+            item_id="cloud-existing",
+            name="report.bin",
+            kind=WopanItemKind.FILE,
+            parent_id="folder-1",
+            size=1,
+            download_id="fid-cloud",
+        )
+    ]
+    store = UploadTaskStore(tmp_path / "uploads")
+    service = FileBrowserService(
+        client,  # type: ignore[arg-type]
+        settings=AppSettings(upload_part_size_mb=5),
+        upload_store=store,
+    )
+    local_path = tmp_path / "report.bin"
+    local_path.write_bytes(b"012345678901234")
+
+    with pytest.raises(FileBrowserError, match="上传目标已存在，请刷新后重试"):
+        service.upload_file("folder-1", local_path, upload_name="report.bin")
+
+    assert client.uploaded_files == []
+    assert store.load(make_upload_task_id("folder-1", local_path, "report.bin")) is None
+    assert store.load_all() == []
+
+
+def test_upload_file_name_precheck_rejects_partial_resume_conflict(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """部分分片续传遇云端同名仍拒绝，且不修改既有持久化会话。"""
+    monkeypatch.setattr("openwopan.wopan.client.BYTES_PER_MB", 1)
+    client = FakeClient()
+    client.listings["folder-1"] = [
+        WopanItem(
+            item_id="cloud-existing",
+            name="report.bin",
+            kind=WopanItemKind.FILE,
+            parent_id="folder-1",
+            size=15,
+            download_id="fid-cloud",
+        )
+    ]
+    store = UploadTaskStore(tmp_path / "uploads")
+    service = FileBrowserService(
+        client,  # type: ignore[arg-type]
+        settings=AppSettings(upload_part_size_mb=5),
+        upload_store=store,
+    )
+    local_path = tmp_path / "report.bin"
+    local_path.write_bytes(b"012345678901234")
+    state = _complete_resume_state(
+        local_path,
+        upload_name="report.bin",
+        fid="fid-1",
+        completed_indexes=[1],
+    )
+    store.save(state)
+    raw_before = store.task_path(state.task_id).read_text(encoding="utf-8")
+
+    with pytest.raises(FileBrowserError, match="上传目标已存在，请刷新后重试"):
+        service.upload_file("folder-1", local_path, upload_name="report.bin")
+
+    assert client.uploaded_files == []
+    assert store.task_path(state.task_id).read_text(encoding="utf-8") == raw_before
+
+
+def test_upload_file_name_precheck_passes_for_new_upload(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """无同名冲突的新上传照常通过预检、上传成功并清理会话。"""
+    monkeypatch.setattr("openwopan.wopan.client.BYTES_PER_MB", 1)
+    client = FakeClient()
+    store = UploadTaskStore(tmp_path / "uploads")
+    service = FileBrowserService(
+        client,  # type: ignore[arg-type]
+        settings=AppSettings(upload_part_size_mb=5),
+        upload_store=store,
+    )
+    local_path = tmp_path / "report.bin"
+    local_path.write_bytes(b"012345678901234")
+
+    item = service.upload_file("folder-1", local_path, upload_name="report.bin")
+
+    assert item.item_id == "uploaded-file"
+    assert client.requested_parent_ids == ["folder-1"]
+    assert client.uploaded_files == [("folder-1", local_path)]
+    assert store.load_all() == []
