@@ -16,7 +16,7 @@ from collections.abc import Callable
 from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
 from dataclasses import dataclass, field, replace
 from pathlib import Path
-from typing import Any, Literal
+from typing import Any, BinaryIO, Literal, cast
 
 import httpx
 from platformdirs import user_cache_path
@@ -924,7 +924,10 @@ def _complete_zero_byte_download(
         if stop_result in ("paused", "cancelled"):
             return _stop_range_download(stop_result, store, latest, callbacks, control)
         local_path.parent.mkdir(parents=True, exist_ok=True)
-        _replace_output_file(empty_path, local_path)
+        if not _replace_output_file(empty_path, local_path, control):
+            return _stop_range_download(
+                cast(PartResult, control.stop_result()), store, latest, callbacks, control
+            )
     except DownloadError as exc:
         store.cleanup_temp(latest.task_id)
         _mark_failed(store, latest, callbacks, str(exc))
@@ -972,7 +975,9 @@ def _download_with_ranges(
 
     parts = _build_parts(total_size, part_size)
     _clear_parts_if_plan_changed(store, state, parts)
-    reused_bytes, reusable_indexes = _validate_existing_parts(store, state, parts)
+    reused_bytes, reusable_indexes = _validate_existing_parts(
+        store, state, parts, stop_check=lambda: control.stop_result() is not None
+    )
     state = store.load(state.task_id) or state
     state.bytes_done = reused_bytes
     state.status = "下载中"
@@ -1130,7 +1135,10 @@ def _download_with_ranges(
         raise DownloadError("下载分片合并后大小不一致")
     local_path.parent.mkdir(parents=True, exist_ok=True)
     try:
-        _replace_output_file(merged_path, local_path)
+        if not _replace_output_file(merged_path, local_path, control):
+            return _stop_range_download(
+                cast(PartResult, control.stop_result()), store, latest, callbacks, control
+            )
     except DownloadError as exc:
         _mark_failed(store, latest, callbacks, str(exc))
         raise
@@ -1147,6 +1155,8 @@ def _stop_range_part(
     part: DownloadPart,
     temp_path: Path,
     progress_callback: Callable[[int, int], None],
+    digest: str | None = None,
+    stop_check: Callable[[], bool] | None = None,
 ) -> PartResult:
     if stop_result == "cancelled":
         store.remove_part_record(task_id, part.index)
@@ -1160,7 +1170,10 @@ def _stop_range_part(
     # part{index} below preserves it).
     mtime_ns = stat_result.st_mtime_ns if stat_result is not None else None
     if 0 < actual_size <= part.expected_size:
-        digest = _compute_md5(temp_path)
+        if digest is None:
+            digest = _compute_md5(temp_path, stop_check)
+        if digest is None:
+            return stop_result
         if actual_size == part.expected_size:
             temp_path.replace(store.part_path(task_id, part.index))
         store.record_part(
@@ -1212,13 +1225,43 @@ def _download_range_part(
     for attempt in range(attempts):
         stop_result = control.stop_result()
         if stop_result is not None:
-            return _stop_range_part(stop_result, store, task_id, part, temp_path, progress_callback)
+            return _stop_range_part(
+                stop_result,
+                store,
+                task_id,
+                part,
+                temp_path,
+                progress_callback,
+                stop_check=lambda: control.stop_result() is not None,
+            )
         bytes_done = resume_size if attempt == 0 else 0
         md5 = hashlib.md5()
         if bytes_done:
             with temp_path.open("rb") as existing:
                 while chunk := existing.read(DOWNLOAD_CHUNK_SIZE):
+                    stop_result = control.stop_result()
+                    if stop_result is not None:
+                        return _stop_range_part(
+                            stop_result,
+                            store,
+                            task_id,
+                            part,
+                            temp_path,
+                            progress_callback,
+                            stop_check=lambda: control.stop_result() is not None,
+                        )
                     md5.update(chunk)
+            stop_result = control.stop_result()
+            if stop_result is not None:
+                return _stop_range_part(
+                    stop_result,
+                    store,
+                    task_id,
+                    part,
+                    temp_path,
+                    progress_callback,
+                    digest=md5.hexdigest(),
+                )
         registered_response: httpx.Response | None = None
         try:
             with http_client.stream(
@@ -1277,7 +1320,13 @@ def _download_range_part(
                         progress_callback(part.index, bytes_done)
             if stop_requested is not None:
                 return _stop_range_part(
-                    stop_requested, store, task_id, part, temp_path, progress_callback
+                    stop_requested,
+                    store,
+                    task_id,
+                    part,
+                    temp_path,
+                    progress_callback,
+                    digest=md5.hexdigest(),
                 )
         except RangeDownloadUnsupported:
             raise
@@ -1287,7 +1336,13 @@ def _download_range_part(
             stop_result = control.stop_result()
             if stop_result is not None:
                 return _stop_range_part(
-                    stop_result, store, task_id, part, temp_path, progress_callback
+                    stop_result,
+                    store,
+                    task_id,
+                    part,
+                    temp_path,
+                    progress_callback,
+                    digest=md5.hexdigest(),
                 )
             store.remove_part_record(task_id, part.index)
         except OSError:
@@ -1402,12 +1457,15 @@ def _validate_existing_parts(
     store: DownloadTaskStore,
     state: DownloadTaskState,
     parts: list[DownloadPart],
+    stop_check: Callable[[], bool] | None = None,
 ) -> tuple[int, set[int]]:
     part_by_index = {part.index: part for part in parts}
     reusable: set[int] = set()
     partial: set[int] = set()
     downloaded = 0
     for record in list(state.parts):
+        if stop_check is not None and stop_check():
+            return downloaded, reusable
         planned = part_by_index.get(record.index)
         if (
             planned is None
@@ -1435,7 +1493,12 @@ def _validate_existing_parts(
         if stat_result.st_size != expected_disk_size:
             store.remove_part_record(state.task_id, record.index)
             continue
-        if not _part_intact(store, state.task_id, record, path, stat_result):
+        intact = _part_intact(
+            store, state.task_id, record, path, stat_result, stop_check
+        )
+        if intact is None:
+            return downloaded, reusable
+        if not intact:
             store.remove_part_record(state.task_id, record.index)
             continue
         if complete:
@@ -1472,32 +1535,42 @@ def _part_intact(
     record: DownloadPartRecord,
     path: Path,
     stat_result: os.stat_result,
-) -> bool:
+    stop_check: Callable[[], bool] | None = None,
+) -> bool | None:
     """Validate one part checkpoint with the mtime fast path.
 
     A recorded ``st_mtime_ns`` matching the file on disk means the bytes were
     never touched since the digest was computed, so the file is reused without
     reading it. Otherwise the recorded algorithm re-hashes the file once; a
     passing re-hash refreshes the stored mtime so the next resume takes the
-    fast path again.
+    fast path again. Returns ``None`` when a stop interrupted the re-hash.
     """
     if record.mtime_ns is not None and stat_result.st_mtime_ns == record.mtime_ns:
         return True
-    digest = _digest_for(record.algorithm, path)
-    if digest is None or digest != record.md5:
+    digest = _digest_for(record.algorithm, path, stop_check)
+    if digest is None:
+        if record.algorithm == "md5":
+            return None
+        return False
+    if digest != record.md5:
         return False
     store.record_part(task_id, replace(record, mtime_ns=stat_result.st_mtime_ns))
     return True
 
 
-def _digest_for(algorithm: str, path: Path) -> str | None:
+def _digest_for(
+    algorithm: str,
+    path: Path,
+    stop_check: Callable[[], bool] | None = None,
+) -> str | None:
     """Hash one part file with its recorded algorithm.
 
     Unknown algorithms fail validation so the stale record is removed instead
-    of being trusted; only ``md5`` exists today.
+    of being trusted; only ``md5`` exists today. Returns ``None`` when a stop
+    interrupted the hash.
     """
     if algorithm == "md5":
-        return _compute_md5(path)
+        return _compute_md5(path, stop_check)
     LOGGER.warning("download.part_unknown_algorithm algorithm=%s", algorithm)
     return None
 
@@ -1539,6 +1612,8 @@ def _merge_parts(
                 part_path = store.part_path(state.task_id, part.index)
                 with part_path.open("rb") as input_file:
                     while chunk := input_file.read(DOWNLOAD_CHUNK_SIZE):
+                        if control.stop_result() in ("paused", "cancelled"):
+                            return None
                         output.write(chunk)
                         sha256.update(chunk)
     except OSError as exc:
@@ -1586,23 +1661,35 @@ def _read_content_length(value: str | None) -> int | None:
     return parsed
 
 
-def _compute_md5(path: Path) -> str:
+def _compute_md5(path: Path, stop_check: Callable[[], bool] | None = None) -> str | None:
     digest = hashlib.md5()
     with path.open("rb") as file:
         while chunk := file.read(1024 * 64):
+            if stop_check is not None and stop_check():
+                return None
             digest.update(chunk)
     return digest.hexdigest()
 
 
-def _replace_output_file(source_path: Path, target_path: Path) -> None:
-    """Publish a completed download only when the destination is still unoccupied."""
+def _replace_output_file(
+    source_path: Path,
+    target_path: Path,
+    control: DownloadTaskControl | None = None,
+) -> bool:
+    """Publish a completed download only when the destination is still unoccupied.
+
+    Returns ``False`` when a pause/cancel interrupted a copy before publication.
+    """
+    if control is not None and control.stop_result() in ("paused", "cancelled"):
+        return False
     try:
         os.link(source_path, target_path)
     except FileExistsError as exc:
         raise DownloadError("下载目标已存在，请重新选择保存路径") from exc
     except OSError as exc:
         if exc.errno in {errno.EPERM, errno.ENOTSUP, errno.EOPNOTSUPP}:
-            _copy_output_exclusive(source_path, target_path)
+            if not _copy_output_exclusive(source_path, target_path, control):
+                return False
         elif exc.errno == errno.EXDEV:
             descriptor, name = tempfile.mkstemp(
                 prefix=f".{target_path.name}.", dir=target_path.parent
@@ -1610,7 +1697,11 @@ def _replace_output_file(source_path: Path, target_path: Path) -> None:
             os.close(descriptor)
             tmp_path = Path(name)
             try:
-                shutil.copy2(source_path, tmp_path)
+                with source_path.open("rb") as input_file, tmp_path.open("wb") as output:
+                    if not _copy_chunks(input_file, output, control):
+                        return False
+                # 原先 shutil.copy2 会连同权限/时间元数据一起复制，分块拷贝后保持一致。
+                shutil.copystat(source_path, tmp_path)
                 if tmp_path.stat().st_size != source_path.stat().st_size:
                     raise OSError("跨盘拷贝大小不匹配")
                 try:
@@ -1620,7 +1711,8 @@ def _replace_output_file(source_path: Path, target_path: Path) -> None:
                 except OSError as link_error:
                     if link_error.errno not in {errno.EPERM, errno.ENOTSUP, errno.EOPNOTSUPP}:
                         raise
-                    _copy_output_exclusive(tmp_path, target_path)
+                    if not _copy_output_exclusive(tmp_path, target_path, control):
+                        return False
             finally:
                 try:
                     tmp_path.unlink(missing_ok=True)
@@ -1631,19 +1723,43 @@ def _replace_output_file(source_path: Path, target_path: Path) -> None:
         else:
             raise
     source_path.unlink()
+    return True
 
 
-def _copy_output_exclusive(source_path: Path, target_path: Path) -> None:
+def _copy_chunks(
+    input_file: BinaryIO,
+    output: BinaryIO,
+    control: DownloadTaskControl | None = None,
+) -> bool:
+    """Copy fixed-size chunks until EOF or a pause/cancel request."""
+    while chunk := input_file.read(DOWNLOAD_CHUNK_SIZE):
+        if control is not None and control.stop_result() in ("paused", "cancelled"):
+            return False
+        output.write(chunk)
+    return True
+
+
+def _copy_output_exclusive(
+    source_path: Path,
+    target_path: Path,
+    control: DownloadTaskControl | None = None,
+) -> bool:
+    if control is not None and control.stop_result() in ("paused", "cancelled"):
+        return False
     try:
         output = target_path.open("xb")
     except FileExistsError as exc:
         raise DownloadError("下载目标已存在，请重新选择保存路径") from exc
     try:
         with output, source_path.open("rb") as input_file:
-            shutil.copyfileobj(input_file, output, DOWNLOAD_CHUNK_SIZE)
+            copied = _copy_chunks(input_file, output, control)
     except BaseException:
         target_path.unlink(missing_ok=True)
         raise
+    if not copied:
+        target_path.unlink(missing_ok=True)
+        return False
+    return True
 
 
 def _remove_partial_file(path: Path) -> None:

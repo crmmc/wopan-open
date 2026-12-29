@@ -825,3 +825,167 @@ def test_store_load_all_uses_creation_order(tmp_path: Path) -> None:
     store.save(earlier)
 
     assert [state.task_id for state in store.load_all()] == ["z-task", "a-task"]
+
+
+# -- CR-03: daemon download pool -----------------------------------------------
+
+
+def test_scheduler_workers_run_as_daemon_threads_and_close_does_not_wait(
+    tmp_path: Path,
+) -> None:
+    started = threading.Event()
+    release = threading.Event()
+    worker_threads: list[threading.Thread] = []
+    daemon_flags: list[bool] = []
+    names: list[str] = []
+
+    def execute(
+        task: DownloadTaskInput,
+        _control: DownloadTaskControl,
+        _callbacks: DownloadCallbacks,
+    ) -> DownloadResult:
+        current = threading.current_thread()
+        worker_threads.append(current)
+        daemon_flags.append(current.daemon)
+        names.append(current.name)
+        started.set()
+        release.wait(5.0)
+        return DownloadResult("已完成", task.task_id, task.local_path)
+
+    scheduler = DownloadScheduler(max_concurrent_downloads=1, executor=execute)
+    try:
+        scheduler.submit(_task(tmp_path, "daemon"))
+        assert started.wait(2.0)
+
+        close_start = time.monotonic()
+        scheduler.close(wait=False)
+        assert time.monotonic() - close_start < 1.0
+        assert daemon_flags == [True]
+        assert names[0].startswith("download-worker-")
+    finally:
+        release.set()
+        for thread in worker_threads:
+            thread.join(2.0)
+        scheduler.close(wait=True)
+
+
+def test_daemon_pool_lazily_reuses_workers_and_rejects_after_shutdown() -> None:
+    pool = scheduler_module._DaemonDownloadPool(2)
+    release = threading.Event()
+    started = {key: threading.Event() for key in ("one", "two")}
+    names: list[str] = []
+    lock = threading.Lock()
+
+    def record_name() -> None:
+        with lock:
+            names.append(threading.current_thread().name)
+
+    def blocking(value: str) -> DownloadResult:
+        record_name()
+        started[value].set()
+        release.wait(5)
+        return DownloadResult("已完成", value, Path(value))
+
+    def quick(value: str) -> DownloadResult:
+        record_name()
+        return DownloadResult("已完成", value, Path(value))
+
+    first = pool.submit(blocking, "one")
+    second = pool.submit(blocking, "two")
+    third = pool.submit(quick, "three")
+    try:
+        assert started["one"].wait(2.0)
+        assert started["two"].wait(2.0)
+        assert not third.done()
+    finally:
+        release.set()
+
+    assert first.result(2.0).local_path == Path("one")
+    assert second.result(2.0).local_path == Path("two")
+    assert third.result(2.0).local_path == Path("three")
+    assert sorted(set(names)) == ["download-worker-1", "download-worker-2"]
+
+    pool.shutdown(wait=False)
+    with pytest.raises(RuntimeError, match="shut down"):
+        pool.submit(quick, "after")
+    pool.shutdown(wait=True)
+
+
+def test_daemon_pool_cancels_queued_futures_and_skips_cancelled_and_errors() -> None:
+    pool = scheduler_module._DaemonDownloadPool(1)
+    started = threading.Event()
+    release = threading.Event()
+
+    def blocking(_value: str) -> DownloadResult:
+        started.set()
+        release.wait(5)
+        return DownloadResult("已完成", "block", Path("block"))
+
+    def quick(value: str) -> DownloadResult:
+        return DownloadResult("已完成", value, Path(value))
+
+    first = pool.submit(blocking, "block")
+    assert started.wait(2.0)
+    drained = pool.submit(quick, "drained")
+    pool.shutdown(wait=False, cancel_futures=True)
+    assert drained.cancelled()
+    assert not first.done()
+    release.set()
+    assert first.result(2.0).status == "已完成"
+    pool.shutdown(wait=True)
+
+    skip_pool = scheduler_module._DaemonDownloadPool(1)
+    started_skip = threading.Event()
+    release_skip = threading.Event()
+    ran: list[str] = []
+
+    def track(value: str) -> DownloadResult:
+        if value == "block":
+            started_skip.set()
+            release_skip.wait(5)
+        else:
+            ran.append(value)
+        return DownloadResult("已完成", value, Path(value))
+
+    running = skip_pool.submit(track, "block")
+    assert started_skip.wait(2.0)
+    skipped = skip_pool.submit(track, "skipped")
+    assert skipped.cancel()
+    following = skip_pool.submit(track, "following")
+    release_skip.set()
+    assert running.result(2.0).status == "已完成"
+    assert following.result(2.0).status == "已完成"
+    assert ran == ["following"]
+    skip_pool.shutdown(wait=True)
+
+    error_pool = scheduler_module._DaemonDownloadPool(1)
+
+    def failing(_value: str) -> DownloadResult:
+        raise ValueError("pool boom")
+
+    failed = error_pool.submit(failing, "error")
+    with pytest.raises(ValueError, match="pool boom"):
+        failed.result(2.0)
+    error_pool.shutdown(wait=True)
+
+
+def test_daemon_pool_repeated_cancel_shutdown_skips_stop_sentinels() -> None:
+    pool = scheduler_module._DaemonDownloadPool(1)
+    started = threading.Event()
+    release = threading.Event()
+
+    def blocking(_value: str) -> DownloadResult:
+        started.set()
+        release.wait(5)
+        return DownloadResult("已完成", "block", Path("block"))
+
+    first = pool.submit(blocking, "block")
+    try:
+        assert started.wait(2.0)
+        pool.shutdown(wait=False, cancel_futures=True)
+        pool.shutdown(wait=False, cancel_futures=True)
+        release.set()
+        assert first.result(2.0).status == "已完成"
+    finally:
+        release.set()
+        pool.shutdown(wait=True)
