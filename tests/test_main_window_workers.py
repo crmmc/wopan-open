@@ -67,6 +67,7 @@ from openwopan.ui.main_window import (
     UploadConflictDialog,
     UploadSummaryDialog,
 )
+from openwopan.ui.transfer_records import apply_update
 from openwopan.wopan.client import ROOT_DIRECTORY_ID
 from openwopan.wopan.models import WopanCloudUsage, WopanItem, WopanItemKind, WopanRecycleItem
 
@@ -3234,6 +3235,277 @@ def test_generation_guard_rejects_download_events_after_retry(qapp: QApplication
     )
     assert record.bytes_done == bytes_after_retry
     assert record.status == "已暂停"
+
+
+class _ResumeAcceptedBrowser(WorkerFileBrowser):
+    """Accepts in-place upload resume without executing the engine body."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.upload_resume_calls: list[str] = []
+
+    def resume_upload(self, task_id: str) -> bool:
+        self.upload_resume_calls.append(task_id)
+        return True
+
+
+def test_upload_retry_terminal_row_accepts_waiting_and_second_failure(
+    qapp: QApplication, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """CR-04: a failed row leaves 失败 on retry and reports the next failure."""
+    calls = _InfoBarSpy()
+    calls.install(monkeypatch)
+    browser = _ResumeAcceptedBrowser()
+    window = MainWindow(browser)
+    local_path = tmp_path / "retry.bin"
+    local_path.write_bytes(b"x")
+    task_id = window._create_upload_record(
+        local_path, parent_id=ROOT_DIRECTORY_ID, retryable=True
+    )
+    record = window.transfer_interface._find_record("upload", task_id)
+    assert record is not None
+    window.transfer_interface.update_record("upload", task_id, status="失败", error="first")
+    assert record.status == "失败"
+
+    window._retry_upload_task(record)
+
+    assert browser.upload_resume_calls == [task_id]
+    assert record.status == "等待中"
+    assert record.generation == 1
+    assert record.error == ""
+    assert record.bytes_done == 0
+
+    window._on_upload_event(
+        UploadTaskEvent(task_id=task_id, status="上传中", bytes_done=512, total_bytes=1024)
+    )
+    assert record.status == "上传中"
+    assert record.bytes_done == 512
+    assert record.total_bytes == 1024
+
+    window._on_upload_failed("second failure", task_id=task_id, generation=1)
+
+    assert record.status == "失败"
+    assert record.error == "second failure"
+    assert record.terminal_generation == 1
+    assert window.status_message() == "上传失败：second failure"
+    assert ("error", "上传失败", "second failure") in calls.calls
+
+    # Same-generation late progress cannot revert the new terminal state.
+    window._on_upload_event(
+        UploadTaskEvent(task_id=task_id, status="上传中", bytes_done=999, total_bytes=1024)
+    )
+    assert record.status == "失败"
+    assert record.bytes_done == 512
+
+
+class _WaitingResumeBrowser(WorkerFileBrowser):
+    """Mirrors the scheduler: resume emits 等待中 before the download restarts."""
+
+    def resume_download(self, task_id: str) -> bool:
+        self.resume_calls.append(task_id)
+        self._emit_download_event(DownloadTaskEvent(task_id=task_id, status="等待中"))
+        return True
+
+
+def test_download_resume_from_failed_row_opens_generation_and_tracks_events(
+    qapp: QApplication,
+) -> None:
+    """CR-04: 继续 on a failed download opens a generation and applies new events."""
+    browser = _WaitingResumeBrowser()
+    window = MainWindow(browser)
+    task_id = window._create_download_record(
+        _file_item(), Path("/tmp/report.txt"), task_id="dl-cr04", status="失败", error="网络错误"
+    )
+    record = window.transfer_interface._find_record("download", task_id)
+    assert record is not None
+    assert record.status == "失败" and record.generation == 0
+
+    window._resume_download_task(task_id)
+
+    assert browser.resume_calls == [task_id]
+    assert record.generation == 1
+    assert record.status == "等待中"
+    assert record.error == ""
+
+    window._on_download_event(
+        DownloadTaskEvent(task_id=task_id, status="下载中", bytes_done=512, total_bytes=1024)
+    )
+    assert record.status == "下载中"
+    assert record.bytes_done == 512
+    assert record.total_bytes == 1024
+
+    window._on_download_event(
+        DownloadTaskEvent(task_id=task_id, status="已完成", bytes_done=1024, total_bytes=1024)
+    )
+    assert record.status == "已完成"
+    assert record.bytes_done == 1024
+    assert record.terminal_generation == 1
+
+    # Same-generation late progress cannot revert the completed row.
+    window._on_download_event(DownloadTaskEvent(task_id=task_id, status="下载中", bytes_done=1))
+    assert record.status == "已完成"
+    assert record.bytes_done == 1024
+
+
+def test_download_resume_from_paused_row_opens_new_generation(qapp: QApplication) -> None:
+    """Resuming a paused row also opens a generation so its events carry it."""
+    browser = WorkerFileBrowser()
+    window = MainWindow(browser)
+    task_id = "dl-paused"
+    record = _register_download_task(window, task_id, status="已暂停")
+    assert record.generation == 0
+
+    window._resume_download_task(task_id)
+
+    assert record.generation == 1
+    assert record.status == "下载中"
+
+    window._on_download_event(DownloadTaskEvent(task_id=task_id, status="已完成", bytes_done=2048))
+    assert record.status == "已完成"
+    assert record.terminal_generation == 1
+
+
+def test_terminal_guard_rejects_late_updates_without_new_generation(
+    qapp: QApplication,
+) -> None:
+    """Un-retried terminal rows keep rejecting late non-terminal or error updates."""
+    window = MainWindow(WorkerFileBrowser())
+    task_id = window._create_download_record(_file_item(), Path("/tmp/report.txt"), task_id="tg")
+    record = window.transfer_interface._find_record("download", task_id)
+    assert record is not None
+    window._on_download_event(DownloadTaskEvent(task_id=task_id, status="已完成", bytes_done=2048))
+    assert record.status == "已完成"
+
+    window._on_download_event(DownloadTaskEvent(task_id=task_id, status="下载中", bytes_done=1))
+    assert record.status == "已完成"
+    assert record.bytes_done == 2048
+
+    applied = window.transfer_interface.update_record(
+        "download", task_id, error="迟到错误", generation=0
+    )
+    assert applied is False
+    assert record.status == "已完成"
+    assert record.error == ""
+
+
+def test_apply_update_terminal_guard_is_generation_aware() -> None:
+    """CR-04: terminal protection applies to the terminal row's own generation."""
+    record = TransferRecord(
+        task_id="apply-1",
+        direction="download",
+        name="report.txt",
+        size=10,
+        status="失败",
+        error="boom",
+    )
+
+    def apply(**changes: object) -> object:
+        values: dict[str, object] = {
+            "status": None,
+            "bytes_done": None,
+            "total_bytes": None,
+            "active_connections": None,
+            "max_connections": None,
+            "can_resume": None,
+            "error": None,
+            "generation": record.generation,
+        }
+        values.update(changes)
+        return apply_update(record, **values)  # type: ignore[arg-type]
+
+    # Same generation: progress, error-only and non-terminal updates are refused.
+    assert apply(bytes_done=5) is None
+    assert apply(error="迟到错误") is None
+    assert apply(status="下载中") is None
+    assert record.status == "失败" and record.error == "boom"
+
+    # An explicit retry opens a new generation and may leave the terminal status.
+    record.start_retry()
+    assert record.generation == 1
+    outcome = apply(status="等待中")
+    assert outcome is not None
+    assert record.status == "等待中"
+
+    # Failing again in the new generation re-arms the guard for that generation.
+    outcome = apply(status="失败", error="second")
+    assert outcome is not None
+    assert record.status == "失败" and record.error == "second"
+    assert record.terminal_generation == 1
+    assert apply(status="下载中") is None
+    assert apply(bytes_done=9) is None
+    assert record.status == "失败" and record.bytes_done == 0
+
+
+def test_download_resume_active_row_is_not_retried(qapp: QApplication) -> None:
+    """Resuming a non-paused/non-failed row leaves its generation alone."""
+    browser = WorkerFileBrowser()
+    window = MainWindow(browser)
+    record = _register_download_task(window, "dl-active", status="下载中")
+
+    window._resume_download_task("dl-active")
+
+    assert browser.resume_calls == ["dl-active"]
+    assert record.generation == 0
+    assert record.status == "下载中"
+
+
+def test_download_event_generation_mismatch_fails_closed(qapp: QApplication) -> None:
+    """A stale registered generation is treated as an untagged event."""
+    window = MainWindow(WorkerFileBrowser())
+    record = _register_download_task(window, "dl-mismatch", status="失败")
+    record.start_retry()
+    window._download_event_generations["dl-mismatch"] = 1
+    record.start_retry()
+
+    window._on_download_event(
+        DownloadTaskEvent(task_id="dl-mismatch", status="下载中", bytes_done=50)
+    )
+
+    assert record.generation == 2
+    assert record.status == "失败"
+    assert record.bytes_done == 0
+
+
+def test_download_generation_registration_cleared_on_reset_and_removal(
+    qapp: QApplication, sync_threads: None
+) -> None:
+    """Resume generation registrations never outlive their row or session."""
+    browser = WorkerFileBrowser()
+    window = MainWindow(browser)
+    window.set_auth_session(AuthSession(account_id="account-a", display_name="A"))
+    task_id = window._create_download_record(
+        _file_item(), Path("/tmp/a.txt"), task_id="dl-reset", status="失败"
+    )
+    window._resume_download_task(task_id)
+    assert window._download_event_generations == {"dl-reset": 1}
+
+    window.set_auth_session(AuthSession(account_id="account-b", display_name="B"))
+    window.set_file_browser(WorkerFileBrowser())
+    assert "dl-reset" not in window._download_event_generations
+
+    removed_id = window._create_download_record(
+        _file_item(), Path("/tmp/b.txt"), task_id="dl-remove", status="失败"
+    )
+    window._resume_download_task(removed_id)
+    assert window._download_event_generations == {"dl-remove": 1}
+    window._on_download_operation_succeeded(("remove", removed_id, None))
+    assert window._download_event_generations == {}
+
+    purged_id = window._create_download_record(
+        _file_item(), Path("/tmp/c.txt"), task_id="dl-purge", status="失败"
+    )
+    window._resume_download_task(purged_id)
+    assert window._download_event_generations == {"dl-purge": 1}
+    window._on_transfer_purge_succeeded((("download", purged_id),))
+    assert window._download_event_generations == {}
+
+    detached_id = window._create_download_record(
+        _file_item(), Path("/tmp/d.txt"), task_id="dl-detach", status="失败"
+    )
+    window._resume_download_task(detached_id)
+    assert window._download_event_generations == {"dl-detach": 1}
+    window.detach_file_browser()
+    assert window._download_event_generations == {}
 
 
 def test_late_untagged_event_after_account_switch_never_touches_the_new_account(

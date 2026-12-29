@@ -58,6 +58,10 @@ class TransferRecord:
     account_id: str = ""
     generation: int = 0
     version: int = 0
+    # Generation whose terminal status the row currently shows; the UI terminal
+    # guard only protects rows whose terminal status belongs to the current
+    # generation. Runtime-only, never persisted.
+    terminal_generation: int = 0
 
     def __post_init__(self) -> None:
         now = time.monotonic()
@@ -117,8 +121,9 @@ class TransferRecord:
         """Apply one display update, returning False without any effect if stale.
 
         Ordered updates must carry both ``generation`` and ``version``: a
-        different generation (old or future execution), a terminal row, or a
-        version that does not advance is rejected. Updates without ordering
+        different generation (old or future execution) or a version that does
+        not advance is rejected. Applying a terminal status records the current
+        generation as ``terminal_generation``. Updates without ordering
         information keep last-write-wins until the event pipeline carries
         generations (T06).
         """
@@ -130,6 +135,8 @@ class TransferRecord:
             self.version = version
         if status is not None:
             self.status = status
+            if status in TERMINAL_TRANSFER_STATUSES:
+                self.terminal_generation = self.generation
         if total_bytes is not None:
             self.total_bytes = total_bytes
             self.size = total_bytes
