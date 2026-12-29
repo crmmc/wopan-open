@@ -2,6 +2,10 @@ from __future__ import annotations
 
 import base64
 import json
+import re
+import threading
+import time
+import types
 from collections.abc import Callable
 from datetime import datetime
 from pathlib import Path
@@ -1061,6 +1065,101 @@ def test_resolve_upload_part_plan_is_single_source(
 
     assert part_size == expected_part_size
     assert total_parts == expected_total_parts
+
+
+def test_make_upload_session_keys_unique_numeric_and_thread_safe() -> None:
+    """CR-14：连续与并发调用生成的 unique_id/batch_no 互不相同且格式不变。"""
+    keys = [client_module.make_upload_session_keys() for _ in range(200)]
+    assert len({unique_id for unique_id, _ in keys}) == len(keys)
+    assert len({batch_no for _, batch_no in keys}) == len(keys)
+    for unique_id, batch_no in keys:
+        assert re.fullmatch(r"\d{13}", unique_id)
+        assert re.fullmatch(r"\d{14}", batch_no)
+
+    barrier = threading.Barrier(8)
+    concurrent: list[tuple[str, str]] = []
+    lock = threading.Lock()
+
+    def worker() -> None:
+        barrier.wait()
+        local = [client_module.make_upload_session_keys() for _ in range(50)]
+        with lock:
+            concurrent.extend(local)
+
+    threads = [threading.Thread(target=worker) for _ in range(8)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join()
+
+    assert len(concurrent) == 400
+    assert len({unique_id for unique_id, _ in concurrent}) == 400
+    assert len({batch_no for _, batch_no in concurrent}) == 400
+
+
+def test_upload_file_fresh_session_keys_unique_under_frozen_time(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """CR-14：无 resume 的两次上传在冻结时间下仍得到不同会话键。"""
+    fake_time = types.SimpleNamespace(
+        time=lambda: 1700000000.123,
+        strftime=lambda _format: "20260101010101",
+        monotonic=time.monotonic,
+        sleep=time.sleep,
+    )
+    monkeypatch.setattr(client_module, "time", fake_time)
+    local_file = tmp_path / "report.bin"
+    local_file.write_bytes(b"content")
+    handler, requests, bodies = _upload_capture_handler()
+
+    client = _upload_client(handler)
+    client.upload_file("folder-1", local_file, retry_max_attempts=0)
+    client.upload_file("folder-1", local_file, retry_max_attempts=0)
+
+    unique_ids = [request["uniqueId"] for request in requests]
+    batch_nos = [cast(str, _decrypt_file_info(body)["batchNo"]) for body in bodies]
+    assert len(unique_ids) == 2
+    assert unique_ids[0] != unique_ids[1]
+    assert batch_nos[0] != batch_nos[1]
+    for unique_id in unique_ids:
+        assert re.fullmatch(r"\d{13}", unique_id)
+    for batch_no in batch_nos:
+        assert re.fullmatch(r"\d{14}", batch_no)
+
+
+def test_upload_file_resume_reuses_session_keys_under_frozen_time(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """CR-14：续传始终复用持久化的 unique_id/batch_no。"""
+    monkeypatch.setattr(client_module, "BYTES_PER_MB", 1)
+    fake_time = types.SimpleNamespace(
+        time=lambda: 1700000000.123,
+        strftime=lambda _format: "20260101010101",
+        monotonic=time.monotonic,
+        sleep=time.sleep,
+    )
+    monkeypatch.setattr(client_module, "time", fake_time)
+    local_file = tmp_path / "report.bin"
+    local_file.write_bytes(b"012345678901234")
+    handler, requests, bodies = _upload_capture_handler()
+    resume = client_module.UploadResumeContext(
+        unique_id="1690000000000",
+        batch_no="20260101010101",
+        completed_indexes=frozenset({1, 2}),
+    )
+
+    _upload_client(handler).upload_file(
+        "folder-1",
+        local_file,
+        upload_part_size_mb=5,
+        max_upload_threads=1,
+        retry_max_attempts=0,
+        resume=resume,
+    )
+
+    assert {request["partIndex"] for request in requests} == {"3"}
+    assert {request["uniqueId"] for request in requests} == {"1690000000000"}
+    assert _decrypt_file_info(bodies[0])["batchNo"] == "20260101010101"
 
 
 def test_upload_file_with_resume_sends_only_pending_parts(

@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import threading
 import time
 import types
@@ -2117,13 +2118,40 @@ def test_service_upload_discards_state_on_file_size_change(
     assert second_resume.unique_id != first_resume.unique_id
 
 
+def test_upload_session_keys_unique_in_same_millisecond(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """CR-14：冻结时间下连续新建上传会话得到不同 unique_id/batch_no。"""
+    fake_time = types.SimpleNamespace(
+        time=lambda: 1700000000.123,
+        strftime=lambda _format: "20260101010101",
+        monotonic=time.monotonic,
+        sleep=time.sleep,
+    )
+    monkeypatch.setattr("openwopan.app.file_browser.time", fake_time)
+    service, client, _store = _resume_service(tmp_path)
+    local_path = _three_part_file(tmp_path)
+
+    service.upload_file("folder-1", local_path)
+    service.upload_file("folder-1", local_path)
+
+    first_resume = client.upload_kwargs[0]["resume"]
+    second_resume = client.upload_kwargs[1]["resume"]
+    assert isinstance(first_resume, UploadResumeContext)
+    assert isinstance(second_resume, UploadResumeContext)
+    assert first_resume.unique_id != second_resume.unique_id
+    assert first_resume.batch_no != second_resume.batch_no
+    for resume in (first_resume, second_resume):
+        assert re.fullmatch(r"\d{13}", resume.unique_id)
+        assert re.fullmatch(r"\d{14}", resume.batch_no)
+
+
 def test_service_upload_discards_state_on_mtime_change(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """AC3 mtime 变化：旧进度清除，全新 uniqueId。"""
     monkeypatch.setattr("openwopan.wopan.client.BYTES_PER_MB", 1)
-    # unique_id 取 int(time.time() * 1000)，两次 upload_file 可能落入同一毫秒；
-    # 注入可控时钟保证两次调用之间至少前进 1ms。
+    # unique_id 生成不依赖时间；冻结时钟下仍能证明 mtime 变化产生新会话。
     clock_value = 1000.0
 
     def fake_time() -> float:
