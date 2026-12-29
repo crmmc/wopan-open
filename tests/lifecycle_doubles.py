@@ -5,6 +5,7 @@ from __future__ import annotations
 import sqlite3
 import threading
 import time
+from collections.abc import Iterable
 from pathlib import Path
 from types import SimpleNamespace
 from typing import cast
@@ -76,7 +77,7 @@ class FakeLifecycleBrowser:
     def set_upload_event_callback(self, callback: object) -> None:
         pass
 
-    def recover_downloads(self) -> tuple[object, ...]:
+    def recover_downloads(self, *, skip_task_ids: Iterable[str] = ()) -> tuple[object, ...]:
         self.recover_counts["download"] += 1
         return self.recovered["download"]
 

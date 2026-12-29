@@ -1,11 +1,12 @@
 from __future__ import annotations
 
 import logging
+import queue
 import threading
 import time
 from collections import deque
 from collections.abc import Callable, Iterable
-from concurrent.futures import Future, ThreadPoolExecutor
+from concurrent.futures import Future
 from dataclasses import dataclass, replace
 from functools import partial
 from pathlib import Path
@@ -47,6 +48,7 @@ class DownloadTaskInput:
     store: DownloadTaskStore
     http_client: httpx.Client
     refresh_url: RefreshUrlCallback | None = None
+    expected_sha256: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -104,10 +106,83 @@ def _execute_download(
         task_id=task.task_id,
         file_name=task.file_name,
         download_id=task.download_id,
+        expected_sha256=task.expected_sha256,
         refresh_url=task.refresh_url,
         callbacks=callbacks,
         control=control,
     )
+
+
+_PoolItem = tuple[Future[DownloadResult], Callable[..., DownloadResult], tuple[object, ...]]
+
+
+class _DaemonDownloadPool:
+    """Bounded worker pool whose daemon threads never block interpreter exit.
+
+    ``ThreadPoolExecutor`` joins its non-daemon workers at interpreter exit
+    with no timeout; a download still merging or copying after the window
+    closes would keep the process alive. Daemon threads are abandoned at exit,
+    while cooperative pause/cancel still stops workers promptly on close.
+    """
+
+    def __init__(self, max_workers: int) -> None:
+        self._queue: queue.Queue[_PoolItem | None] = queue.Queue()
+        self._lock = threading.Lock()
+        self._threads: list[threading.Thread] = []
+        self._max_workers = max_workers
+        self._shutdown = False
+
+    def submit(
+        self, fn: Callable[..., DownloadResult], *args: object
+    ) -> Future[DownloadResult]:
+        with self._lock:
+            if self._shutdown:
+                raise RuntimeError("download pool is shut down")
+            future: Future[DownloadResult] = Future()
+            self._queue.put((future, fn, args))
+            if len(self._threads) < self._max_workers:
+                thread = threading.Thread(
+                    target=self._work,
+                    name=f"download-worker-{len(self._threads) + 1}",
+                    daemon=True,
+                )
+                self._threads.append(thread)
+                thread.start()
+        return future
+
+    def shutdown(self, wait: bool, cancel_futures: bool = False) -> None:
+        with self._lock:
+            self._shutdown = True
+            threads = list(self._threads)
+            if cancel_futures:
+                self._cancel_queued()
+            for _ in threads:
+                self._queue.put(None)
+        if wait:
+            for thread in threads:
+                thread.join()
+
+    def _cancel_queued(self) -> None:
+        while True:
+            try:
+                item = self._queue.get_nowait()
+            except queue.Empty:
+                return
+            if item is not None:
+                item[0].cancel()
+
+    def _work(self) -> None:
+        while True:
+            item = self._queue.get()
+            if item is None:
+                return
+            future, fn, args = item
+            if not future.set_running_or_notify_cancel():
+                continue
+            try:
+                future.set_result(fn(*args))
+            except BaseException as exc:  # noqa: BLE001 - executor boundary
+                future.set_exception(exc)
 
 
 class DownloadScheduler:
@@ -128,8 +203,9 @@ class DownloadScheduler:
         )
         self._on_event = on_event
         self._executor = executor
-        self._pool = ThreadPoolExecutor(max_workers=self._pool_max_workers)
+        self._pool = _DaemonDownloadPool(self._pool_max_workers)
         self._lock = threading.RLock()
+        self._idle_condition = threading.Condition(self._lock)
         self._tasks: dict[str, DownloadTaskInput] = {}
         self._states: dict[str, DownloadTaskState] = {}
         self._controls: dict[str, DownloadTaskControl] = {}
@@ -292,6 +368,17 @@ class DownloadScheduler:
         with self._lock:
             return tuple(self._futures)
 
+    def wait_for_active_tasks(self, timeout: float) -> tuple[str, ...]:
+        """Wait up to ``timeout`` seconds for in-flight workers to finish."""
+        deadline = time.monotonic() + max(0.0, timeout)
+        with self._idle_condition:
+            while self._futures:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    break
+                self._idle_condition.wait(remaining)
+            return tuple(self._futures)
+
     def close(self, *, wait: bool = True) -> None:
         """Stop accepting work and cooperatively cancel active tasks."""
         with self._lock:
@@ -389,6 +476,7 @@ class DownloadScheduler:
         self._controls.pop(task_id, None)
         self._active_connections.pop(task_id, None)
         self._last_progress_persisted.pop(task_id, None)
+        self._idle_condition.notify_all()
 
     def _progress(self, task_id: str, done: int, total: int | None) -> None:
         with self._lock:
