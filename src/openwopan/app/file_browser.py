@@ -840,13 +840,8 @@ class FileBrowserService:
             raise FileBrowserError("只能上传文件")
         if cancel_requested is not None and cancel_requested():
             raise FileBrowserUploadCancelledError("上传已取消")
-        if upload_name is not None:
-            if not upload_name:
-                raise FileBrowserError("上传文件名称不能为空")
-            if _server_name_taken(self._existing_names(parent_id), upload_name):
-                raise FileBrowserError("上传目标已存在，请刷新后重试")
-        if cancel_requested is not None and cancel_requested():
-            raise FileBrowserUploadCancelledError("上传已取消")
+        if upload_name is not None and not upload_name:
+            raise FileBrowserError("上传文件名称不能为空")
 
         LOGGER.info(
             "file_browser.upload_file.start parent_id=%s file_name_length=%s",
@@ -856,6 +851,7 @@ class FileBrowserService:
         store = self._upload_store
         resume: UploadResumeContext | None = None
         upload_task_id = ""
+        skip_name_precheck = False
         if store is not None:
             try:
                 stat_result = local_path.stat()
@@ -871,6 +867,42 @@ class FileBrowserService:
             upload_task_id = make_upload_task_id(
                 parent_id, local_path, upload_name, account_id=effective_account_id
             )
+            existing = store.load(upload_task_id)
+            if existing is not None and _upload_state_reusable(
+                existing,
+                account_id=effective_account_id,
+                parent_id=parent_id,
+                file_size=stat_result.st_size,
+                file_mtime=stat_result.st_mtime,
+                part_size=part_size,
+                total_parts=total_parts,
+            ):
+                completed_all = frozenset(existing.completed_indexes) == frozenset(
+                    range(1, total_parts + 1)
+                )
+                if completed_all and existing.fid:
+                    item = build_uploaded_file_item(
+                        file_name=existing.file_name,
+                        parent_id=parent_id,
+                        file_size=existing.file_size,
+                        fid=existing.fid,
+                    )
+                    store.delete(upload_task_id)
+                    LOGGER.info(
+                        "file_browser.upload_file.resume_complete parent_id=%s item_id=%s",
+                        parent_id,
+                        item.item_id,
+                    )
+                    return item
+                skip_name_precheck = completed_all
+
+        if not skip_name_precheck and upload_name is not None:
+            if _server_name_taken(self._existing_names(parent_id), upload_name):
+                raise FileBrowserError("上传目标已存在，请刷新后重试")
+        if cancel_requested is not None and cancel_requested():
+            raise FileBrowserUploadCancelledError("上传已取消")
+
+        if store is not None:
             state = self._prepare_upload_state(
                 store,
                 task_id=upload_task_id,
@@ -883,28 +915,13 @@ class FileBrowserService:
                 total_parts=total_parts,
                 account_id=effective_account_id,
             )
-            completed = frozenset(state.completed_indexes)
             resume = UploadResumeContext(
                 unique_id=state.unique_id,
                 batch_no=state.batch_no,
-                completed_indexes=completed,
+                completed_indexes=frozenset(state.completed_indexes),
                 known_fid=state.fid,
                 on_part_result=self._make_upload_part_recorder(store, upload_task_id),
             )
-            if state.fid and completed == frozenset(range(1, total_parts + 1)):
-                item = build_uploaded_file_item(
-                    file_name=state.file_name,
-                    parent_id=parent_id,
-                    file_size=state.file_size,
-                    fid=state.fid,
-                )
-                store.delete(upload_task_id)
-                LOGGER.info(
-                    "file_browser.upload_file.resume_complete parent_id=%s item_id=%s",
-                    parent_id,
-                    item.item_id,
-                )
-                return item
 
         try:
             item = self._invoke_upload_client(
