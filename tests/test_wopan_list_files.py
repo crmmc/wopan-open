@@ -216,6 +216,211 @@ def test_list_files_requires_parent_id() -> None:
         client.list_files("")
 
 
+def _file_item(item_id: str, *, name: str | None = None, item_type: str = "1") -> dict[str, object]:
+    return {
+        "id": item_id,
+        "name": name or f"{item_id}.txt",
+        "type": item_type,
+        "parentDirectoryId": "0",
+        "size": "1",
+    }
+
+
+def _paged_list_files_client(
+    pages: dict[int, dict[str, object] | httpx.Response | Exception],
+    requested_pages: list[int],
+) -> WopanClient:
+    def handler(request: httpx.Request) -> httpx.Response:
+        assert request.url.path == "/wohome/dispatcher"
+        body = json.loads(request.content)
+        param = _decrypt_wohome_payload(body["body"]["param"])
+        assert param["parentDirectoryId"] == "0"
+        assert param["pageSize"] == 100
+        page_num = param["pageNum"]
+        assert isinstance(page_num, int)
+        requested_pages.append(page_num)
+        page = pages.get(page_num)
+        if page is None:
+            raise AssertionError(f"unexpected pageNum {page_num}")
+        if isinstance(page, Exception):
+            raise page
+        if isinstance(page, httpx.Response):
+            return page
+        return _json_response(
+            {
+                "STATUS": "200",
+                "MSG": "ok",
+                "RSP": {
+                    "RSP_CODE": "0000",
+                    "RSP_DESC": "success",
+                    "DATA": _encrypt_wohome_payload(page),
+                },
+            }
+        )
+
+    return WopanClient(
+        COOKIE_HEADER,
+        http_client=httpx.Client(transport=httpx.MockTransport(handler)),
+    )
+
+
+def test_list_files_paginates_more_than_one_hundred_items_across_pages() -> None:
+    requested_pages: list[int] = []
+    client = _paged_list_files_client(
+        {
+            0: {"files": [_file_item(f"f{i:03d}") for i in range(100)]},
+            1: {"files": [_file_item("f100")]},
+        },
+        requested_pages,
+    )
+
+    items = client.list_files("0")
+
+    assert [item.item_id for item in items] == [f"f{i:03d}" for i in range(100)] + ["f100"]
+    assert requested_pages == [0, 1]
+
+
+def test_list_files_probes_next_page_after_exactly_one_hundred_items() -> None:
+    requested_pages: list[int] = []
+    client = _paged_list_files_client(
+        {
+            0: {"files": [_file_item(f"f{i:03d}") for i in range(100)]},
+            1: {"files": []},
+        },
+        requested_pages,
+    )
+
+    items = client.list_files("0")
+
+    assert [item.item_id for item in items] == [f"f{i:03d}" for i in range(100)]
+    assert requested_pages == [0, 1]
+
+
+@pytest.mark.parametrize("item_count", [0, 1, 99])
+def test_list_files_short_page_issues_single_request(item_count: int) -> None:
+    requested_pages: list[int] = []
+    client = _paged_list_files_client(
+        {0: {"files": [_file_item(f"f{i:03d}") for i in range(item_count)]}},
+        requested_pages,
+    )
+
+    items = client.list_files("0")
+
+    assert [item.item_id for item in items] == [f"f{i:03d}" for i in range(item_count)]
+    assert requested_pages == [0]
+
+
+def test_list_files_stops_when_full_page_repeats_previous_page() -> None:
+    requested_pages: list[int] = []
+    repeated_page: dict[str, object] = {"files": [_file_item(f"f{i:03d}") for i in range(100)]}
+    client = _paged_list_files_client({0: repeated_page, 1: repeated_page}, requested_pages)
+
+    items = client.list_files("0")
+
+    assert [item.item_id for item in items] == [f"f{i:03d}" for i in range(100)]
+    assert requested_pages == [0, 1]
+
+
+def test_list_files_collects_short_final_page() -> None:
+    requested_pages: list[int] = []
+    client = _paged_list_files_client(
+        {
+            0: {"files": [_file_item(f"f{i:03d}") for i in range(100)]},
+            1: {"files": [_file_item(f"f{i:03d}") for i in range(100, 150)]},
+        },
+        requested_pages,
+    )
+
+    items = client.list_files("0")
+
+    assert [item.item_id for item in items] == [f"f{i:03d}" for i in range(150)]
+    assert requested_pages == [0, 1]
+
+
+def test_list_files_merges_system_dirs_and_dedupes_across_pages() -> None:
+    requested_pages: list[int] = []
+    system_dir = {"id": "system-1", "name": "图片", "type": "0", "parentDirectoryId": "0"}
+    client = _paged_list_files_client(
+        {
+            0: {
+                "systemDirs": [system_dir],
+                "files": [_file_item(f"f{i:03d}") for i in range(99)],
+            },
+            1: {
+                "systemDirs": [system_dir],
+                "files": [_file_item("f099")],
+            },
+        },
+        requested_pages,
+    )
+
+    items = client.list_files("0")
+
+    assert [item.item_id for item in items] == ["system-1"] + [
+        f"f{i:03d}" for i in range(100)
+    ]
+    assert requested_pages == [0, 1]
+
+
+def test_list_files_counts_unknown_type_items_toward_page_size(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    requested_pages: list[int] = []
+    client = _paged_list_files_client(
+        {
+            0: {
+                "files": [_file_item(f"f{i:03d}") for i in range(99)]
+                + [_file_item("unknown-1", name="weird", item_type="9")]
+            },
+            1: {"files": [_file_item("f099")]},
+        },
+        requested_pages,
+    )
+
+    with caplog.at_level("WARNING", logger="openwopan.wopan.client"):
+        items = client.list_files("0")
+
+    assert [item.item_id for item in items] == [f"f{i:03d}" for i in range(100)]
+    assert requested_pages == [0, 1]
+    assert "wopan.list_files.skip_item_unknown_type" in caplog.text
+    assert "unknown-1" in caplog.text
+
+
+@pytest.mark.parametrize(
+    ("second_page", "expected_error"),
+    [
+        (
+            _json_response(
+                {
+                    "STATUS": "200",
+                    "RSP": {"RSP_CODE": "1001", "RSP_DESC": "login expired", "DATA": ""},
+                }
+            ),
+            WopanAuthenticationError,
+        ),
+        ({"files": "oops"}, WopanResponseError),
+        (httpx.ConnectError("offline"), httpx.HTTPError),
+    ],
+    ids=["login-expired", "malformed", "http-error"],
+)
+def test_list_files_propagates_second_page_failure(
+    second_page: dict[str, object] | httpx.Response | Exception,
+    expected_error: type[Exception],
+) -> None:
+    requested_pages: list[int] = []
+    client = _paged_list_files_client(
+        {
+            0: {"files": [_file_item(f"f{i:03d}") for i in range(100)]},
+            1: second_page,
+        },
+        requested_pages,
+    )
+
+    with pytest.raises(expected_error):
+        client.list_files("0")
+    assert requested_pages == [0, 1]
+
+
 def test_client_requires_token_cookie_for_file_browser_session() -> None:
     with pytest.raises(WopanAuthenticationError, match="WoCloud-Web-Token"):
         WopanClient("foo=bar")
