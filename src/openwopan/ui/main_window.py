@@ -4044,7 +4044,7 @@ class MainWindow(_MainWindowBase):
             len(job.files),
         )
         child_ids: set[str] = set()
-        pending_submissions: list[tuple[str, Path, str]] = []
+        pending_submissions: list[tuple[str, Path, str, str]] = []
         # 登记与提交同处一个批次：引擎在 submit() 内同步发布「等待中/
         # 上传中」，N 个子任务的逐条状态事件必须合并成一次渲染。
         with self.transfer_interface.batch_updates():
@@ -4058,7 +4058,9 @@ class MainWindow(_MainWindowBase):
                     retryable=True,
                 )
                 child_ids.add(task_id)
-                pending_submissions.append((planned.target_dir_id, planned.local_path, task_id))
+                pending_submissions.append(
+                    (planned.target_dir_id, planned.local_path, task_id, planned.name)
+                )
             self._folder_upload_child_ids = child_ids
             self._folder_children_registered = True
             # 引擎事件可能在提交调用内就送达（内联执行/极快上传）：登记期间
@@ -4066,7 +4068,7 @@ class MainWindow(_MainWindowBase):
             self._folder_batch_registering = True
             self._folder_login_stopped = False
             try:
-                for target_dir_id, local_path, task_id in pending_submissions:
+                for target_dir_id, local_path, task_id, upload_name in pending_submissions:
                     if self._folder_login_stopped:
                         self._mark_transfer_failed(
                             "upload", task_id, "登录已过期，请重新登录"
@@ -4078,7 +4080,7 @@ class MainWindow(_MainWindowBase):
                         target_dir_id,
                         local_path,
                         task_id,
-                        upload_name=local_path.name,
+                        upload_name=upload_name,
                     )
             finally:
                 self._folder_batch_registering = False
