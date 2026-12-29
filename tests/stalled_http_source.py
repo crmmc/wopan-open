@@ -103,6 +103,131 @@ class StalledHTTPSource:
         self._thread.join(2)
 
 
+class _StalledRangesServer(ThreadingHTTPServer):
+    daemon_threads = True
+
+    def __init__(
+        self,
+        address: tuple[str, int],
+        *,
+        content: bytes,
+        stall_from: int,
+        partial_bytes: int,
+    ) -> None:
+        super().__init__(address, _StalledRangesHandler)
+        self.content = content
+        self.stall_from = stall_from
+        self.partial_bytes = partial_bytes
+        self.release = threading.Event()
+        self.request_ranges: list[str] = []
+        self._stalled_condition = threading.Condition()
+        self._stalled = 0
+
+    @property
+    def server_address_any(self) -> Any:
+        return self.server_address
+
+    def note_stalled(self) -> None:
+        with self._stalled_condition:
+            self._stalled += 1
+            self._stalled_condition.notify_all()
+
+    def wait_stalled(self, count: int, timeout: float) -> bool:
+        with self._stalled_condition:
+            return self._stalled_condition.wait_for(lambda: self._stalled >= count, timeout)
+
+
+class _StalledRangesHandler(BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+    server: _StalledRangesServer
+
+    def log_message(self, *args: object) -> None:
+        pass
+
+    def _request_range(self) -> tuple[int, int]:
+        range_header = self.headers.get("Range", "")
+        self.server.request_ranges.append(range_header)
+        start_text, _, end_text = range_header.partition("=")[2].partition("-")
+        start = int(start_text) if start_text else 0
+        end = int(end_text) if end_text else len(self.server.content) - 1
+        return start, end
+
+    def do_HEAD(self) -> None:  # noqa: N802 - http.server naming
+        self.send_response(200)
+        self.send_header("Content-Length", str(len(self.server.content)))
+        self.end_headers()
+
+    def do_GET(self) -> None:  # noqa: N802 - http.server naming
+        start, end = self._request_range()
+        self.send_response(206)
+        self.send_header("Content-Range", f"bytes {start}-{end}/{len(self.server.content)}")
+        self.send_header("Content-Length", str(end - start + 1))
+        if start < self.server.stall_from or self.server.release.is_set():
+            self.end_headers()
+            try:
+                self.wfile.write(self.server.content[start : end + 1])
+                self.wfile.flush()
+            except OSError:
+                pass
+            return
+        # The stalled body can never complete on its own: close the connection
+        # once released instead of lingering on keep-alive reads against a
+        # client blocked in recv().
+        self.send_header("Connection", "close")
+        self.end_headers()
+        try:
+            self.wfile.write(self.server.content[start : start + self.server.partial_bytes])
+            self.wfile.flush()
+        except OSError:
+            return
+        self.server.note_stalled()
+        self.server.release.wait(10)
+
+
+class StalledRangesHTTPSource:
+    """Serve early ranges completely and stall every range from ``stall_from`` on.
+
+    Completing the early ranges lets the Range dispatcher grow its worker
+    allowance past one; each stalled range sends ``partial_bytes`` and then
+    holds its connection open until ``release`` is set, so several Range
+    workers block in reads at the same time.
+    """
+
+    def __init__(
+        self,
+        *,
+        content: bytes,
+        stall_from: int,
+        partial_bytes: int,
+    ) -> None:
+        self._server = _StalledRangesServer(
+            ("127.0.0.1", 0),
+            content=content,
+            stall_from=stall_from,
+            partial_bytes=partial_bytes,
+        )
+        self.release = self._server.release
+        self.request_ranges = self._server.request_ranges
+        self._thread = threading.Thread(
+            target=self._server.serve_forever, daemon=True, name="stalled-ranges-http-source"
+        )
+        self._thread.start()
+
+    @property
+    def url(self) -> str:
+        port = self._server.server_address_any[1]
+        return f"http://127.0.0.1:{port}/file.bin"
+
+    def wait_stalled(self, count: int, timeout: float = 5.0) -> bool:
+        return self._server.wait_stalled(count, timeout)
+
+    def close(self) -> None:
+        self.release.set()
+        self._server.shutdown()
+        self._server.server_close()
+        self._thread.join(2)
+
+
 class _StalledUploadServer(ThreadingHTTPServer):
     daemon_threads = True
 

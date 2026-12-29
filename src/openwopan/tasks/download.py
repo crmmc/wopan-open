@@ -159,18 +159,21 @@ class DownloadTaskControl:
         self._cancel_requested = threading.Event()
         self.cleanup_on_cancel = False
         self._response_lock = threading.Lock()
-        self._active_response: httpx.Response | None = None
+        # One in-flight response per Range part: pause/cancel must close all of
+        # them, since a worker blocked in a no-timeout read only wakes up when
+        # its own response is shut down.
+        self._active_responses: dict[int, httpx.Response] = {}
 
     def request_pause(self) -> None:
         """Ask the download task to pause at the next safe point."""
         self._pause_requested.set()
-        self._close_active_response()
+        self._close_active_responses()
 
     def request_cancel(self, *, cleanup: bool = False) -> None:
         """Ask the download task to cancel at the next safe point."""
         self.cleanup_on_cancel = cleanup
         self._cancel_requested.set()
-        self._close_active_response()
+        self._close_active_responses()
 
     def stop_result(self) -> PartResult | None:
         """Return the requested stop result, if any."""
@@ -180,16 +183,19 @@ class DownloadTaskControl:
             return "paused"
         return None
 
-    def set_active_response(self, response: httpx.Response | None) -> None:
-        """Track the active response so pause/cancel can unblock network reads."""
+    def register_response(self, part_index: int, response: httpx.Response) -> None:
+        """Track the in-flight response of ``part_index`` so a stop can unblock it."""
         with self._response_lock:
-            self._active_response = response
+            self._active_responses[part_index] = response
 
-    def _close_active_response(self) -> None:
+    def unregister_response(self, part_index: int, response: httpx.Response) -> None:
+        """Drop only this worker's own registration, never a newer or other part's."""
         with self._response_lock:
-            response = self._active_response
-        if response is None:
-            return
+            if self._active_responses.get(part_index) is response:
+                del self._active_responses[part_index]
+
+    def close_response(self, response: httpx.Response) -> None:
+        """Shut down the response's socket, then close it so a blocked read returns."""
         # Response.close() alone does not wake a worker blocked in socket
         # recv() (the read timeout is None in production), so the thread could
         # linger forever. Shutdown the underlying socket first to unblock it.
@@ -207,6 +213,13 @@ class DownloadTaskControl:
             response.close()
         except RuntimeError:
             LOGGER.debug("download.active_response_close_failed")
+
+    def _close_active_responses(self) -> None:
+        with self._response_lock:
+            responses = list(self._active_responses.values())
+            self._active_responses.clear()
+        for response in responses:
+            self.close_response(response)
 
 
 # -- SQLite schema (resume index only; part byte files stay on the filesystem) --
@@ -1206,13 +1219,26 @@ def _download_range_part(
             with temp_path.open("rb") as existing:
                 while chunk := existing.read(DOWNLOAD_CHUNK_SIZE):
                     md5.update(chunk)
+        registered_response: httpx.Response | None = None
         try:
             with http_client.stream(
                 "GET",
                 url,
                 headers={"Range": f"bytes={part.start + bytes_done}-{part.end}"},
             ) as response:
-                control.set_active_response(response)
+                control.register_response(part.index, response)
+                registered_response = response
+                # A stop whose close snapshot ran before this registration
+                # cannot see the response; close it here instead of blocking
+                # in a read with no timeout.
+                stop_result = control.stop_result()
+                if stop_result is not None:
+                    control.unregister_response(part.index, response)
+                    control.close_response(response)
+                    registered_response = None
+                    return _stop_range_part(
+                        stop_result, store, task_id, part, temp_path, progress_callback
+                    )
                 if response.status_code == 200:
                     store.remove_part_record(task_id, part.index)
                     raise RangeDownloadUnsupported("Range download unsupported")
@@ -1267,7 +1293,8 @@ def _download_range_part(
         except OSError:
             store.remove_part_record(task_id, part.index)
         finally:
-            control.set_active_response(None)
+            if registered_response is not None:
+                control.unregister_response(part.index, registered_response)
 
         if temp_path.exists() and temp_path.stat().st_size == part.expected_size:
             temp_path.replace(final_path)

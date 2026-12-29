@@ -12,7 +12,7 @@ from typing import BinaryIO
 
 import httpx
 import pytest
-from stalled_http_source import StalledHTTPSource
+from stalled_http_source import StalledHTTPSource, StalledRangesHTTPSource
 
 from openwopan.storage.settings import AppSettings
 from openwopan.tasks import download
@@ -445,10 +445,9 @@ class _PauseAfterFirstPart(DownloadTaskControl):
             return "paused"
         return super().stop_result()
 
-    def set_active_response(self, response: httpx.Response | None) -> None:
-        if response is not None:
-            self._range_count += 1
-        super().set_active_response(response)
+    def register_response(self, part_index: int, response: httpx.Response) -> None:
+        self._range_count += 1
+        super().register_response(part_index, response)
 
 
 def _parse_range(value: str | None) -> tuple[int, int]:
@@ -506,7 +505,7 @@ def test_control_stop_result_reports_pause_and_cancel() -> None:
     assert control.cleanup_on_cancel is True
 
 
-def test_control_pause_and_cancel_close_active_response(
+def test_control_pause_and_cancel_close_registered_response(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     control = DownloadTaskControl()
@@ -516,25 +515,92 @@ def test_control_pause_and_cancel_close_active_response(
         def close(self) -> None:
             closed.append(True)
 
-    control.set_active_response(_Response())  # type: ignore[arg-type]
+    control.register_response(0, _Response())  # type: ignore[arg-type]
     control.request_pause()
     assert closed == [True]
 
-    control.set_active_response(None)
-    control.request_cancel()  # no active response: returns early
+    control.request_cancel()  # pause cleared the registry: nothing left to close
     assert closed == [True]
 
 
-def test_control_close_active_response_swallows_runtime_error() -> None:
+def test_control_pause_and_cancel_close_every_registered_response() -> None:
     control = DownloadTaskControl()
-    control.set_active_response(_CloseErrorResponse())  # type: ignore[arg-type]
+    closed: list[int] = []
+
+    class _Response:
+        def __init__(self, index: int) -> None:
+            self.index = index
+
+        def close(self) -> None:
+            closed.append(self.index)
+
+    control.register_response(0, _Response(0))  # type: ignore[arg-type]
+    control.register_response(1, _Response(1))  # type: ignore[arg-type]
+    control.request_pause()
+    assert sorted(closed) == [0, 1]
+
+    control.register_response(2, _Response(2))  # type: ignore[arg-type]
+    control.register_response(3, _Response(3))  # type: ignore[arg-type]
+    control.request_cancel()
+    assert sorted(closed) == [0, 1, 2, 3]
+
+
+def test_control_unregister_response_only_removes_its_own_registration() -> None:
+    control = DownloadTaskControl()
+    closed: list[str] = []
+
+    class _Response:
+        def __init__(self, name: str) -> None:
+            self.name = name
+
+        def close(self) -> None:
+            closed.append(self.name)
+
+    first = _Response("first")
+    second = _Response("second")
+    control.register_response(0, first)  # type: ignore[arg-type]
+    control.register_response(1, second)  # type: ignore[arg-type]
+    control.unregister_response(0, first)  # type: ignore[arg-type]
+    control.unregister_response(0, second)  # type: ignore[arg-type]
+    control.request_pause()
+    assert closed == ["second"]
+
+    old = _Response("old")
+    new = _Response("new")
+    control.register_response(2, old)  # type: ignore[arg-type]
+    control.register_response(2, new)  # type: ignore[arg-type]
+    control.unregister_response(2, old)  # type: ignore[arg-type]
+    control.request_cancel()
+    assert closed == ["second", "new"]
+
+
+def test_control_close_response_swallows_runtime_error() -> None:
+    control = DownloadTaskControl()
+    control.register_response(0, _CloseErrorResponse())  # type: ignore[arg-type]
 
     control.request_pause()  # must not raise
 
     assert control.stop_result() == "paused"
 
 
-def test_control_close_active_response_shuts_down_network_socket_first() -> None:
+def test_control_close_response_continues_after_runtime_error() -> None:
+    control = DownloadTaskControl()
+    closed: list[str] = []
+
+    class _GoodResponse:
+        def close(self) -> None:
+            closed.append("good")
+
+    control.register_response(0, _CloseErrorResponse())  # type: ignore[arg-type]
+    control.register_response(1, _GoodResponse())  # type: ignore[arg-type]
+
+    control.request_pause()
+
+    assert closed == ["good"]
+    assert control.stop_result() == "paused"
+
+
+def test_control_close_response_shuts_down_network_socket_first() -> None:
     control = DownloadTaskControl()
     events: list[tuple[str, object]] = []
 
@@ -552,13 +618,13 @@ def test_control_close_active_response_shuts_down_network_socket_first() -> None
         def close(self) -> None:
             events.append(("close", None))
 
-    control.set_active_response(_Response())  # type: ignore[arg-type]
+    control.register_response(0, _Response())  # type: ignore[arg-type]
     control.request_pause()
 
     assert events == [("shutdown", socket.SHUT_RDWR), ("close", None)]
 
 
-def test_control_close_active_response_tolerates_missing_or_closed_socket() -> None:
+def test_control_close_response_tolerates_missing_or_closed_socket() -> None:
     closed_sock = socket.socket()
     closed_sock.close()
 
@@ -579,11 +645,11 @@ def test_control_close_active_response_tolerates_missing_or_closed_socket() -> N
             pass
 
     control = DownloadTaskControl()
-    control.set_active_response(_ClosedSocketResponse())  # type: ignore[arg-type]
+    control.register_response(0, _ClosedSocketResponse())  # type: ignore[arg-type]
     control.request_pause()  # closed socket: must not raise
     assert control.stop_result() == "paused"
 
-    control.set_active_response(_NoExtensionResponse())  # type: ignore[arg-type]
+    control.register_response(1, _NoExtensionResponse())  # type: ignore[arg-type]
     control.request_cancel()  # no network_stream: falls back to response.close()
     assert control.stop_result() == "cancelled"
 
@@ -593,10 +659,9 @@ class _TrackingControl(DownloadTaskControl):
         super().__init__()
         self.response_active = threading.Event()
 
-    def set_active_response(self, response: httpx.Response | None) -> None:
-        super().set_active_response(response)
-        if response is not None:
-            self.response_active.set()
+    def register_response(self, part_index: int, response: httpx.Response) -> None:
+        super().register_response(part_index, response)
+        self.response_active.set()
 
 
 @pytest.mark.parametrize(
@@ -678,6 +743,147 @@ def test_stalled_source_stop_unblocks_worker_without_read_timeout(
     else:
         assert state.parts == []
         assert not partial.exists()
+
+
+_MULTI_STALL_PART_SIZE = 1024 * 1024
+_MULTI_STALL_QUICK_PARTS = 3
+_MULTI_STALL_BLOCKED_PARTS = 4
+
+
+def _multi_stall_settings() -> AppSettings:
+    return AppSettings(
+        max_download_threads=4,
+        download_part_mode="fixed",
+        download_part_size_mb=4,
+        retry_max_attempts=0,
+    )
+
+
+@pytest.mark.parametrize(
+    ("action", "expected_status"),
+    [("pause", "已暂停"), ("cancel", "已取消")],
+)
+def test_multi_part_stall_stop_closes_all_in_flight_responses(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    action: str,
+    expected_status: str,
+) -> None:
+    """CR-02: pause/cancel must wake every blocked Range worker, not just one."""
+    monkeypatch.setattr(download, "BYTES_PER_MB", _MULTI_STALL_PART_SIZE // 4)
+    total_parts = _MULTI_STALL_QUICK_PARTS + _MULTI_STALL_BLOCKED_PARTS
+    total_size = _MULTI_STALL_PART_SIZE * total_parts
+    content = (bytes(range(256)) * (total_size // 256 + 1))[:total_size]
+    partial_bytes = download.DOWNLOAD_CHUNK_SIZE
+    source = StalledRangesHTTPSource(
+        content=content,
+        stall_from=_MULTI_STALL_PART_SIZE * _MULTI_STALL_QUICK_PARTS,
+        partial_bytes=partial_bytes,
+    )
+    client = httpx.Client(
+        timeout=httpx.Timeout(connect=5.0, read=None, write=5.0, pool=5.0),
+        trust_env=False,
+    )
+    store = DownloadTaskStore(tmp_path / "store")
+    local_path = tmp_path / "out.bin"
+    control = DownloadTaskControl()
+    results: list[object] = []
+    blocked_indexes = range(_MULTI_STALL_QUICK_PARTS, total_parts)
+
+    def run() -> None:
+        try:
+            results.append(
+                download_url(
+                    client,
+                    source.url,
+                    local_path,
+                    settings=_multi_stall_settings(),
+                    store=store,
+                    task_id="multi-stall",
+                    file_name="out.bin",
+                    control=control,
+                )
+            )
+        except DownloadError as exc:
+            results.append(exc)
+
+    thread = threading.Thread(target=run, daemon=True)
+    thread.start()
+    try:
+        assert source.wait_stalled(_MULTI_STALL_BLOCKED_PARTS)
+        partial_paths = [
+            store.part_downloading_path("multi-stall", index) for index in blocked_indexes
+        ]
+        deadline = time.monotonic() + 5
+        while time.monotonic() < deadline and not all(
+            path.exists() and path.stat().st_size >= partial_bytes for path in partial_paths
+        ):
+            time.sleep(0.005)
+        assert all(
+            path.exists() and path.stat().st_size == partial_bytes for path in partial_paths
+        )
+
+        started = time.monotonic()
+        if action == "pause":
+            control.request_pause()
+        else:
+            control.request_cancel()
+        thread.join(1.0)
+        elapsed = time.monotonic() - started
+        assert not thread.is_alive()
+        assert elapsed < 1.0
+
+        result = results[0]
+        assert result.status == expected_status  # type: ignore[attr-defined]
+        state = store.load("multi-stall")
+        assert state is not None and state.status == expected_status
+        assert not local_path.exists()
+        if action == "pause":
+            assert len(state.parts) == total_parts
+            blocked_sizes = [
+                part.actual_size for part in state.parts if part.index in blocked_indexes
+            ]
+            assert blocked_sizes == [partial_bytes] * _MULTI_STALL_BLOCKED_PARTS
+            source.release.set()
+            resumed = download_url(
+                client,
+                source.url,
+                local_path,
+                settings=_multi_stall_settings(),
+                store=store,
+                task_id="multi-stall",
+                file_name="out.bin",
+            )
+            assert resumed.status == "已完成"
+            assert local_path.read_bytes() == content
+            suffix_ranges = {
+                f"bytes={index * _MULTI_STALL_PART_SIZE + partial_bytes}-"
+                f"{index * _MULTI_STALL_PART_SIZE + _MULTI_STALL_PART_SIZE - 1}"
+                for index in blocked_indexes
+            }
+            assert suffix_ranges <= set(source.request_ranges)
+        else:
+            assert state.parts == []
+            assert not any(
+                store.part_downloading_path("multi-stall", index).exists()
+                for index in blocked_indexes
+            )
+            source.release.set()
+            retried = download_url(
+                client,
+                source.url,
+                local_path,
+                settings=_multi_stall_settings(),
+                store=store,
+                task_id="multi-stall",
+                file_name="out.bin",
+            )
+            assert retried.status == "已完成"
+            assert local_path.read_bytes() == content
+    finally:
+        source.close()
+        client.close()
+        thread.join(2.0)
 
 
 # -- DownloadTaskStore -------------------------------------------------------
@@ -1064,7 +1270,7 @@ def test_download_stop_during_range_transfer(
     monkeypatch.setattr(download, "BYTES_PER_MB", 4)
     store = DownloadTaskStore(tmp_path / "store")
     statuses: list[str] = []
-    # 3 次轮询：外层批次前 1 次、分片尝试开始 1 次、首个 chunk 读取时 1 次
+    # 3 次轮询：外层批次前 1 次、分片尝试开始 1 次、登记响应后 1 次
     control = _StopAfterChunks(result, 3, cleanup=cleanup)
 
     download_result = download_url(
@@ -1145,6 +1351,50 @@ def test_stop_during_stream_read_is_not_reported_as_failure(
     state = store.load("t1")
     assert result.status == stop
     assert statuses[-1] == stop
+    assert state is not None and state.status == stop
+    assert not (tmp_path / "out.bin").exists()
+
+
+@pytest.mark.parametrize("stop", ["已暂停", "已取消"])
+def test_stop_requested_before_registration_closes_the_new_response(
+    tmp_path: Path, stop: str
+) -> None:
+    """A stop whose close snapshot ran before registration still unblocks the worker."""
+    control = DownloadTaskControl()
+    store = DownloadTaskStore(tmp_path / "store")
+    closed: list[bool] = []
+    iterated = threading.Event()
+
+    class _NeverReadStream(httpx.SyncByteStream):
+        def __iter__(self):
+            iterated.set()
+            yield CONTENT
+
+        def close(self) -> None:
+            closed.append(True)
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.method == "HEAD":
+            return httpx.Response(200, headers={"Content-Length": str(len(CONTENT))})
+        # The stop lands after the stream opened but before the worker registers
+        # the response, so the control's close snapshot cannot see it.
+        if stop == "已暂停":
+            control.request_pause()
+        else:
+            control.request_cancel()
+        start, end = _parse_range(request.headers["Range"])
+        return httpx.Response(
+            206,
+            headers={"Content-Range": f"bytes {start}-{end}/{len(CONTENT)}"},
+            stream=_NeverReadStream(),
+        )
+
+    result = _run_ranges(tmp_path, handler, control=control)
+
+    assert result.status == stop
+    assert closed == [True]
+    assert not iterated.is_set()
+    state = store.load("t1")
     assert state is not None and state.status == stop
     assert not (tmp_path / "out.bin").exists()
 
