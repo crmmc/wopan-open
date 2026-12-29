@@ -416,47 +416,64 @@ class WopanClient:
         return data
 
     def list_files(self, parent_id: str) -> list[WopanItem]:
-        """List files and folders under a parent directory."""
+        """List files and folders under a parent directory, paging until exhausted."""
         if not parent_id:
             raise ValueError("parent_id must not be empty")
 
         LOGGER.info("wopan.list_files.start parent_id=%s", parent_id)
-        data = self._dispatch_wohome(
-            "QueryAllFiles",
-            {
-                "spaceType": PERSONAL_SPACE_TYPE,
-                "parentDirectoryId": parent_id,
-                "pageNum": 0,
-                "pageSize": DEFAULT_PAGE_SIZE,
-                "sortRule": DEFAULT_SORT_RULE,
-                "clientId": CLIENT_ID,
-            },
-        )
         items: list[WopanItem] = []
+        seen_ids: set[str] = set()
         skipped_count = 0
-        for field_name in ("systemDirs", "files"):
-            raw_items = data.get(field_name, [])
-            if raw_items is None:
-                continue
-            if not isinstance(raw_items, list):
-                raise WopanResponseError(f"QueryAllFiles {field_name} is not a list")
-            for raw_item in raw_items:
-                if not isinstance(raw_item, dict):
-                    raise WopanResponseError("QueryAllFiles item is not an object")
-                if _read_wopan_item_type(raw_item) not in ("0", "1"):
-                    skipped_count += 1
-                    _log_skipped_unknown_type_item(
-                        raw_item,
-                        parent_id=parent_id,
-                        field_name=field_name,
-                    )
+        page_num = 0
+        while True:
+            data = self._dispatch_wohome(
+                "QueryAllFiles",
+                {
+                    "spaceType": PERSONAL_SPACE_TYPE,
+                    "parentDirectoryId": parent_id,
+                    "pageNum": page_num,
+                    "pageSize": DEFAULT_PAGE_SIZE,
+                    "sortRule": DEFAULT_SORT_RULE,
+                    "clientId": CLIENT_ID,
+                },
+            )
+            raw_count = 0
+            new_count = 0
+            for field_name in ("systemDirs", "files"):
+                raw_items = data.get(field_name, [])
+                if raw_items is None:
                     continue
-                items.append(_read_wopan_item(raw_item, fallback_parent_id=parent_id))
+                if not isinstance(raw_items, list):
+                    raise WopanResponseError(f"QueryAllFiles {field_name} is not a list")
+                raw_count += len(raw_items)
+                for raw_item in raw_items:
+                    if not isinstance(raw_item, dict):
+                        raise WopanResponseError("QueryAllFiles item is not an object")
+                    if _read_wopan_item_type(raw_item) not in ("0", "1"):
+                        skipped_count += 1
+                        _log_skipped_unknown_type_item(
+                            raw_item,
+                            parent_id=parent_id,
+                            field_name=field_name,
+                        )
+                        continue
+                    item = _read_wopan_item(raw_item, fallback_parent_id=parent_id)
+                    if item.item_id in seen_ids:
+                        continue
+                    seen_ids.add(item.item_id)
+                    items.append(item)
+                    new_count += 1
+            # Stop on a short/empty page, or on a full page whose items were all
+            # already collected (the server may ignore pageNum and echo a page).
+            if raw_count < DEFAULT_PAGE_SIZE or new_count == 0:
+                break
+            page_num += 1
         LOGGER.info(
-            "wopan.list_files.success parent_id=%s item_count=%s skipped_count=%s",
+            "wopan.list_files.success parent_id=%s item_count=%s skipped_count=%s page_count=%s",
             parent_id,
             len(items),
             skipped_count,
+            page_num + 1,
         )
         return items
 
