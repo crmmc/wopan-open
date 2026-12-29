@@ -973,6 +973,7 @@ def _download_with_ranges(
     allowed_workers = 1
     rate_limit_count = 0
     url_refresh_count = 0
+    url_generation = 0
     records_by_index = {record.index: record for record in state.parts}
     part_progress = {
         part.index: (
@@ -997,7 +998,7 @@ def _download_with_ranges(
             _emit_progress(callbacks, total_done, total_size)
 
     executor = ThreadPoolExecutor(max_workers=max_workers)
-    in_flight: dict[Future[PartResult], DownloadPart] = {}
+    in_flight: dict[Future[PartResult], tuple[DownloadPart, int]] = {}
     stop_result: PartResult | None = None
     failure: tuple[str, str] | None = None
 
@@ -1015,7 +1016,7 @@ def _download_with_ranges(
                 control,
                 report_part_progress,
             )
-        ] = part
+        ] = (part, url_generation)
 
     try:
         # In-flight set instead of per-batch barriers: a slow part no longer
@@ -1033,16 +1034,16 @@ def _download_with_ranges(
                 break
             _emit_connections(callbacks, len(in_flight), max_workers)
             done, _ = wait(in_flight, return_when=FIRST_COMPLETED)
-            results: list[tuple[DownloadPart, PartResult]] = []
+            results: list[tuple[DownloadPart, int, PartResult]] = []
             for future in done:
-                part = in_flight.pop(future)
-                results.append((part, future.result()))
+                part, submitted_generation = in_flight.pop(future)
+                results.append((part, submitted_generation, future.result()))
             _emit_connections(callbacks, len(in_flight), max_workers)
             if stop_result is not None or failure is not None:
                 # Drain remaining workers without dispatching new requests.
                 continue
 
-            for part, result in results:
+            for part, submitted_generation, result in results:
                 if result in ("paused", "cancelled"):
                     stop_result = result
                     break
@@ -1068,11 +1069,18 @@ def _download_with_ranges(
                     time.sleep(RATE_LIMIT_BACKOFF_SECONDS)
                     continue
                 if result == "url_expired":
-                    url_refresh_count += 1
-                    if refresh_url is None or url_refresh_count > MAX_URL_REFRESHES:
+                    # A result from a superseded URL generation belongs to an
+                    # already-refreshed wave: requeue it on the current URL
+                    # without another refresh or count increment.
+                    if submitted_generation < url_generation:
+                        pending.append(part)
+                        continue
+                    if refresh_url is None or url_refresh_count + 1 > MAX_URL_REFRESHES:
                         failure = ("下载链接已过期或刷新失败", "下载链接已过期或刷新失败")
                         break
+                    url_refresh_count += 1
                     current_url = refresh_url()
+                    url_generation += 1
                     allowed_workers = max(1, allowed_workers - 1)
                     pending.append(part)
                     continue

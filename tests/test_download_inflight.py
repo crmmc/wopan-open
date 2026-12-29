@@ -297,3 +297,297 @@ def test_range_unsupported_joins_inflight_workers_before_failing(
     assert state.parts == []
     assert not local_path.exists()
     assert not store.task_temp_dir("t1").exists()
+
+
+# -- CR-10: URL refresh waves -----------------------------------------------
+
+
+def test_url_refresh_wave_8_concurrent_parts_refreshes_once(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """AC1: eight parts expiring in the same wave trigger exactly one refresh."""
+    monkeypatch.setattr(download, "BYTES_PER_MB", BYTES_PER_MB)
+    content = bytes(range(256)) * 2  # 32 parts
+    store = DownloadTaskStore(tmp_path / "store")
+    local_path = tmp_path / "out.bin"
+    expired_url = "https://download.example.test/expired"
+    fresh_url = "https://download.example.test/fresh"
+    ramp_requests = 7
+    expired_gate = threading.Barrier(8)
+    expired_ranges: set[str] = set()
+    fresh_ranges: set[str] = set()
+    old_url_gets = 0
+    refresh_calls = 0
+    lock = threading.Lock()
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal old_url_gets
+        if request.method == "HEAD":
+            return httpx.Response(200, headers={"Content-Length": str(len(content))})
+        range_header = request.headers["Range"]
+        if str(request.url) != expired_url:
+            with lock:
+                fresh_ranges.add(range_header)
+            return _part_response(content, request)
+        with lock:
+            old_url_gets += 1
+            request_number = old_url_gets
+        if request_number <= ramp_requests:
+            return _part_response(content, request)
+        try:
+            expired_gate.wait(timeout=10)
+        except threading.BrokenBarrierError:
+            pass
+        with lock:
+            expired_ranges.add(range_header)
+        return httpx.Response(403)
+
+    def refresh_url() -> str:
+        nonlocal refresh_calls
+        refresh_calls += 1
+        return fresh_url
+
+    result = _download(
+        handler,
+        local_path,
+        store,
+        url=expired_url,
+        refresh_url=refresh_url,
+        max_threads=8,
+    )
+
+    assert result.status == "已完成"
+    assert local_path.read_bytes() == content
+    assert refresh_calls == 1
+    assert old_url_gets == ramp_requests + 8
+    assert len(expired_ranges) == 8
+    assert expired_ranges <= fresh_ranges
+
+
+def test_url_refresh_persistent_waves_exhaust_budget(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """AC2: each concurrent wave costs one refresh; the fourth wave fails."""
+    monkeypatch.setattr(download, "BYTES_PER_MB", BYTES_PER_MB)
+    content = _content(3)
+    store = DownloadTaskStore(tmp_path / "store")
+    local_path = tmp_path / "out.bin"
+    initial_url = "https://download.example.test/initial"
+    urls_with_403: set[str] = set()
+    refresh_calls = 0
+    lock = threading.Lock()
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.method == "HEAD":
+            return httpx.Response(200, headers={"Content-Length": str(len(content))})
+        if request.headers["Range"] == "bytes=0-15":
+            return _part_response(content, request)
+        with lock:
+            urls_with_403.add(str(request.url))
+        return httpx.Response(403)
+
+    def refresh_url() -> str:
+        nonlocal refresh_calls
+        refresh_calls += 1
+        return f"https://download.example.test/fresh-{refresh_calls}"
+
+    with pytest.raises(DownloadError, match="下载链接已过期或刷新失败"):
+        _download(
+            handler,
+            local_path,
+            store,
+            url=initial_url,
+            refresh_url=refresh_url,
+            max_threads=2,
+        )
+
+    assert refresh_calls == 3
+    assert urls_with_403 == {
+        initial_url,
+        "https://download.example.test/fresh-1",
+        "https://download.example.test/fresh-2",
+        "https://download.example.test/fresh-3",
+    }
+    state = store.load("t1")
+    assert state is not None and state.status == "失败"
+    assert state.error == "下载链接已过期或刷新失败"
+
+
+def test_url_refresh_late_old_generation_expiry_does_not_refresh_again(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """D1: a slow 403 for a superseded URL requeues without another refresh."""
+    monkeypatch.setattr(download, "BYTES_PER_MB", BYTES_PER_MB)
+    content = _content(3)
+    store = DownloadTaskStore(tmp_path / "store")
+    local_path = tmp_path / "out.bin"
+    expired_url = "https://download.example.test/expired"
+    fresh_url = "https://download.example.test/fresh"
+    refreshed = threading.Event()
+    fast_range = "bytes=16-31"
+    slow_range = "bytes=32-47"
+    responses: list[tuple[str, str]] = []
+    refresh_calls = 0
+    lock = threading.Lock()
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.method == "HEAD":
+            return httpx.Response(200, headers={"Content-Length": str(len(content))})
+        range_header = request.headers["Range"]
+        url = str(request.url)
+        with lock:
+            responses.append((url, range_header))
+        if url == expired_url and range_header == fast_range:
+            return httpx.Response(403)
+        if url == expired_url and range_header == slow_range:
+            assert refreshed.wait(10)
+            return httpx.Response(403)
+        return _part_response(content, request)
+
+    def refresh_url() -> str:
+        nonlocal refresh_calls
+        refresh_calls += 1
+        refreshed.set()
+        return fresh_url
+
+    result = _download(
+        handler,
+        local_path,
+        store,
+        url=expired_url,
+        refresh_url=refresh_url,
+        max_threads=2,
+    )
+
+    assert result.status == "已完成"
+    assert local_path.read_bytes() == content
+    assert refresh_calls == 1
+    assert (expired_url, fast_range) in responses
+    assert (expired_url, slow_range) in responses
+    assert (fresh_url, fast_range) in responses
+    assert (fresh_url, slow_range) in responses
+
+
+def test_url_refresh_count_resets_after_ok(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """R3: a successful part restores the full MAX_URL_REFRESHES budget."""
+    monkeypatch.setattr(download, "BYTES_PER_MB", BYTES_PER_MB)
+    content = _content(2)
+    store = DownloadTaskStore(tmp_path / "store")
+    local_path = tmp_path / "out.bin"
+    initial_url = "https://download.example.test/initial"
+    responses: list[tuple[str, int]] = []
+    refresh_calls = 0
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.method == "HEAD":
+            return httpx.Response(200, headers={"Content-Length": str(len(content))})
+        attempt = len(responses) + 1
+        url = str(request.url)
+        if attempt in (1, 2, 3, 5, 6, 7):
+            responses.append((url, 403))
+            return httpx.Response(403)
+        responses.append((url, 206))
+        return _part_response(content, request)
+
+    def refresh_url() -> str:
+        nonlocal refresh_calls
+        refresh_calls += 1
+        return f"https://download.example.test/fresh-{refresh_calls}"
+
+    result = _download(
+        handler,
+        local_path,
+        store,
+        url=initial_url,
+        refresh_url=refresh_url,
+        max_threads=1,
+    )
+
+    assert result.status == "已完成"
+    assert local_path.read_bytes() == content
+    assert refresh_calls == 6
+    fresh = "https://download.example.test/fresh-{}"
+    assert responses == [
+        (initial_url, 403),
+        (fresh.format(1), 403),
+        (fresh.format(2), 403),
+        (fresh.format(3), 206),
+        (fresh.format(3), 403),
+        (fresh.format(4), 403),
+        (fresh.format(5), 403),
+        (fresh.format(6), 206),
+    ]
+
+
+def test_url_refresh_single_part_uses_exact_budget_then_succeeds(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """AC3: MAX_URL_REFRESHES refreshes are allowed; the next attempt succeeds."""
+    monkeypatch.setattr(download, "BYTES_PER_MB", BYTES_PER_MB)
+    content = _content(1)
+    store = DownloadTaskStore(tmp_path / "store")
+    local_path = tmp_path / "out.bin"
+    initial_url = "https://download.example.test/initial"
+    attempts: list[str] = []
+    refresh_calls = 0
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.method == "HEAD":
+            return httpx.Response(200, headers={"Content-Length": str(len(content))})
+        attempts.append(str(request.url))
+        if len(attempts) <= 3:
+            return httpx.Response(403)
+        return _part_response(content, request)
+
+    def refresh_url() -> str:
+        nonlocal refresh_calls
+        refresh_calls += 1
+        return f"https://download.example.test/fresh-{refresh_calls}"
+
+    result = _download(
+        handler,
+        local_path,
+        store,
+        url=initial_url,
+        refresh_url=refresh_url,
+        max_threads=1,
+    )
+
+    assert result.status == "已完成"
+    assert local_path.read_bytes() == content
+    assert refresh_calls == 3
+    assert attempts == [
+        initial_url,
+        "https://download.example.test/fresh-1",
+        "https://download.example.test/fresh-2",
+        "https://download.example.test/fresh-3",
+    ]
+
+
+def test_download_without_url_expiry_never_refreshes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """AC4: a normal download never invokes the URL refresh callback."""
+    monkeypatch.setattr(download, "BYTES_PER_MB", BYTES_PER_MB)
+    content = _content(4)
+    store = DownloadTaskStore(tmp_path / "store")
+    local_path = tmp_path / "out.bin"
+    refresh_calls = 0
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.method == "HEAD":
+            return httpx.Response(200, headers={"Content-Length": str(len(content))})
+        return _part_response(content, request)
+
+    def refresh_url() -> str:
+        nonlocal refresh_calls
+        refresh_calls += 1
+        return TEST_URL
+
+    result = _download(handler, local_path, store, refresh_url=refresh_url, max_threads=4)
+
+    assert result.status == "已完成"
+    assert local_path.read_bytes() == content
+    assert refresh_calls == 0
