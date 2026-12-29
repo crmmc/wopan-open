@@ -101,6 +101,11 @@ class TransferRecordCollection:
         index = self._positions.get((task_id, account_id))
         return self.records[index] if index is not None else None
 
+    def rekey(self, record: TransferRecord, task_id: str) -> None:
+        """Change one row's task id in place and rebuild the identity index."""
+        record.task_id = task_id
+        self._reindex()
+
     def remove(self, task_ids: set[str], account_id: str | None) -> None:
         """Filter the backing list in place and rebuild the identity index."""
 

@@ -11,6 +11,7 @@ from test_main_window_workers import WorkerFileBrowser
 
 from openwopan.app.file_browser import FileBrowserError
 from openwopan.tasks.transfer_record import TransferRecord
+from openwopan.tasks.upload_types import UploadTaskSpec
 from openwopan.ui.main_window import MainWindow
 from openwopan.wopan.client import ROOT_DIRECTORY_ID
 
@@ -230,3 +231,68 @@ def test_retry_upload_task_without_engine_reports_failure(
     assert record.generation == 1
     assert window.status_message() == "重试上传失败：缺少上传任务信息，请重新选择文件上传"
     assert calls == [("warning", "重试上传", "缺少上传任务信息，请重新选择文件上传")]
+
+
+def test_rekey_upload_record_missing_returns_false(qapp: QApplication) -> None:
+    window = MainWindow(WorkerFileBrowser())
+
+    assert window.transfer_interface.rekey_upload_record("missing", "new") is False
+    assert window.transfer_interface.upload_records == []
+
+
+def test_sync_upload_row_from_engine_ignores_missing_snapshot(
+    qapp: QApplication, tmp_path: Path
+) -> None:
+    browser = WorkerFileBrowser()
+    window = MainWindow(browser)
+    record = _add_row(window, "upload-1", status="等待中")
+
+    window._sync_upload_row_from_engine("missing")
+    browser._upload_engine.recover(
+        [
+            UploadTaskSpec(
+                task_id="other-task",
+                parent_id=ROOT_DIRECTORY_ID,
+                local_path=tmp_path / "other.bin",
+                upload_name="other.bin",
+                upload_task_id="other-task",
+            )
+        ]
+    )
+    window._sync_upload_row_from_engine("missing")
+
+    assert record.status == "等待中"
+    assert window.transfer_interface.upload_records == [record]
+
+
+def test_resume_engine_task_without_resume_callable_submits(
+    qapp: QApplication, tmp_path: Path
+) -> None:
+    class NoResumeBrowser(WorkerFileBrowser):
+        resume_upload = None
+
+        def __init__(self) -> None:
+            super().__init__()
+            self.submitted: list[tuple[object, object, object, object]] = []
+
+        def submit_upload(
+            self,
+            parent_id: str,
+            local_path: Path,
+            upload_name: str | None = None,
+            *,
+            task_id: str | None = None,
+        ) -> str:
+            self.submitted.append((parent_id, local_path, upload_name, task_id))
+            return task_id or "generated"
+
+    browser = NoResumeBrowser()
+    window = MainWindow(browser)
+    local = tmp_path / "a.bin"
+
+    result = window._resume_engine_task(
+        "upload-1", ROOT_DIRECTORY_ID, local, upload_name="a.bin"
+    )
+
+    assert result is True
+    assert browser.submitted == [(ROOT_DIRECTORY_ID, local, "a.bin", "upload-1")]

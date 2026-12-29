@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import logging
+import time
 from collections.abc import Callable
 from typing import Protocol, cast
 
@@ -8,10 +9,19 @@ from PySide6.QtCore import QObject, QThread, QTimer, Signal
 
 from openwopan.app.bootstrap import AppDependencies
 from openwopan.app.file_browser import FileBrowserBackend
+from openwopan.app.shutdown import SHUTDOWN_TIMEOUT_MS
 from openwopan.auth.session import AuthSession
 from openwopan.auth.web_login import RestoredWebLogin, WebLoginError, WebLoginResult
 
 LOGGER = logging.getLogger(__name__)
+# Detached running threads (and their workers) stay alive here until finished;
+# destroying a running QThread aborts the process.
+_THREAD_KEEP_ALIVE: set[tuple[QThread, object]] = set()
+
+# Startup restore needs both the last account id and its cookie; overwriting the
+# id with this sentinel keeps a logged-out account from being restored when the
+# credential store refuses to delete entries.
+_LOGGED_OUT_SENTINEL = "__logged_out__"
 
 
 class CookieHeaderSignal(Protocol):
@@ -159,6 +169,8 @@ class ApplicationController(QObject):
         self._login_worker: ControllerOperationWorker | None = None
         self._session_generation = 0
         self._accepting = True
+        self._shutdown_deadline = 0.0
+        self._released_threads: list[tuple[QThread, ControllerOperationWorker | None]] = []
         self._main_window.login_required.connect(self.prompt_login)
         self._main_window.logout_requested.connect(self.logout)
         self._main_window.close_started.connect(self.stop_accepting)
@@ -169,7 +181,74 @@ class ApplicationController(QObject):
             return
         self._accepting = False
         self._session_generation += 1
+        self._shutdown_deadline = time.monotonic() + SHUTDOWN_TIMEOUT_MS / 1000.0
+        self._shutdown_session_network()
+        if self._detach_running_thread(self._restore_thread, self._restore_worker):
+            self._restore_thread = None
+            self._restore_worker = None
+        if self._detach_running_thread(self._login_thread, self._login_worker):
+            self._login_thread = None
+            self._login_worker = None
         LOGGER.info("controller.stop_accepting")
+
+    def _shutdown_session_network(self) -> None:
+        registry = self._dependencies.session_socket_registry
+        if registry is None:
+            return
+        try:
+            registry.shutdown_all()
+        except Exception:  # noqa: BLE001 - best effort wakeup, close must proceed
+            LOGGER.debug("controller.shutdown.network_close_failed")
+
+    def _detach_running_thread(
+        self, thread: QThread | None, worker: ControllerOperationWorker | None
+    ) -> bool:
+        """Give up ownership of a running thread before the controller dies."""
+        if thread is None or not thread.isRunning():
+            return False
+        thread.setParent(None)
+        keep = (thread, worker)
+        _THREAD_KEEP_ALIVE.add(keep)
+        thread.finished.connect(lambda keep=keep: _THREAD_KEEP_ALIVE.discard(keep))
+        thread.quit()
+        self._released_threads.append((thread, worker))
+        return True
+
+    def wait_for_workers(self, timeout_ms: int | None = None) -> bool:
+        """Wait (bounded) for detached controller threads before process exit."""
+        if self._accepting:
+            self.stop_accepting()
+        deadline = (
+            self._shutdown_deadline
+            if timeout_ms is None
+            else time.monotonic() + timeout_ms / 1000.0
+        )
+        timed_out = False
+        for released in list(self._released_threads):
+            thread, _worker = released
+            if not self._thread_is_running(thread):
+                self._released_threads.remove(released)
+                _THREAD_KEEP_ALIVE.discard(released)
+                continue
+            remaining_ms = max(1, int((deadline - time.monotonic()) * 1000))
+            if thread.wait(remaining_ms):
+                self._released_threads.remove(released)
+                _THREAD_KEEP_ALIVE.discard(released)
+                continue
+            timed_out = True
+        if timed_out:
+            LOGGER.warning(
+                "controller.shutdown.worker_timeout timeout_ms=%s",
+                SHUTDOWN_TIMEOUT_MS if timeout_ms is None else timeout_ms,
+            )
+        return not self._released_threads
+
+    @staticmethod
+    def _thread_is_running(thread: QThread) -> bool:
+        try:
+            return thread.isRunning()
+        except RuntimeError:
+            return False
 
     def start(self) -> None:
         """Start the app by restoring a persisted login or opening the login window."""
@@ -215,6 +294,7 @@ class ApplicationController(QObject):
             file_browser = self._dependencies.file_browser_factory(
                 restored_login.cookie_header,
                 self._dependencies.settings,
+                restored_login.session.account_id,
             )
         except Exception:
             return "file_browser_failed", None, None
@@ -321,6 +401,7 @@ class ApplicationController(QObject):
             file_browser = self._dependencies.file_browser_factory(
                 cookie_header,
                 self._dependencies.settings,
+                session.account_id,
             )
             return session, file_browser, login_result
 
@@ -418,6 +499,23 @@ class ApplicationController(QObject):
         self._login_worker = None
         self._login_thread = None
 
+    def _cleanup_credential(self, label: str, action: Callable[[], None]) -> bool:
+        """Run one credential cleanup with at most one retry; never raise to callers."""
+        for attempt in (1, 2):
+            try:
+                action()
+            except Exception:
+                # Fixed fields only: store error text may carry cookie contents.
+                # nosemgrep: python-logger-credential-disclosure
+                LOGGER.warning(
+                    "controller.logout.credential_cleanup_failed item=%s attempt=%s",
+                    label,
+                    attempt,
+                )
+                continue
+            return True
+        return False
+
     def logout(self) -> None:
         """Clear the current session and the browser login state, then return to login.
 
@@ -447,11 +545,26 @@ class ApplicationController(QObject):
 
         self._main_window.detach_file_browser()
         if session is not None:
-            try:
-                self._dependencies.credential_store.delete_session_cookie(session.account_id)
-                self._dependencies.credential_store.delete_last_account_id()
-            except Exception:
-                LOGGER.warning("controller.logout.credential_cleanup_failed")
+            credential_store = self._dependencies.credential_store
+            cookie_cleared = self._cleanup_credential(
+                "cookie",
+                lambda: credential_store.delete_session_cookie(session.account_id),
+            )
+            last_account_cleared = self._cleanup_credential(
+                "last_account", credential_store.delete_last_account_id
+            )
+            # Restore needs both the id and its cookie, so either deletion is
+            # enough. If both stores fail, neutralize one entry instead.
+            if not cookie_cleared and not last_account_cleared:
+                resolved = self._cleanup_credential(
+                    "last_account_sentinel",
+                    lambda: credential_store.save_last_account_id(_LOGGED_OUT_SENTINEL),
+                ) or self._cleanup_credential(
+                    "cookie_neutralize",
+                    lambda: credential_store.save_session_cookie(session.account_id, ""),
+                )
+                if not resolved:
+                    LOGGER.error("controller.logout.credential_cleanup_unresolved")
         self._main_window.clear_auth_session()
         self.prompt_login()
         LOGGER.info("controller.logout.complete")

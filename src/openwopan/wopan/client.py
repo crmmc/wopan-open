@@ -6,6 +6,7 @@ import hashlib
 import json
 import logging
 import mimetypes
+import threading
 import time
 from collections import OrderedDict
 from collections.abc import Callable, Iterable, Sequence
@@ -105,6 +106,27 @@ STANDARD_BROWSER_USER_AGENT = (
     "Chrome/114.0.0.0 Safari/537.36 Edg/114.0.1823.37"
 )
 LOGGER = logging.getLogger(__name__)
+
+_UPLOAD_KEY_LOCK = threading.Lock()
+_UPLOAD_KEY_COUNTER = 0
+_UPLOAD_KEY_SEED_13 = randbelow(10**13)
+_UPLOAD_KEY_SEED_14 = randbelow(10**14)
+
+
+def make_upload_session_keys() -> tuple[str, str]:
+    """Return unique numeric upload2C session keys (13/14 digits).
+
+    A process-wide random seed plus a locked monotonic counter keeps
+    ``uniqueId``/``batchNo`` distinct even for same-millisecond concurrent
+    uploads while preserving the server's observed pure-digit format.
+    """
+    global _UPLOAD_KEY_COUNTER
+    with _UPLOAD_KEY_LOCK:
+        _UPLOAD_KEY_COUNTER += 1
+        counter = _UPLOAD_KEY_COUNTER
+    unique_id = f"{(_UPLOAD_KEY_SEED_13 + counter) % 10**13:013d}"
+    batch_no = f"{(_UPLOAD_KEY_SEED_14 + counter) % 10**14:014d}"
+    return unique_id, batch_no
 
 
 @dataclass(frozen=True, slots=True)
@@ -416,47 +438,64 @@ class WopanClient:
         return data
 
     def list_files(self, parent_id: str) -> list[WopanItem]:
-        """List files and folders under a parent directory."""
+        """List files and folders under a parent directory, paging until exhausted."""
         if not parent_id:
             raise ValueError("parent_id must not be empty")
 
         LOGGER.info("wopan.list_files.start parent_id=%s", parent_id)
-        data = self._dispatch_wohome(
-            "QueryAllFiles",
-            {
-                "spaceType": PERSONAL_SPACE_TYPE,
-                "parentDirectoryId": parent_id,
-                "pageNum": 0,
-                "pageSize": DEFAULT_PAGE_SIZE,
-                "sortRule": DEFAULT_SORT_RULE,
-                "clientId": CLIENT_ID,
-            },
-        )
         items: list[WopanItem] = []
+        seen_ids: set[str] = set()
         skipped_count = 0
-        for field_name in ("systemDirs", "files"):
-            raw_items = data.get(field_name, [])
-            if raw_items is None:
-                continue
-            if not isinstance(raw_items, list):
-                raise WopanResponseError(f"QueryAllFiles {field_name} is not a list")
-            for raw_item in raw_items:
-                if not isinstance(raw_item, dict):
-                    raise WopanResponseError("QueryAllFiles item is not an object")
-                if _read_wopan_item_type(raw_item) not in ("0", "1"):
-                    skipped_count += 1
-                    _log_skipped_unknown_type_item(
-                        raw_item,
-                        parent_id=parent_id,
-                        field_name=field_name,
-                    )
+        page_num = 0
+        while True:
+            data = self._dispatch_wohome(
+                "QueryAllFiles",
+                {
+                    "spaceType": PERSONAL_SPACE_TYPE,
+                    "parentDirectoryId": parent_id,
+                    "pageNum": page_num,
+                    "pageSize": DEFAULT_PAGE_SIZE,
+                    "sortRule": DEFAULT_SORT_RULE,
+                    "clientId": CLIENT_ID,
+                },
+            )
+            raw_count = 0
+            new_count = 0
+            for field_name in ("systemDirs", "files"):
+                raw_items = data.get(field_name, [])
+                if raw_items is None:
                     continue
-                items.append(_read_wopan_item(raw_item, fallback_parent_id=parent_id))
+                if not isinstance(raw_items, list):
+                    raise WopanResponseError(f"QueryAllFiles {field_name} is not a list")
+                raw_count += len(raw_items)
+                for raw_item in raw_items:
+                    if not isinstance(raw_item, dict):
+                        raise WopanResponseError("QueryAllFiles item is not an object")
+                    if _read_wopan_item_type(raw_item) not in ("0", "1"):
+                        skipped_count += 1
+                        _log_skipped_unknown_type_item(
+                            raw_item,
+                            parent_id=parent_id,
+                            field_name=field_name,
+                        )
+                        continue
+                    item = _read_wopan_item(raw_item, fallback_parent_id=parent_id)
+                    if item.item_id in seen_ids:
+                        continue
+                    seen_ids.add(item.item_id)
+                    items.append(item)
+                    new_count += 1
+            # Stop on a short/empty page, or on a full page whose items were all
+            # already collected (the server may ignore pageNum and echo a page).
+            if raw_count < DEFAULT_PAGE_SIZE or new_count == 0:
+                break
+            page_num += 1
         LOGGER.info(
-            "wopan.list_files.success parent_id=%s item_count=%s skipped_count=%s",
+            "wopan.list_files.success parent_id=%s item_count=%s skipped_count=%s page_count=%s",
             parent_id,
             len(items),
             skipped_count,
+            page_num + 1,
         )
         return items
 
@@ -931,8 +970,11 @@ class WopanClient:
                 progress_callback(file_size, file_size)
             return recovered
 
-        unique_id = resume.unique_id if resume is not None else str(int(time.time() * 1000))
-        batch_no = resume.batch_no if resume is not None else time.strftime("%Y%m%d%H%M%S")
+        if resume is not None:
+            unique_id = resume.unique_id
+            batch_no = resume.batch_no
+        else:
+            unique_id, batch_no = make_upload_session_keys()
         if quick_transfer and file_size >= QUICK_TRANSFER_MIN_FILE_SIZE:
             item = self._try_quick_transfer(
                 parent_id=parent_id,

@@ -108,7 +108,9 @@ class EngineBackedUploads:
         *,
         max_concurrent_uploads: int = 3,
         executor: Executor | None = None,
+        account_id: str = "",
     ) -> None:
+        self._upload_account_id = account_id
         self.upload_events: list[UploadTaskEvent] = []
         self.upload_event_callback: Callable[[UploadTaskEvent], None] | None = None
         self._upload_engine = UploadEngine(
@@ -131,6 +133,8 @@ class EngineBackedUploads:
             kwargs["progress_callback"] = progress
         if "cancel_requested" in accepted:
             kwargs["cancel_requested"] = None
+        if "account_id" in accepted:
+            kwargs["account_id"] = spec.account_id
         try:
             return upload_file(spec.parent_id, spec.local_path, **kwargs)  # type: ignore[no-any-return]
         except FileBrowserLoginRequiredError as exc:
@@ -154,13 +158,16 @@ class EngineBackedUploads:
         *,
         task_id: str | None = None,
     ) -> str:
-        session_id = make_upload_task_id(parent_id, local_path, upload_name)
+        session_id = make_upload_task_id(
+            parent_id, local_path, upload_name, account_id=self._upload_account_id
+        )
         return self._upload_engine.submit(
             UploadTaskSpec(
                 task_id=task_id or session_id,
                 parent_id=parent_id,
                 local_path=local_path,
                 upload_name=upload_name,
+                account_id=self._upload_account_id,
                 upload_task_id=session_id,
             )
         )

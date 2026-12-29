@@ -47,7 +47,7 @@ def make_controller(
     dependencies = AppDependencies(
         credential_store=memory_credential_store(),
         web_login_coordinator=cast(object, coordinator),  # type: ignore[arg-type]
-        file_browser_factory=lambda _cookie, _settings: FakeLifecycleBrowser(),
+        file_browser_factory=lambda _cookie, _settings, _account_id: FakeLifecycleBrowser(),
         settings=AppSettings(),
     )
     quit_call = quit_application if callable(quit_application) else (lambda: None)

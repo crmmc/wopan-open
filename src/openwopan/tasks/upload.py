@@ -342,6 +342,7 @@ class UploadTaskState:
     total_parts: int
     unique_id: str
     batch_no: str
+    account_id: str = ""
     fid: str = ""
     error: str = ""
     status: UploadTaskStatus = "进行中"
@@ -371,9 +372,14 @@ class UploadTaskRecord:
     was_active: bool = False
 
 
-def make_upload_task_id(parent_id: str, local_path: Path, upload_name: str | None) -> str:
-    """Build a stable non-secret task id for one upload target."""
-    raw = f"{parent_id}|{local_path.expanduser().resolve(strict=False)}|{upload_name or ''}"
+def make_upload_task_id(
+    parent_id: str, local_path: Path, upload_name: str | None, *, account_id: str = ""
+) -> str:
+    """Build a stable non-secret task id for one upload target and account."""
+    raw = (
+        f"{account_id}|{parent_id}|{local_path.expanduser().resolve(strict=False)}|"
+        f"{upload_name or ''}"
+    )
     return hashlib.sha256(raw.encode("utf-8")).hexdigest()[:24]
 
 
@@ -495,6 +501,7 @@ def _dump_upload_state(state: UploadTaskState) -> dict[str, Any]:
         "total_parts": state.total_parts,
         "unique_id": state.unique_id,
         "batch_no": state.batch_no,
+        "account_id": state.account_id,
         "fid": state.fid,
         "error": state.error,
         "status": state.status,
@@ -505,6 +512,10 @@ def _dump_upload_state(state: UploadTaskState) -> dict[str, Any]:
 
 
 def _read_upload_state(raw: dict[str, Any]) -> UploadTaskState | None:
+    # A session written before account scoping cannot prove its owner: never
+    # surface its fid or part progress, and never delete the old file here.
+    if "account_id" not in raw:
+        return None
     task_id = _read_text(raw.get("task_id"))
     file_name = _read_text(raw.get("file_name"))
     local_path_text = _read_text(raw.get("local_path"))
@@ -532,6 +543,7 @@ def _read_upload_state(raw: dict[str, Any]) -> UploadTaskState | None:
         total_parts=total_parts,
         unique_id=unique_id,
         batch_no=batch_no,
+        account_id=_read_text(raw.get("account_id")),
         fid=_read_text(raw.get("fid")),
         error=_read_text(raw.get("error")),
         status=_read_upload_status(raw.get("status")),

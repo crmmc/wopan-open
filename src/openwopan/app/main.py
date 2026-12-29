@@ -177,6 +177,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         file_browser_factory=dependencies.file_browser_factory,
         settings=settings,
         transfer_record_store=dependencies.transfer_record_store,
+        session_socket_registry=dependencies.session_socket_registry,
     )
     window = MainWindow(
         settings=settings,
@@ -215,6 +216,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     try:
         return int(app.exec())
     finally:
+        controller.wait_for_workers()
         clear_session_marker(marker_path)
 
 

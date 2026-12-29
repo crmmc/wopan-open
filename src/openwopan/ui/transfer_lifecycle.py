@@ -194,6 +194,22 @@ class TransferLifecycleMixin:
         if purge_ids and self._persistence is not None:
             self._persistence.delete_records(direction, purge_ids)
 
+    def rekey_upload_record(self, task_id: str, new_task_id: str) -> bool:
+        """Move one upload row to a new engine task id, keeping its position."""
+        record = self._find_record("upload", task_id)
+        if record is None:
+            return False
+        self._speed_estimators.pop(("upload", task_id), None)
+        self._persist_dirty.discard(("upload", task_id))
+        self._upload.rekey(record, new_task_id)
+        self._structure_dirty.add("upload")
+        if self._persistence is not None:
+            self._persistence.delete_records("upload", [task_id])
+            self._save_record(record)
+        self.flush_progress_render()
+        self._render_direction("upload")
+        return True
+
     def active_download_folder(self) -> Path | None:
         """Return selected download folder or the latest download folder."""
         visible = self._filtered_download_records()
