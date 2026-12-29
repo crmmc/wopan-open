@@ -9453,3 +9453,36 @@ def test_detach_file_browser_clears_event_sinks_before_closing_backend(
         time.sleep(0.005)
     assert browser.sinks_at_close == (None, None)
     assert window._file_browser is None
+
+
+def test_discard_upload_sessions_uses_row_account_for_derived_key(
+    qapp: QApplication,
+) -> None:
+    """CR-11：删除上传行时按行自身的账号派生会话键，而不是当前登录账号。"""
+    discarded: list[list[str]] = []
+
+    class DiscardBrowser(WorkerFileBrowser):
+        def discard_upload_sessions(self, task_ids: Sequence[str]) -> None:
+            discarded.append(list(task_ids))
+
+    window = MainWindow(DiscardBrowser())
+    # 当前会话切到 B，但被删除的行属于 A：派生键必须用行账号 A。
+    window.set_auth_session(AuthSession(account_id="account-b", display_name="B"))
+    target_path = Path("/tmp/account-a.bin")
+    record = _make_record(
+        "upload-account",
+        direction="upload",
+        status="失败",
+        account_id="account-a",
+        target_path=target_path,
+        upload_parent_id="cloud-1",
+        upload_name="account-a.bin",
+        upload_retryable=True,
+    )
+
+    window._discard_upload_sessions_for_record(record)
+
+    derived = make_upload_task_id(
+        "cloud-1", target_path, "account-a.bin", account_id="account-a"
+    )
+    assert discarded == [["upload-account", derived]]

@@ -5488,7 +5488,7 @@ class MainWindow(_MainWindowBase):
     def _discard_upload_sessions_for_record(self, record: _TransferRecord) -> None:
         """删除上传行时丢弃其持久化会话，避免下次重启复活已删除的任务。
 
-        会话 id 由 (parent, 本地路径, upload_name) 哈希派生，与本会话行的
+        会话 id 由 (账号, parent, 本地路径, upload_name) 哈希派生，与本会话行的
         顺序 id（upload-N）不同；两个 id 都尝试丢弃，覆盖「失败行保留会话」
         与「恢复行即会话行」两种来源（已完成/已取消行的会话本就不存在，
         丢弃为无害空操作）。
@@ -5499,7 +5499,12 @@ class MainWindow(_MainWindowBase):
         task_ids = [record.task_id]
         if record.target_path is not None and record.upload_parent_id:
             task_ids.append(
-                make_upload_task_id(record.upload_parent_id, record.target_path, record.upload_name)
+                make_upload_task_id(
+                    record.upload_parent_id,
+                    record.target_path,
+                    record.upload_name,
+                    account_id=record.account_id,
+                )
             )
         discard_sessions(task_ids)
 
