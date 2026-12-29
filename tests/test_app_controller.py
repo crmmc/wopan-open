@@ -9,7 +9,7 @@ from pathlib import Path
 from typing import Any
 
 import pytest
-from credential_doubles import memory_credential_store
+from credential_doubles import InMemoryCredentialBackend, memory_credential_store
 from PySide6.QtCore import QCoreApplication, QEvent, QObject
 from PySide6.QtCore import QThread as RealQThread
 from PySide6.QtWidgets import QApplication
@@ -23,6 +23,7 @@ from openwopan.auth.web_login import (
     ValidatedLoginUser,
     WebLoginCoordinator,
     WebLoginResult,
+    WebLoginTokenError,
 )
 from openwopan.storage.credentials import CredentialStore
 from openwopan.storage.local_store import LocalStore
@@ -722,6 +723,283 @@ def test_controller_logout_deletes_credentials_on_success(
     assert store.get_last_account_id() is None
     assert store.get_session_cookie("user-1") is None
     assert harness.login_window.shown is True
+
+
+class _ScriptedCredentialStore(CredentialStore):
+    """Credential store double recording calls with per-method failure schedules."""
+
+    def __init__(self) -> None:
+        super().__init__(store=InMemoryCredentialBackend())
+        self.calls: list[str] = []
+        # [True] fails every attempt; [True, False] fails once then succeeds.
+        self.failures: dict[str, list[bool]] = {}
+
+    def _record(self, name: str) -> None:
+        self.calls.append(name)
+        schedule = self.failures.get(name)
+        if not schedule:
+            return
+        should_fail = schedule.pop(0) if len(schedule) > 1 else schedule[0]
+        if should_fail:
+            raise RuntimeError(f"credential store locked: {name}")
+
+    def save_session_cookie(self, account_id: str, cookie_header: str) -> None:
+        self._record("save_session_cookie")
+        super().save_session_cookie(account_id, cookie_header)
+
+    def delete_session_cookie(self, account_id: str) -> None:
+        self._record("delete_session_cookie")
+        super().delete_session_cookie(account_id)
+
+    def save_last_account_id(self, account_id: str) -> None:
+        self._record("save_last_account_id")
+        super().save_last_account_id(account_id)
+
+    def delete_last_account_id(self) -> None:
+        self._record("delete_last_account_id")
+        super().delete_last_account_id()
+
+
+class _UnexpectedValidator:
+    def validate_session(self, token: str) -> ValidatedLoginUser:
+        raise AssertionError("restore must not validate a logged-out session")
+
+
+def _restore_last_session(store: CredentialStore) -> RestoredWebLogin | None:
+    coordinator = WebLoginCoordinator(store, lambda _cookie: _UnexpectedValidator())
+    return coordinator.restore_last_session()
+
+
+@dataclass(frozen=True)
+class _LogoutCleanupCase:
+    case_id: str
+    failures: dict[str, list[bool]]
+    expected_calls: tuple[str, ...]
+    cookie_deleted: bool
+    last_account_deleted: bool
+
+
+_LOGOUT_CLEANUP_CASES = [
+    _LogoutCleanupCase(
+        case_id="both_succeed",
+        failures={},
+        expected_calls=("delete_session_cookie", "delete_last_account_id"),
+        cookie_deleted=True,
+        last_account_deleted=True,
+    ),
+    _LogoutCleanupCase(
+        case_id="cookie_delete_fails",
+        failures={"delete_session_cookie": [True]},
+        expected_calls=(
+            "delete_session_cookie",
+            "delete_session_cookie",
+            "delete_last_account_id",
+        ),
+        cookie_deleted=False,
+        last_account_deleted=True,
+    ),
+    _LogoutCleanupCase(
+        case_id="last_account_delete_fails",
+        failures={"delete_last_account_id": [True]},
+        expected_calls=(
+            "delete_session_cookie",
+            "delete_last_account_id",
+            "delete_last_account_id",
+        ),
+        cookie_deleted=True,
+        last_account_deleted=False,
+    ),
+    _LogoutCleanupCase(
+        case_id="both_fail_once_then_retry_succeeds",
+        failures={
+            "delete_session_cookie": [True, False],
+            "delete_last_account_id": [True, False],
+        },
+        expected_calls=(
+            "delete_session_cookie",
+            "delete_session_cookie",
+            "delete_last_account_id",
+            "delete_last_account_id",
+        ),
+        cookie_deleted=True,
+        last_account_deleted=True,
+    ),
+]
+
+
+@pytest.mark.parametrize(
+    "case",
+    _LOGOUT_CLEANUP_CASES,
+    ids=[case.case_id for case in _LOGOUT_CLEANUP_CASES],
+)
+def test_logout_cleanup_deletes_credentials_independently(
+    qapp: object, case: _LogoutCleanupCase
+) -> None:
+    cookie_header = "WoCloud-Web-Token=%22token-value%22"
+    store = _ScriptedCredentialStore()
+    store.save_session_cookie("user-1", cookie_header)
+    store.save_last_account_id("user-1")
+    store.calls.clear()
+    store.failures.update(case.failures)
+    harness = _build_harness(
+        restored_login=RestoredWebLogin(
+            session=AuthSession(account_id="user-1"),
+            cookie_header=cookie_header,
+        ),
+        credential_store=store,
+    )
+    harness.controller.start()
+
+    harness.controller.logout()
+
+    assert store.calls == list(case.expected_calls)
+    expected_cookie = None if case.cookie_deleted else cookie_header
+    assert store.get_session_cookie("user-1") == expected_cookie
+    expected_last_account = None if case.last_account_deleted else "user-1"
+    assert store.get_last_account_id() == expected_last_account
+    assert _restore_last_session(store) is None
+    assert harness.main_window.auth_session() is None
+    assert harness.login_window.shown is True
+
+
+def test_logout_cleanup_auto_restore_uses_sentinel_when_both_deletes_fail(
+    qapp: object, caplog: pytest.LogCaptureFixture
+) -> None:
+    caplog.set_level(logging.WARNING, logger="openwopan.app.controller")
+    cookie_header = "WoCloud-Web-Token=%22token-value%22"
+    store = _ScriptedCredentialStore()
+    store.save_session_cookie("user-1", cookie_header)
+    store.save_last_account_id("user-1")
+    store.calls.clear()
+    store.failures.update(
+        {"delete_session_cookie": [True], "delete_last_account_id": [True]}
+    )
+    harness = _build_harness(
+        restored_login=RestoredWebLogin(
+            session=AuthSession(account_id="user-1"),
+            cookie_header=cookie_header,
+        ),
+        credential_store=store,
+    )
+    harness.controller.start()
+
+    harness.controller.logout()
+
+    assert store.calls == [
+        "delete_session_cookie",
+        "delete_session_cookie",
+        "delete_last_account_id",
+        "delete_last_account_id",
+        "save_last_account_id",
+    ]
+    assert store.get_last_account_id() == "__logged_out__"
+    assert _restore_last_session(store) is None
+    assert harness.main_window.auth_session() is None
+    assert harness.login_window.shown is True
+    assert "controller.logout.credential_cleanup_failed item=cookie attempt=1" in caplog.text
+    assert "controller.logout.credential_cleanup_failed item=cookie attempt=2" in caplog.text
+    assert (
+        "controller.logout.credential_cleanup_failed item=last_account attempt=1"
+        in caplog.text
+    )
+    assert (
+        "controller.logout.credential_cleanup_failed item=last_account attempt=2"
+        in caplog.text
+    )
+    assert cookie_header not in caplog.text
+
+
+def test_logout_cleanup_auto_restore_neutralizes_cookie_when_sentinel_fails(
+    qapp: object, caplog: pytest.LogCaptureFixture
+) -> None:
+    caplog.set_level(logging.WARNING, logger="openwopan.app.controller")
+    cookie_header = "WoCloud-Web-Token=%22token-value%22"
+    store = _ScriptedCredentialStore()
+    store.save_session_cookie("user-1", cookie_header)
+    store.save_last_account_id("user-1")
+    store.calls.clear()
+    store.failures.update(
+        {
+            "delete_session_cookie": [True],
+            "delete_last_account_id": [True],
+            "save_last_account_id": [True],
+        }
+    )
+    harness = _build_harness(
+        restored_login=RestoredWebLogin(
+            session=AuthSession(account_id="user-1"),
+            cookie_header=cookie_header,
+        ),
+        credential_store=store,
+    )
+    harness.controller.start()
+
+    harness.controller.logout()
+
+    assert store.calls == [
+        "delete_session_cookie",
+        "delete_session_cookie",
+        "delete_last_account_id",
+        "delete_last_account_id",
+        "save_last_account_id",
+        "save_last_account_id",
+        "save_session_cookie",
+    ]
+    assert store.get_session_cookie("user-1") == ""
+    assert store.get_last_account_id() == "user-1"
+    with pytest.raises(WebLoginTokenError):
+        _restore_last_session(store)
+    assert "controller.logout.credential_cleanup_unresolved" not in caplog.text
+    assert harness.main_window.auth_session() is None
+    assert harness.login_window.shown is True
+
+
+def test_logout_cleanup_logs_unresolved_when_every_fallback_fails(
+    qapp: object, caplog: pytest.LogCaptureFixture
+) -> None:
+    caplog.set_level(logging.WARNING, logger="openwopan.app.controller")
+    cookie_header = "WoCloud-Web-Token=%22token-value%22"
+    store = _ScriptedCredentialStore()
+    store.save_session_cookie("user-1", cookie_header)
+    store.save_last_account_id("user-1")
+    store.calls.clear()
+    store.failures.update(
+        {
+            "delete_session_cookie": [True],
+            "delete_last_account_id": [True],
+            "save_last_account_id": [True],
+            "save_session_cookie": [True],
+        }
+    )
+    harness = _build_harness(
+        restored_login=RestoredWebLogin(
+            session=AuthSession(account_id="user-1"),
+            cookie_header=cookie_header,
+        ),
+        credential_store=store,
+    )
+    harness.controller.start()
+
+    harness.controller.logout()
+
+    assert store.calls == [
+        "delete_session_cookie",
+        "delete_session_cookie",
+        "delete_last_account_id",
+        "delete_last_account_id",
+        "save_last_account_id",
+        "save_last_account_id",
+        "save_session_cookie",
+        "save_session_cookie",
+    ]
+    assert "controller.logout.credential_cleanup_unresolved" in caplog.text
+    assert (
+        "controller.logout.credential_cleanup_failed item=cookie_neutralize attempt=2"
+        in caplog.text
+    )
+    assert harness.main_window.auth_session() is None
+    assert harness.login_window.shown is True
+    assert cookie_header not in caplog.text
 
 
 def test_controller_complete_login_ignores_duplicate_in_flight(qapp: object) -> None:
