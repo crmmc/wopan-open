@@ -120,6 +120,8 @@ def _sync_worker_tests(request: pytest.FixtureRequest) -> None:
         "test_transfer_purge_runs_off_gui_thread",
         "test_close_window_logs_timeout_and_accepts_close",
         "test_abandoned_thread_leaves_keep_alive_when_finished",
+        "test_target_dialog_load_race_reopens_and_loads_new_dialog",
+        "test_target_dialog_target_load_ownership_stale_failure_does_not_touch_reopened_dialog",
     }
     if request.node.name.split("[", 1)[0] not in real_thread_tests:
         request.getfixturevalue("sync_threads")
@@ -2242,6 +2244,420 @@ def test_target_dialog_ignores_requests_while_dialog_closed(qapp: QApplication) 
     window._on_target_directory_requested("folder-1")
 
     assert not window._tasks.busy("target_load")
+
+
+def test_target_dialog_load_race_reopens_and_loads_new_dialog(
+    qapp: QApplication,
+) -> None:
+    browser = WorkerFileBrowser()
+    browser.items_by_parent["folder-1"] = [
+        WopanItem(
+            item_id="old-child",
+            name="OldChild",
+            kind=WopanItemKind.FOLDER,
+            parent_id="folder-1",
+        )
+    ]
+    calls: list[str] = []
+    started_old = threading.Event()
+    release_old = threading.Event()
+    started_new = threading.Event()
+    release_new = threading.Event()
+
+    def blocking_list_directory(parent_id: str = ROOT_DIRECTORY_ID) -> list[WopanItem]:
+        calls.append(parent_id)
+        if parent_id == "folder-1":
+            started_old.set()
+            release_old.wait(5)
+        else:
+            started_new.set()
+            release_new.wait(5)
+        return list(browser.items_by_parent[parent_id])
+
+    browser.list_directory = blocking_list_directory  # type: ignore[method-assign]
+    window = MainWindow(browser)
+    old_dialog = main_window_module.TargetFolderDialog(
+        "move",
+        main_window_module.TargetEntry(item_id=ROOT_DIRECTORY_ID, name="根目录"),
+        [],
+    )
+    old_dialog.directory_requested.connect(window._on_target_directory_requested)
+    window._target_dialog = old_dialog
+    new_dialog: main_window_module.TargetFolderDialog | None = None
+    try:
+        old_dialog._enter(
+            main_window_module.TargetEntry(item_id="folder-1", name="Folder")
+        )
+        assert _wait_until(qapp, started_old.is_set)
+        old_dialog.reject()
+        window._target_dialog = None
+        old_dialog.deleteLater()
+
+        new_dialog = main_window_module.TargetFolderDialog(
+            "move",
+            main_window_module.TargetEntry(item_id=ROOT_DIRECTORY_ID, name="根目录"),
+            [],
+        )
+        new_dialog.directory_requested.connect(window._on_target_directory_requested)
+        window._target_dialog = new_dialog
+        new_dialog.start_browse()
+        assert calls == ["folder-1"]
+        assert new_dialog._load_in_flight is True
+
+        release_old.set()
+        assert _wait_until(
+            qapp, lambda: started_new.is_set() or not window._tasks.busy("target_load")
+        )
+        assert new_dialog._load_in_flight is True
+        assert new_dialog._status_label.text() == "正在加载…"
+        assert new_dialog._folder_list.count() == 0
+        assert started_new.is_set()
+
+        release_new.set()
+        assert _wait_until(
+            qapp,
+            lambda: not window._tasks.busy("target_load")
+            and not new_dialog._load_in_flight,
+        )
+        entries = [
+            new_dialog._folder_list.item(row).data(Qt.ItemDataRole.UserRole)
+            for row in range(new_dialog._folder_list.count())
+        ]
+        assert [entry.item_id for entry in entries] == ["folder-1"]
+        assert new_dialog._path_label.text() == "根目录"
+        assert new_dialog._status_label.text() == ""
+        assert new_dialog._folder_list.isEnabled() is True
+    finally:
+        release_old.set()
+        release_new.set()
+        _wait_until(qapp, lambda: not window._tasks.busy("target_load"))
+        window._target_dialog = None
+        old_dialog.deleteLater()
+        if new_dialog is not None:
+            new_dialog.deleteLater()
+
+
+@pytest.mark.parametrize(
+    ("failure_type", "message"),
+    [
+        (FileBrowserError, "旧目录加载失败"),
+        (FileBrowserLoginRequiredError, "登录已过期，请重新登录"),
+    ],
+)
+def test_target_dialog_target_load_ownership_stale_failure_does_not_touch_reopened_dialog(
+    qapp: QApplication,
+    failure_type: type[FileBrowserError],
+    message: str,
+) -> None:
+    browser = WorkerFileBrowser()
+    calls: list[str] = []
+    started_old = threading.Event()
+    release_old = threading.Event()
+    started_new = threading.Event()
+    release_new = threading.Event()
+
+    def blocking_list_directory(parent_id: str = ROOT_DIRECTORY_ID) -> list[WopanItem]:
+        calls.append(parent_id)
+        if parent_id == "folder-9":
+            started_old.set()
+            release_old.wait(5)
+            raise failure_type(message)
+        started_new.set()
+        release_new.wait(5)
+        return list(browser.items_by_parent[parent_id])
+
+    browser.list_directory = blocking_list_directory  # type: ignore[method-assign]
+    window = MainWindow(browser)
+    login_messages: list[str] = []
+    window.login_required.connect(login_messages.append)
+    old_dialog = main_window_module.TargetFolderDialog(
+        "move",
+        main_window_module.TargetEntry(item_id=ROOT_DIRECTORY_ID, name="根目录"),
+        [],
+    )
+    old_dialog.directory_requested.connect(window._on_target_directory_requested)
+    window._target_dialog = old_dialog
+    new_dialog: main_window_module.TargetFolderDialog | None = None
+    rejected: list[bool] = []
+    try:
+        old_dialog._enter(main_window_module.TargetEntry(item_id="folder-9", name="Broken"))
+        assert _wait_until(qapp, started_old.is_set)
+        old_dialog.reject()
+        window._target_dialog = None
+        old_dialog.deleteLater()
+
+        new_dialog = main_window_module.TargetFolderDialog(
+            "move",
+            main_window_module.TargetEntry(item_id=ROOT_DIRECTORY_ID, name="根目录"),
+            [],
+        )
+        new_dialog.rejected.connect(lambda: rejected.append(True))
+        new_dialog.directory_requested.connect(window._on_target_directory_requested)
+        window._target_dialog = new_dialog
+        new_dialog.start_browse()
+        assert calls == ["folder-9"]
+
+        release_old.set()
+        assert _wait_until(
+            qapp, lambda: started_new.is_set() or not window._tasks.busy("target_load")
+        )
+        assert new_dialog._load_in_flight is True
+        assert new_dialog._status_label.text() == "正在加载…"
+        assert rejected == []
+        assert login_messages == []
+        assert started_new.is_set()
+
+        release_new.set()
+        assert _wait_until(
+            qapp,
+            lambda: not window._tasks.busy("target_load")
+            and not new_dialog._load_in_flight,
+        )
+        assert new_dialog._status_label.text() == ""
+        assert rejected == []
+        assert login_messages == []
+        assert new_dialog._folder_list.count() == 1
+    finally:
+        release_old.set()
+        release_new.set()
+        _wait_until(qapp, lambda: not window._tasks.busy("target_load"))
+        window._target_dialog = None
+        old_dialog.deleteLater()
+        if new_dialog is not None:
+            new_dialog.deleteLater()
+
+
+def test_target_dialog_pending_request_runs_when_previous_load_cleans_up(
+    qapp: QApplication,
+) -> None:
+    browser = WorkerFileBrowser()
+    browser.items_by_parent["folder-1"] = [
+        WopanItem(
+            item_id="child-folder",
+            name="Child",
+            kind=WopanItemKind.FOLDER,
+            parent_id="folder-1",
+        )
+    ]
+    window = MainWindow(browser)
+    dialog = main_window_module.TargetFolderDialog(
+        "move",
+        main_window_module.TargetEntry(item_id=ROOT_DIRECTORY_ID, name="根目录"),
+        [],
+    )
+    dialog.directory_requested.connect(window._on_target_directory_requested)
+    window._target_dialog = dialog
+    try:
+        _set_task_busy(window, "target_load")
+        dialog._enter(main_window_module.TargetEntry(item_id="folder-1", name="Folder"))
+        assert browser.requested_parent_ids == []
+        assert window._target_load_pending is not None
+
+        _clear_task_busy(window, "target_load")
+        window._clear_target_load()
+
+        assert browser.requested_parent_ids == ["folder-1"]
+        assert window._target_load_pending is None
+        assert window._target_load_request is None
+        assert dialog._load_in_flight is False
+        assert dialog._status_label.text() == ""
+        assert dialog._path_label.text() == "根目录 / Folder"
+        assert [
+            dialog._folder_list.item(row).data(Qt.ItemDataRole.UserRole).item_id
+            for row in range(dialog._folder_list.count())
+        ] == ["child-folder"]
+    finally:
+        _clear_task_busy(window, "target_load")
+        window._target_dialog = None
+        dialog.deleteLater()
+
+
+def test_target_dialog_pending_request_keeps_latest_request(qapp: QApplication) -> None:
+    browser = WorkerFileBrowser()
+    browser.items_by_parent["folder-2"] = []
+    window = MainWindow(browser)
+    dialog = main_window_module.TargetFolderDialog(
+        "move",
+        main_window_module.TargetEntry(item_id=ROOT_DIRECTORY_ID, name="根目录"),
+        [],
+    )
+    window._target_dialog = dialog
+    try:
+        _set_task_busy(window, "target_load")
+        window._on_target_directory_requested("folder-1")
+        window._on_target_directory_requested("folder-2")
+        assert window._target_load_pending is not None
+
+        _clear_task_busy(window, "target_load")
+        window._clear_target_load()
+
+        assert browser.requested_parent_ids == ["folder-2"]
+        assert window._target_load_pending is None
+        assert window._target_load_request is None
+    finally:
+        _clear_task_busy(window, "target_load")
+        window._target_dialog = None
+        dialog.deleteLater()
+
+
+@pytest.mark.parametrize("block_reason", ["closed_dialog", "closing", "no_browser"])
+def test_target_dialog_pending_request_discarded_when_load_cannot_resume(
+    qapp: QApplication,
+    block_reason: str,
+) -> None:
+    browser = WorkerFileBrowser()
+    window = MainWindow(browser)
+    dialog = main_window_module.TargetFolderDialog(
+        "move",
+        main_window_module.TargetEntry(item_id=ROOT_DIRECTORY_ID, name="根目录"),
+        [],
+    )
+    window._target_dialog = dialog
+    try:
+        _set_task_busy(window, "target_load")
+        window._on_target_directory_requested("folder-1")
+        assert window._target_load_pending is not None
+
+        if block_reason == "closed_dialog":
+            window._target_dialog = None
+        elif block_reason == "closing":
+            window._closing = True
+        else:
+            window._file_browser = None
+        _clear_task_busy(window, "target_load")
+        window._clear_target_load()
+
+        assert browser.requested_parent_ids == []
+        assert window._target_load_pending is None
+        assert window._target_load_request is None
+        assert not window._tasks.busy("target_load")
+    finally:
+        _clear_task_busy(window, "target_load")
+        window._closing = False
+        window._target_dialog = None
+        dialog.deleteLater()
+
+
+def test_target_dialog_request_ignored_without_browser(qapp: QApplication) -> None:
+    window = MainWindow(WorkerFileBrowser())
+    dialog = main_window_module.TargetFolderDialog(
+        "move",
+        main_window_module.TargetEntry(item_id=ROOT_DIRECTORY_ID, name="根目录"),
+        [],
+    )
+    window._target_dialog = dialog
+    try:
+        window._file_browser = None
+        window._on_target_directory_requested(ROOT_DIRECTORY_ID)
+
+        assert not window._tasks.busy("target_load")
+        assert window._target_load_request is None
+        assert window._target_load_pending is None
+    finally:
+        window._target_dialog = None
+        dialog.deleteLater()
+
+
+def test_target_dialog_callbacks_ignore_stale_or_closing_requests(
+    qapp: QApplication,
+) -> None:
+    window = MainWindow(WorkerFileBrowser())
+    dialog = main_window_module.TargetFolderDialog(
+        "move",
+        main_window_module.TargetEntry(item_id=ROOT_DIRECTORY_ID, name="根目录"),
+        [],
+    )
+    rejected: list[bool] = []
+    dialog.rejected.connect(lambda: rejected.append(True))
+    messages: list[str] = []
+    window.login_required.connect(messages.append)
+    window._target_dialog = dialog
+    folder = WopanItem(item_id="late-folder", name="Late", kind=WopanItemKind.FOLDER)
+    try:
+        window._on_target_directory_loaded([folder])
+        window._on_target_directory_load_failed("late failure")
+        window._on_target_directory_load_login_required("late login")
+
+        window._target_load_request = (1, dialog)
+        window._closing = True
+        window._on_target_directory_loaded([folder])
+        window._on_target_directory_load_failed("closing failure")
+        window._on_target_directory_load_login_required("closing login")
+
+        assert rejected == []
+        assert messages == []
+        assert dialog._folder_list.count() == 0
+        assert dialog._status_label.text() == ""
+    finally:
+        window._closing = False
+        window._target_load_request = None
+        window._target_dialog = None
+        dialog.deleteLater()
+
+
+class _EmittingTargetSignal:
+    def __init__(self) -> None:
+        self._callbacks: list[Callable[[str], None]] = []
+
+    def connect(self, callback: Callable[[str], None]) -> None:
+        self._callbacks.append(callback)
+
+    def emit(self, parent_id: str) -> None:
+        for callback in list(self._callbacks):
+            callback(parent_id)
+
+
+class _EmittingTargetDialog:
+    instances: list[_EmittingTargetDialog] = []
+    accept_result = QDialog.DialogCode.Rejected
+
+    def __init__(self, *args: object, **kwargs: object) -> None:
+        self.directory_requested = _EmittingTargetSignal()
+        self.create_folder_requested = _EmittingTargetSignal()
+        self.deleted = False
+        type(self).instances.append(self)
+
+    exec = _accept_result_exec()
+
+    def start_browse(self) -> None:
+        self.directory_requested.emit(ROOT_DIRECTORY_ID)
+
+    def current_target(self) -> None:
+        return None
+
+    def deleteLater(self) -> None:
+        self.deleted = True
+
+
+def test_target_dialog_prompt_drops_stale_pending_loads(
+    qapp: QApplication,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    browser = WorkerFileBrowser()
+    window = MainWindow(browser)
+    window.refresh_current_directory()
+    requests_before = list(browser.requested_parent_ids)
+    stale_dialog = main_window_module.TargetFolderDialog(
+        "move",
+        main_window_module.TargetEntry(item_id=ROOT_DIRECTORY_ID, name="根目录"),
+        [],
+    )
+    window._target_load_pending = (1, stale_dialog, "folder-1")
+    _EmittingTargetDialog.instances = []
+    _EmittingTargetDialog.accept_result = QDialog.DialogCode.Rejected
+    monkeypatch.setattr(main_window_module, "TargetFolderDialog", _EmittingTargetDialog)
+    _set_task_busy(window, "target_load")
+    try:
+        window.prompt_move_item(1)
+
+        assert window._target_load_pending is None
+        assert window._target_load_request is None
+        assert browser.requested_parent_ids == requests_before
+        assert _EmittingTargetDialog.instances[0].deleted is True
+    finally:
+        _clear_task_busy(window, "target_load")
+        window._target_dialog = None
+        stale_dialog.deleteLater()
 
 
 def test_prompt_logout_confirmed_emits_logout(qapp: QApplication, stub_message_box) -> None:
