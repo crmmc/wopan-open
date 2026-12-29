@@ -13,6 +13,11 @@ from openwopan.auth.web_login import RestoredWebLogin, WebLoginError, WebLoginRe
 
 LOGGER = logging.getLogger(__name__)
 
+# Startup restore needs both the last account id and its cookie; overwriting the
+# id with this sentinel keeps a logged-out account from being restored when the
+# credential store refuses to delete entries.
+_LOGGED_OUT_SENTINEL = "__logged_out__"
+
 
 class CookieHeaderSignal(Protocol):
     """Minimal Qt signal surface used by the application controller."""
@@ -418,6 +423,22 @@ class ApplicationController(QObject):
         self._login_worker = None
         self._login_thread = None
 
+    def _cleanup_credential(self, label: str, action: Callable[[], None]) -> bool:
+        """Run one credential cleanup with at most one retry; never raise to callers."""
+        for attempt in (1, 2):
+            try:
+                action()
+            except Exception:
+                # Fixed fields only: store error text may carry cookie contents.
+                LOGGER.warning(
+                    "controller.logout.credential_cleanup_failed item=%s attempt=%s",
+                    label,
+                    attempt,
+                )
+                continue
+            return True
+        return False
+
     def logout(self) -> None:
         """Clear the current session and the browser login state, then return to login.
 
@@ -447,11 +468,26 @@ class ApplicationController(QObject):
 
         self._main_window.detach_file_browser()
         if session is not None:
-            try:
-                self._dependencies.credential_store.delete_session_cookie(session.account_id)
-                self._dependencies.credential_store.delete_last_account_id()
-            except Exception:
-                LOGGER.warning("controller.logout.credential_cleanup_failed")
+            credential_store = self._dependencies.credential_store
+            cookie_cleared = self._cleanup_credential(
+                "cookie",
+                lambda: credential_store.delete_session_cookie(session.account_id),
+            )
+            last_account_cleared = self._cleanup_credential(
+                "last_account", credential_store.delete_last_account_id
+            )
+            # Restore needs both the id and its cookie, so either deletion is
+            # enough. If both stores fail, neutralize one entry instead.
+            if not cookie_cleared and not last_account_cleared:
+                resolved = self._cleanup_credential(
+                    "last_account_sentinel",
+                    lambda: credential_store.save_last_account_id(_LOGGED_OUT_SENTINEL),
+                ) or self._cleanup_credential(
+                    "cookie_neutralize",
+                    lambda: credential_store.save_session_cookie(session.account_id, ""),
+                )
+                if not resolved:
+                    LOGGER.error("controller.logout.credential_cleanup_unresolved")
         self._main_window.clear_auth_session()
         self.prompt_login()
         LOGGER.info("controller.logout.complete")
