@@ -1772,6 +1772,10 @@ class MainWindow(_MainWindowBase):
             self.transfer_interface.stop_record_persistence()
         if self._folder_prepare_cancel is not None:
             self._folder_prepare_cancel.set()
+        with self.transfer_interface.batch_updates():
+            for pending in self._folder_prepare_pending:
+                self._remove_folder_prepare_row(pending.record_id)
+            self._remove_folder_prepare_row(self._folder_upload_record_id)
         self._download_target_pending.clear()
         self._download_operations.clear()
         self._download_reserved_targets.clear()
@@ -1866,6 +1870,10 @@ class MainWindow(_MainWindowBase):
         self._pending_download_events.clear()
         self._download_event_generations.clear()
         self._upload_task_id = None
+        with self.transfer_interface.batch_updates():
+            for pending in self._folder_prepare_pending:
+                self._remove_folder_prepare_row(pending.record_id)
+            self._remove_folder_prepare_row(self._folder_upload_record_id)
         self._folder_prepare_pending.clear()
         self._upload_conflict_pending.clear()
         self._upload_scan_pending.clear()
@@ -3989,19 +3997,20 @@ class MainWindow(_MainWindowBase):
             self._submit_upload_paths((local_root,))
             return
         if self._tasks.busy("folder_upload") or self._folder_upload_record_id is not None:
-            # 文件夹批次不进传输列表：目录创建属于准备阶段（API 直建），
-            # 列表里只有原子文件任务。record_id 仅作内部批次令牌。
+            target_parent_id = (
+                _parent_id if _parent_id is not None else self.current_directory_id()
+            )
+            record_id = self._next_transfer_task_id("folder")
             self._folder_prepare_pending.append(
                 PendingFolderUpload(
                     local_path=local_root,
-                    parent_id=(
-                        _parent_id if _parent_id is not None else self.current_directory_id()
-                    ),
+                    parent_id=target_parent_id,
                     root_name=root_name,
-                    record_id=self._next_transfer_task_id("folder"),
+                    record_id=record_id,
                     merge=merge,
                 )
             )
+            self._add_folder_prepare_row(record_id, local_root, target_parent_id, "等待中")
             self._set_status(f"「{local_root.name}」已加入上传队列")
             self._update_folder_prepare_cancel_visibility()
             return
@@ -4013,10 +4022,10 @@ class MainWindow(_MainWindowBase):
             len(local_root.name),
             merge,
         )
-        # 同上：批次令牌不建行，准备阶段在状态栏提示（传统网盘的做法——
-        # 目录创建成功后文件才进列表，失败则一个文件任务都不加）。
         record_id = _record_id if _record_id is not None else self._next_transfer_task_id("folder")
         self._folder_upload_record_id = record_id
+        # 排队行晋升为「创建目录中」：同一 task_id 原地更新，不新增重复行。
+        self._add_folder_prepare_row(record_id, local_root, parent_id, "创建目录中")
         file_browser = self._file_browser
         prepare_cancel = threading.Event()
         if root_name is None:
@@ -4077,6 +4086,8 @@ class MainWindow(_MainWindowBase):
         # 登记与提交同处一个批次：引擎在 submit() 内同步发布「等待中/
         # 上传中」，N 个子任务的逐条状态事件必须合并成一次渲染。
         with self.transfer_interface.batch_updates():
+            # 目录已创建完，用实际文件任务替换准备阶段的占位行。
+            self._remove_folder_prepare_row(self._folder_upload_record_id)
             for planned in job.files:
                 task_id = self._create_upload_record(
                     planned.local_path,
@@ -4128,7 +4139,8 @@ class MainWindow(_MainWindowBase):
             self._finish_folder_upload()
             return
         LOGGER.warning("main_window.folder_upload.prepare.failed error_length=%s", len(message))
-        # 目录创建失败：一个文件任务都不会添加（传统网盘语义），只报错。
+        # 目录创建失败：移除准备占位行，一个文件任务都不添加（传统网盘语义），只报错。
+        self._remove_folder_prepare_row(self._folder_upload_record_id)
         self._set_status(f"上传文件夹失败：{message}")
         InfoBar.error(title="上传文件夹失败", content=message, parent=self)
 
@@ -4138,6 +4150,7 @@ class MainWindow(_MainWindowBase):
         if self._folder_upload_record_id in self._upload_removal_requested:
             self._finish_folder_upload()
             return
+        self._remove_folder_prepare_row(self._folder_upload_record_id)
         self._show_login_required_error(message)
 
     def _clear_folder_prepare(self) -> None:
@@ -4241,6 +4254,7 @@ class MainWindow(_MainWindowBase):
         self._invalidate_directories([target_dir_id])
         if root_id in self._upload_removal_requested:
             self._upload_removal_requested.discard(root_id)
+            self._remove_folder_prepare_row(root_id)
             if target_dir_id is not None and self.current_directory_id() == target_dir_id:
                 self.refresh_current_directory()
             self._start_next_pending_folder()
@@ -5233,6 +5247,36 @@ class MainWindow(_MainWindowBase):
         self._download_task_accounts[task_id] = record.account_id
         return task_id
 
+    def _add_folder_prepare_row(
+        self, record_id: str, local_root: Path, parent_id: str, status: str
+    ) -> None:
+        """在上传列表显示文件夹批次的准备/排队占位行（临时行，不落历史库）。
+
+        目录创建和排队阶段原本只在状态栏提示，用户无从判断任务是否已创建，
+        容易重复拖入同一文件夹；占位行让这一阶段可见，准备成功后由子文件行替换，
+        失败/取消时移除，从而不留下常驻的根目录行。
+        """
+        account_id = self._current_account_id()
+        record = _TransferRecord(
+            task_id=record_id,
+            direction="upload",
+            name=local_root.name,
+            size=None,
+            target_path=local_root,
+            status=status,
+            upload_parent_id=parent_id,
+            account_id=account_id,
+        )
+        self.transfer_interface.add_upload_record(record, persist=False)
+        self._upload_task_accounts[record_id] = account_id
+
+    def _remove_folder_prepare_row(self, record_id: str | None) -> None:
+        """移除文件夹批次的临时占位行；不触碰历史库。"""
+        if record_id is None:
+            return
+        self.transfer_interface.remove_records("upload", {record_id}, persist=False)
+        self._upload_task_accounts.pop(record_id, None)
+
     def _create_upload_record(
         self,
         local_path: Path,
@@ -5659,6 +5703,10 @@ class MainWindow(_MainWindowBase):
         )
         if folder_pending is not None:
             self._folder_prepare_pending.remove(folder_pending)
+            # 排队批次只有占位行，没有引擎任务，直接移除即可。
+            self._remove_folder_prepare_row(task_id)
+            self._update_folder_prepare_cancel_visibility()
+            return
         # 执行体（含暂停中占槽）必须协作取消并等其退出后才删行：该等待在
         # 后台串行执行，绝不阻塞 GUI 线程。服务层同时删除持久化会话，避免
         # 重启复活；无 remove_upload_task 的替身退化为直接丢弃登记。
@@ -5693,13 +5741,15 @@ class MainWindow(_MainWindowBase):
             discard(task_id)
 
     def _request_cancel_folder_prepare(self) -> None:
-        """目录准备/排队中的文件夹批次没有列表行，取消入口收在这里。
+        """一键取消当前准备中的文件夹批次并丢弃整个排队队列。
 
-        一次点击取消当前准备中的批次并丢弃整个排队队列（排队批次不可见，
-        无法逐个取消）；已创建的云端目录不回滚。
+        占位行已出现在传输列表，可逐行删除；此按钮保留作为批量取消入口。
+        已创建的云端目录不回滚。
         """
-        queued = len(self._folder_prepare_pending)
+        queued = [item.record_id for item in self._folder_prepare_pending]
         self._folder_prepare_pending.clear()
+        for record_id in queued:
+            self._remove_folder_prepare_row(record_id)
         if self._folder_upload_record_id is not None:
             self._cancel_folder_upload()
         elif queued:
@@ -5719,6 +5769,7 @@ class MainWindow(_MainWindowBase):
         if root_id is None:
             return
         self._upload_removal_requested.add(root_id)
+        self._remove_folder_prepare_row(root_id)
         if self._folder_prepare_cancel is not None:
             self._folder_prepare_cancel.set()
         child_ids = set(self._folder_upload_child_ids)

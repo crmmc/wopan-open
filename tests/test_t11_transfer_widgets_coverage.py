@@ -204,6 +204,18 @@ def test_remove_records_empty_ids_skips_audit_log(
     assert interface.upload_records == [record]
 
 
+def test_remove_records_without_persist_skips_persistence_delete(qapp: QApplication) -> None:
+    persistence = SpyPersistence()
+    interface = TransferInterface(persistence=persistence)
+    record = _upload(1, status="创建目录中", account_id="acct-1")
+    interface.add_upload_record(record, render=False, persist=False)
+
+    interface.remove_records("upload", {"upload-1"}, persist=False)
+
+    assert persistence.deletes == []
+    assert interface.upload_records == []
+
+
 def test_remove_records_account_scoped_purge_hits_persistence(qapp: QApplication) -> None:
     persistence = SpyPersistence()
     interface = TransferInterface(persistence=persistence)
