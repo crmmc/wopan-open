@@ -158,7 +158,12 @@ class TransferLifecycleMixin:
         return True
 
     def remove_records(
-        self, direction: str, task_ids: set[str], *, account_id: str | None = None
+        self,
+        direction: str,
+        task_ids: set[str],
+        *,
+        account_id: str | None = None,
+        persist: bool = True,
     ) -> None:
         """Remove task rows by id; ``account_id`` keeps a same-id row of another account."""
         if task_ids:
@@ -179,7 +184,7 @@ class TransferLifecycleMixin:
             for task_id in task_ids:
                 self._speed_estimators.pop((direction, task_id), None)
                 self._persist_dirty.discard((direction, task_id))
-            if self._persistence is not None:
+            if persist and self._persistence is not None:
                 self._persistence.delete_records(direction, task_ids)
             return
         # Account-scoped removal still reaches persistence, which keys rows by
@@ -191,7 +196,7 @@ class TransferLifecycleMixin:
         for task_id in purge_ids:
             self._speed_estimators.pop((direction, task_id), None)
             self._persist_dirty.discard((direction, task_id))
-        if purge_ids and self._persistence is not None:
+        if persist and purge_ids and self._persistence is not None:
             self._persistence.delete_records(direction, purge_ids)
 
     def rekey_upload_record(self, task_id: str, new_task_id: str) -> bool:

@@ -64,7 +64,7 @@ class TransferInterface(TransferPage):
     pause_downloads_requested = Signal(object)
     resume_downloads_requested = Signal(object)
     retry_upload_requested = Signal(object)
-    # 目录准备/排队批次没有列表行（qB/传统网盘语义），取消入口走这个信号。
+    # 一键取消当前准备中的目录创建并丢弃排队中的文件夹批次。
     folder_prepare_cancel_requested = Signal()
 
     def __init__(

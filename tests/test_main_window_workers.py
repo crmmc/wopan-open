@@ -15,6 +15,7 @@ from types import SimpleNamespace
 from typing import Any
 
 import pytest
+from lifecycle_doubles import SpyPersistence
 from PySide6.QtCore import QItemSelectionModel, QMimeData, QPoint, Qt, QThread, QTimer, QUrl
 from PySide6.QtGui import QCloseEvent
 from PySide6.QtWidgets import (
@@ -7329,6 +7330,172 @@ def test_folder_drag_never_adds_folder_row_to_transfer_list(
     assert local_root.name not in names_first
     # 重复拖入（即使替身不实现合并跳过而重传文件）也不会再冒出文件夹行
     assert local_root.name not in names_second
+
+
+def test_folder_prepare_queued_and_creating_rows_are_visible(
+    qapp: QApplication, tmp_path: Path
+) -> None:
+    """目录创建/排队阶段在上传列表出现临时行，让用户明确知道任务已创建。"""
+    window = MainWindow(WorkerFileBrowser())
+    window.refresh_current_directory()
+    first = tmp_path / "first"
+    second = tmp_path / "second"
+    first.mkdir()
+    second.mkdir()
+    _set_task_busy(window, "folder_upload")
+
+    window.upload_folder_to_current_directory(first, root_name="first", _conflict_checked=True)
+    window.upload_folder_to_current_directory(second, root_name="second", _conflict_checked=True)
+
+    assert [(r.name, r.status) for r in _upload_records(window)] == [
+        ("first", "等待中"),
+        ("second", "等待中"),
+    ]
+    window.transfer_interface.upload_status_filter = "进行中"
+    assert len(window.transfer_interface._filtered_upload_records()) == 2
+
+    # 排队晋升为准备中：同一行原地改为「创建目录中」，不新增重复行。
+    first_pending = window._folder_prepare_pending[0]
+    window._add_folder_prepare_row(
+        first_pending.record_id, first, ROOT_DIRECTORY_ID, "创建目录中"
+    )
+    assert [(r.name, r.status) for r in _upload_records(window)] == [
+        ("first", "创建目录中"),
+        ("second", "等待中"),
+    ]
+
+
+def test_folder_prepare_success_replaces_placeholder_with_file_rows(
+    qapp: QApplication, tmp_path: Path
+) -> None:
+    """准备成功后占位行被实际文件任务替换，不留常驻的根目录行。"""
+    browser = WorkerFileBrowser()
+    window = MainWindow(browser)
+    window.refresh_current_directory()
+    local_root = _make_folder_tree(tmp_path)
+    _set_task_busy(window, "folder_upload")
+    window.upload_folder_to_current_directory(
+        local_root, root_name=local_root.name, _conflict_checked=True
+    )
+    assert [(r.name, r.status) for r in _upload_records(window)] == [
+        (local_root.name, "等待中")
+    ]
+    record_id = window._folder_prepare_pending[0].record_id
+    window._folder_prepare_pending.clear()
+    window._folder_upload_record_id = record_id
+    _clear_task_busy(window, "folder_upload")
+
+    job = browser.prepare_folder_upload(ROOT_DIRECTORY_ID, local_root)
+    window._on_folder_upload_prepared(job)
+
+    names = [r.name for r in _upload_records(window)]
+    assert local_root.name not in names
+    assert set(names) == {"春节.md", "说明.txt"}
+
+
+@pytest.mark.parametrize("kind", ["failed", "login"])
+def test_folder_prepare_failure_removes_placeholder_row(
+    qapp: QApplication, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, kind: str
+) -> None:
+    """准备失败/登录失效时移除占位行，错误仍由 InfoBar 与状态栏提示。"""
+    window = MainWindow(WorkerFileBrowser())
+    window.refresh_current_directory()
+    local_root = _make_folder_tree(tmp_path)
+    errors: list[str] = []
+    monkeypatch.setattr(
+        main_window_module.InfoBar, "error", lambda **kwargs: errors.append(kwargs["content"])
+    )
+    _set_task_busy(window, "folder_upload")
+    window.upload_folder_to_current_directory(
+        local_root, root_name=local_root.name, _conflict_checked=True
+    )
+    assert len(_upload_records(window)) == 1
+    record_id = window._folder_prepare_pending[0].record_id
+    window._folder_prepare_pending.clear()
+    window._folder_upload_record_id = record_id
+
+    if kind == "failed":
+        window._on_folder_upload_prepare_failed("创建目录失败")
+    else:
+        window._on_folder_upload_prepare_login_required("登录已过期，请重新登录")
+
+    assert _upload_records(window) == []
+    if kind == "failed":
+        assert "创建目录失败" in errors
+    assert window.status_message()
+
+
+def test_folder_prepare_cancel_removes_placeholder_rows(
+    qapp: QApplication, tmp_path: Path
+) -> None:
+    """顶栏一键取消与逐行删除都会清掉排队/准备中的占位行。"""
+    window = MainWindow(WorkerFileBrowser())
+    window.refresh_current_directory()
+    first = tmp_path / "first"
+    first.mkdir()
+    _set_task_busy(window, "folder_upload")
+    window.upload_folder_to_current_directory(first, root_name="first", _conflict_checked=True)
+    active_id = window._folder_prepare_pending[0].record_id
+    window._add_folder_prepare_row(active_id, first, ROOT_DIRECTORY_ID, "创建目录中")
+    window._folder_prepare_pending.clear()
+    window._folder_upload_record_id = active_id
+
+    cancel_event = threading.Event()
+    window._folder_prepare_cancel = cancel_event
+    window._remove_upload_task(active_id)
+
+    assert cancel_event.is_set()
+    assert active_id in window._upload_removal_requested
+    assert _upload_records(window) == []
+
+    # 排队中的占位行：一键取消和逐行删除都能移除。
+    second = tmp_path / "second"
+    second.mkdir()
+    window.upload_folder_to_current_directory(second, root_name="second", _conflict_checked=True)
+    assert len(_upload_records(window)) == 1
+    window.transfer_interface.cancel_folder_prepare_button.click()
+    assert _upload_records(window) == []
+
+
+def test_folder_prepare_placeholder_rows_are_not_persisted(
+    qapp: QApplication, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """占位行只用于展示，不写入传输历史库，也不删除历史库中同 id 的旧行。"""
+    window = MainWindow(WorkerFileBrowser())
+    window.refresh_current_directory()
+    persistence = SpyPersistence()
+    monkeypatch.setattr(window.transfer_interface, "_persistence", persistence)
+
+    local_root = _make_folder_tree(tmp_path)
+    record_id = window._next_transfer_task_id("folder")
+    window._add_folder_prepare_row(record_id, local_root, ROOT_DIRECTORY_ID, "创建目录中")
+    window._remove_folder_prepare_row(record_id)
+
+    assert persistence.saves == []
+    assert persistence.deletes == []
+    assert _upload_records(window) == []
+
+
+def test_folder_prepare_placeholder_rows_cleared_on_close_and_logout(
+    qapp: QApplication, tmp_path: Path
+) -> None:
+    """关闭窗口或切换账号时清掉排队中的占位行，避免残留/复活。"""
+    window = MainWindow(WorkerFileBrowser())
+    window.refresh_current_directory()
+    first = tmp_path / "first"
+    first.mkdir()
+    _set_task_busy(window, "folder_upload")
+
+    window.upload_folder_to_current_directory(first, root_name="first", _conflict_checked=True)
+    assert len(_upload_records(window)) == 1
+    window._reset_transfer_session_state(None)
+    assert _upload_records(window) == []
+
+    window.upload_folder_to_current_directory(first, root_name="first", _conflict_checked=True)
+    assert len(_upload_records(window)) == 1
+    _clear_task_busy(window, "folder_upload")
+    _close_window_and_wait(qapp, window)
+    assert _upload_records(window) == []
 
 
 def test_upload_folder_to_current_directory_rejects_empty_folder_name(
